@@ -71,6 +71,12 @@ namespace AutoExile.Mechanics
 
         public bool Detect(BotContext ctx)
         {
+            // Mirage / Wishes mechanic is completely disabled and ignored per user configuration.
+            return false;
+        }
+
+        private bool DetectDisabledInternal(BotContext ctx)
+        {
             // Already active (including wish zone phases) — stay detected
             if (_phase != WishesPhase.Idle) return true;
 
@@ -754,6 +760,21 @@ namespace AutoExile.Mechanics
                     return (int)state.Value;
             }
             return 0;
+        }
+
+        private DateTime _lastDismissAt = DateTime.MinValue;
+
+        /// <summary>
+        /// If the Wishes / Mirage modal opened accidentally while mode is Skip,
+        /// dismiss it immediately with Escape (throttled to 1s).
+        /// </summary>
+        public bool TryDismissIfOpen(GameController gc)
+        {
+            if (gc == null || !IsWishesPanelOpen(gc)) return false;
+            if ((DateTime.Now - _lastDismissAt).TotalMilliseconds < 1000) return true;
+            _lastDismissAt = DateTime.Now;
+            BotInput.PressKey(Keys.Escape);
+            return true;
         }
 
         private bool IsWishesPanelOpen(GameController gc)

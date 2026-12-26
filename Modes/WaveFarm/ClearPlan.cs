@@ -24,16 +24,16 @@ namespace AutoExile.Modes.WaveFarm
     /// </summary>
     public class ClearPlan
     {
-        private const float DwellSeconds = 0.5f;      // brief "was in bubble" confirmation
-        private const float ArriveRadius = 20f;       // "reached" observer point
-        private const double PlanStallSeconds = 30.0; // per-observer stall threshold (full-clear)
-        private const double BossRushStallSeconds = 14.0; // fast skip in boss-rush so we never loop 60s
-        private const int MaxConsecutiveStalls = 3;   // bail full plan only after 3 consecutive stalled observers
-        private const int BossRushMaxConsecutiveStalls = 8;
+        private const float DwellSeconds = 0.12f;     // quick "was in bubble" confirmation
+        private const float ArriveRadius = 32f;       // "reached" observer point (faster turn-around)
+        private const double PlanStallSeconds = 6.5;  // per-observer stall threshold (also reset while closing distance)
+        private const double BossRushStallSeconds = 5.5; // skip stuck corners quickly during boss rush
+        private const int MaxConsecutiveStalls = 8;   // skip problematic corners without dropping the whole map
+        private const int BossRushMaxConsecutiveStalls = 6;
         private const int MinRegionCellCount = 50;    // ignore tiny pockets
-        private const float ObservationFloor = 60f;   // clamp: never drop observer radius below this
+        private const float ObservationFloor = 65f;   // clamp: never drop observer radius below this
         private const float BossRushObservationFloor = 95f;
-        private const float AlreadySeenRatio = 0.90f; // pre-seen regions start visited
+        private const float AlreadySeenRatio = 0.60f; // pre-seen edge pockets start visited (no 97% corner grind)
 
         private class RegionEntry
         {
@@ -47,13 +47,18 @@ namespace AutoExile.Modes.WaveFarm
 
         private readonly Dictionary<int, RegionEntry> _regions = new();
         private readonly HashSet<int> _blockedObservers = new();
+        private readonly HashSet<int> _persistedBlockedObservers = new();
+        private uint _persistedBlockedHash;
         private Vector2? _currentObserver;
         private int _currentObserverRegionIndex = -1;
+        private float _bestDistToObserver = float.MaxValue;
         private DateTime _planLastProgress = DateTime.MinValue;
         private int _consecutiveStalls;
         private uint _zoneHash;
         private bool _initialized;
         private Vector2 _spawnPos;
+        private Vector2 _mapCenter;
+        private float _maxCenterDist = 1f;
         private bool _prioritizeBoss;
 
         public bool IsInitialized => _initialized;
@@ -89,6 +94,17 @@ namespace AutoExile.Modes.WaveFarm
 
             Reset();
             _zoneHash = currentHash;
+            // Restore blocked corners when re-entering the SAME map instance after a death portal
+            if (_zoneHash != 0 && _zoneHash == _persistedBlockedHash)
+            {
+                foreach (var idx in _persistedBlockedObservers)
+                    _blockedObservers.Add(idx);
+            }
+            else
+            {
+                _persistedBlockedHash = _zoneHash;
+                _persistedBlockedObservers.Clear();
+            }
             _prioritizeBoss = prioritizeBoss;
             _spawnPos = spawnPos ?? (gc?.Player != null
                 ? new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y)
@@ -123,12 +139,13 @@ namespace AutoExile.Modes.WaveFarm
                 // sweep the map 2-3x faster. Inside a Boss Arena / side blob (blob.Id != 0 or <= 12
                 // regions), use a tight 45g bubble so we actually walk to dormant bosses like Tolman!
                 bool isSmallArena = ctx.Exploration.ActiveBlobIndex > 0 || blob.Regions.Count <= 12;
+                bool isRanged = string.Equals(ctx.Settings?.Build?.DefaultPositioning?.Value, "Ranged", StringComparison.OrdinalIgnoreCase);
                 var effectiveBubble = isSmallArena
                     ? 45f
-                    : (_prioritizeBoss ? 220f : Pathfinding.NetworkBubbleRadius);
+                    : (_prioritizeBoss ? 300f : (isRanged ? 245f : 230f));
                 var obsFloor = isSmallArena
                     ? 25f
-                    : (_prioritizeBoss ? BossRushObservationFloor : ObservationFloor);
+                    : (_prioritizeBoss ? BossRushObservationFloor : (isRanged ? 105f : 95f));
                 var obsRadius = MathF.Max(obsFloor, effectiveBubble - boundRadius);
 
                 _regions[region.Index] = new RegionEntry
@@ -145,9 +162,30 @@ namespace AutoExile.Modes.WaveFarm
             _initialized = true;
             _planLastProgress = DateTime.Now;
             _consecutiveStalls = 0;
+
+            // Compute map centroid & max radius for two-phase PerimeterFirst -> InwardSweep routing
+            if (_regions.Count > 0)
+            {
+                Vector2 sum = Vector2.Zero;
+                foreach (var r in _regions.Values) sum += r.Center;
+                _mapCenter = sum / _regions.Count;
+                float maxD = 1f;
+                foreach (var r in _regions.Values)
+                {
+                    float dc = Vector2.Distance(r.Center, _mapCenter);
+                    if (dc > maxD) maxD = dc;
+                }
+                _maxCenterDist = maxD;
+            }
+            else
+            {
+                _mapCenter = _spawnPos;
+                _maxCenterDist = 1f;
+            }
             bool logSmallArena = ctx.Exploration.ActiveBlobIndex > 0 || blob.Regions.Count <= 12;
+            bool logRanged = string.Equals(ctx.Settings?.Build?.DefaultPositioning?.Value, "Ranged", StringComparison.OrdinalIgnoreCase);
             var modeTag = logSmallArena ? "boss-arena" : (_prioritizeBoss ? "boss-priority" : "full-clear");
-            var logBubble = logSmallArena ? 45f : (_prioritizeBoss ? 220f : Pathfinding.NetworkBubbleRadius);
+            var logBubble = logSmallArena ? 45f : (_prioritizeBoss ? 300f : (logRanged ? 245f : 230f));
             ctx.Log($"[ClearPlan] Initialized ({modeTag}): {PendingCount} pending of {_regions.Count} regions (bubble={logBubble:F0}g)");
         }
 
@@ -163,21 +201,69 @@ namespace AutoExile.Modes.WaveFarm
         {
             if (!_initialized) return;
 
+            // Actively closing distance toward the current observer IS real progress — never falsely
+            // stall while walking 350-450g across an open map like Dunes to the next pending region.
+            if (_currentObserver.HasValue)
+            {
+                float curDistToObs = Vector2.Distance(playerPos, _currentObserver.Value);
+                if (curDistToObs < _bestDistToObserver - 16f)
+                {
+                    _bestDistToObserver = curDistToObs;
+                    _planLastProgress = DateTime.Now;
+                }
+            }
+
+            // Never count a stall when no observer has even been picked yet (e.g., right after
+            // zone settle or a death re-entry). Pick one first and give it a fresh progress clock!
+            if (!_currentObserver.HasValue && PendingCount > 0)
+            {
+                PickNextObserver(playerPos);
+                if (!_currentObserver.HasValue && _blockedObservers.Count > 0)
+                {
+                    _blockedObservers.Clear();
+                    _persistedBlockedObservers.Clear();
+                    PickNextObserver(playerPos);
+                }
+                if (_currentObserver.HasValue)
+                {
+                    _bestDistToObserver = Vector2.Distance(playerPos, _currentObserver.Value);
+                    _planLastProgress = DateTime.Now;
+                    return;
+                }
+            }
+
             double stallLimit = _prioritizeBoss ? BossRushStallSeconds : PlanStallSeconds;
             int maxStalls = _prioritizeBoss ? BossRushMaxConsecutiveStalls : MaxConsecutiveStalls;
-            if (PendingCount > 0 && (DateTime.Now - _planLastProgress).TotalSeconds > stallLimit)
+            if (PendingCount > 0 && _currentObserverRegionIndex >= 0 && (DateTime.Now - _planLastProgress).TotalSeconds > stallLimit)
             {
                 _consecutiveStalls++;
-                if (_consecutiveStalls < maxStalls && _currentObserverRegionIndex >= 0)
+                if (_consecutiveStalls < maxStalls)
                 {
                     int skippedIdx = _currentObserverRegionIndex;
                     _blockedObservers.Add(skippedIdx);
+                    _persistedBlockedObservers.Add(skippedIdx);
+                    _persistedBlockedHash = _zoneHash;
+                    // Also block sibling regions right next to the stuck corner (<= 55g)
+                    // so we don't bounce down the exact same cliff edge repeatedly!
+                    if (_regions.TryGetValue(skippedIdx, out var skippedRegion))
+                    {
+                        foreach (var r in _regions.Values)
+                        {
+                            if (!r.Visited && Vector2.Distance(r.Center, skippedRegion.Center) <= 55f)
+                            {
+                                _blockedObservers.Add(r.Index);
+                                _persistedBlockedObservers.Add(r.Index);
+                            }
+                        }
+                    }
                     _currentObserver = null;
                     _currentObserverRegionIndex = -1;
+                    _bestDistToObserver = float.MaxValue;
                     _planLastProgress = DateTime.Now;
                     PickNextObserver(playerPos);
                     if (_currentObserver.HasValue)
                     {
+                        _bestDistToObserver = Vector2.Distance(playerPos, _currentObserver.Value);
                         Status = $"observer stalled ({_consecutiveStalls}/{maxStalls}) — trying another route";
                         ctx.Log($"[ClearPlan] Observer #{skippedIdx} stalled after {stallLimit:F0}s ({_consecutiveStalls}/{maxStalls}) — reselecting instead of abandoning map");
                         return;
@@ -188,6 +274,7 @@ namespace AutoExile.Modes.WaveFarm
                 foreach (var r in _regions.Values) if (!r.Visited) r.Visited = true;
                 _currentObserver = null;
                 _currentObserverRegionIndex = -1;
+                _bestDistToObserver = float.MaxValue;
                 Status = "plan stall — giving up";
                 ctx.Log($"[ClearPlan] Global stall after {_consecutiveStalls} stalled observers — abandoning {abandoned} regions");
                 return;
@@ -223,10 +310,16 @@ namespace AutoExile.Modes.WaveFarm
             {
                 _currentObserver = null;
                 _currentObserverRegionIndex = -1;
+                _bestDistToObserver = float.MaxValue;
             }
 
             if (!_currentObserver.HasValue && PendingCount > 0)
+            {
                 PickNextObserver(playerPos);
+                _bestDistToObserver = _currentObserver.HasValue
+                    ? Vector2.Distance(playerPos, _currentObserver.Value)
+                    : float.MaxValue;
+            }
 
             if (_currentObserver.HasValue)
             {
@@ -251,6 +344,7 @@ namespace AutoExile.Modes.WaveFarm
                 _blockedObservers.Add(_currentObserverRegionIndex);
             _currentObserver = null;
             _currentObserverRegionIndex = -1;
+            _bestDistToObserver = float.MaxValue;
             _planLastProgress = DateTime.Now;
             Status = "unreachable observer — reselecting";
         }
@@ -261,6 +355,7 @@ namespace AutoExile.Modes.WaveFarm
             _blockedObservers.Clear();
             _currentObserver = null;
             _currentObserverRegionIndex = -1;
+            _bestDistToObserver = float.MaxValue;
             _initialized = false;
             _zoneHash = 0;
             _planLastProgress = DateTime.MinValue;
@@ -293,6 +388,12 @@ namespace AutoExile.Modes.WaveFarm
         /// In Full-Clear mode, greedy set-cover picks the observer covering the most pending regions.</summary>
         private void PickNextObserver(Vector2 playerPos)
         {
+            // Two-phase Dunes guide strategy: PerimeterFirst while < 55% of regions are observed
+            // AND no stalls have occurred yet — after the first stuck edge, drop the perimeter bonus
+            // so we immediately switch to nearby reachable clusters instead of grinding cliff corners.
+            float visitedRatio = _regions.Count > 0 ? (float)CountVisited() / _regions.Count : 1f;
+            bool perimeterPhase = _consecutiveStalls == 0 && _regions.Count >= 16 && visitedRatio < 0.55f;
+
             if (_prioritizeBoss)
             {
                 float bestScore = float.NegativeInfinity;
@@ -309,10 +410,13 @@ namespace AutoExile.Modes.WaveFarm
 
                     float distFromSpawn = Vector2.Distance(candidate.Center, _spawnPos);
                     float distFromPlayer = Vector2.Distance(candidate.Center, playerPos);
+                    float perimBonus = perimeterPhase
+                        ? (Vector2.Distance(candidate.Center, _mapCenter) / _maxCenterDist) * 32f
+                        : 0f;
 
-                    // Advance steadily away from spawn toward the boss end of the map while
-                    // staying on the connected frontier (avoid huge cross-map zig-zags).
-                    float score = distFromSpawn * 1.15f - distFromPlayer * 0.85f + cover * 12f;
+                    // Smooth wide arc sweep outward from spawn (300g bubble + 400g BossRadar covers Dunes fast
+                    // without jumping repeatedly into stalled edge corners).
+                    float score = distFromSpawn * 1.25f - distFromPlayer * 0.90f + cover * 7f + perimBonus;
                     if (score > bestScore)
                     {
                         bestScore = score;
@@ -326,8 +430,9 @@ namespace AutoExile.Modes.WaveFarm
                 return;
             }
 
-            int bestCover = 0;
-            float bestDist = float.MaxValue;
+            // Nearest-frontier weighted routing: strongly prefer nearby high-coverage clusters
+            // instead of zig-zagging across the entire map just for +1 region of coverage.
+            float bestRouteScore = float.NegativeInfinity;
             Vector2? best = null;
             int bestIdx = -1;
 
@@ -340,12 +445,15 @@ namespace AutoExile.Modes.WaveFarm
                 if (cover == 0) continue;
 
                 float d = Vector2.Distance(playerPos, candidate.Center);
-                bool better = cover > bestCover ||
-                              (cover == bestCover && d < bestDist);
-                if (better)
+                float perimBonus = perimeterPhase
+                    ? (Vector2.Distance(candidate.Center, _mapCenter) / _maxCenterDist) * 45f
+                    : 0f;
+                // Trade off coverage gain vs travel distance: ~1 extra region is worth ~65g of travel,
+                // keeping the clear route smooth, local, and free of long cross-map backtracking.
+                float routeScore = cover * 32f - d * 0.50f + perimBonus;
+                if (routeScore > bestRouteScore)
                 {
-                    bestCover = cover;
-                    bestDist = d;
+                    bestRouteScore = routeScore;
                     best = candidate.Center;
                     bestIdx = candidate.Index;
                 }

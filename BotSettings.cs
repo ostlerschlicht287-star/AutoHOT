@@ -13,22 +13,22 @@ namespace AutoExile
     {
         public ToggleNode Enable { get; set; } = new ToggleNode(false);
         public ToggleNode Running { get; set; } = new ToggleNode(false);
-        public HotkeyNode ToggleRunning { get; set; } = new HotkeyNode(Keys.Insert);
+        public HotkeyNodeV2 ToggleRunning { get; set; } = new HotkeyNodeV2(Keys.Insert);
 
         [Menu("Test Map Explore", "Hotkey to start/restart map exploration test (navigate to beacon, fight, explore 70%).")]
-        public HotkeyNode TestMapExplore { get; set; } = new HotkeyNode(Keys.F5);
+        public HotkeyNodeV2 TestMapExplore { get; set; } = new HotkeyNodeV2(Keys.F5);
 
         [Menu("Dump Game State", "Hotkey to dump terrain, exploration, and pathfinding data to image + JSON files.")]
-        public HotkeyNode DumpGameState { get; set; } = new HotkeyNode(Keys.F6);
+        public HotkeyNodeV2 DumpGameState { get; set; } = new HotkeyNodeV2(Keys.F6);
 
         [Menu("Dump Recording", "Hotkey to dump last ~10 seconds of tick-level state (decisions, threats, navigation, actions).")]
-        public HotkeyNode DumpRecording { get; set; } = new HotkeyNode(Keys.F7);
+        public HotkeyNodeV2 DumpRecording { get; set; } = new HotkeyNodeV2(Keys.F7);
 
         [Menu("Scan Tile Signatures", "Hotkey to scan nearby tiles for unique/rare map signatures and overlay results.")]
-        public HotkeyNode ScanTileSignatures { get; set; } = new HotkeyNode(Keys.F8);
+        public HotkeyNodeV2 ScanTileSignatures { get; set; } = new HotkeyNodeV2(Keys.F8);
 
         [Menu("Record Gameplay", "Toggle human gameplay recording (F9). Records game state each tick for offline analysis. Stop bot before recording.")]
-        public HotkeyNode RecordGameplay { get; set; } = new HotkeyNode(Keys.F9);
+        public HotkeyNodeV2 RecordGameplay { get; set; } = new HotkeyNodeV2(Keys.F9);
 
         [Menu("Active Mode", "Bot mode to run. Persists across reloads.")]
         public ListNode ActiveMode { get; set; } = new ListNode() { Value = "Idle" };
@@ -63,8 +63,11 @@ namespace AutoExile
         [Menu("Auto Level Gems", "Automatically level up skill gems when the level-up panel appears.")]
         public ToggleNode AutoLevelGems { get; set; } = new ToggleNode(true);
 
-        [Menu("Auto Apply Incubators", "Apply incubators from stash to equipment during stash phase.")]
-        public ToggleNode AutoApplyIncubators { get; set; } = new ToggleNode(true);
+        [Menu("Auto Apply Incubators", "Apply incubators from stash to equipment during stash phase (disabled by default to protect equipped gear).")]
+        public ToggleNode AutoApplyIncubators { get; set; } = new ToggleNode(false);
+
+        [Menu("Auto Relog On Disconnect", "Automatically click LOG IN -> PLAY if disconnected to login/character screen, and send /hideout from town.")]
+        public ToggleNode AutoRelogOnDisconnect { get; set; } = new ToggleNode(true);
 
         [Menu("Debug Incubator Overlay", "Show equipment slot indices and stash item rects when inventory/stash is open.")]
         public ToggleNode DebugIncubatorOverlay { get; set; } = new ToggleNode(false);
@@ -184,6 +187,8 @@ namespace AutoExile
             public SkillSlotConfig Skill8 { get; set; } = new SkillSlotConfig(Keys.None);
 
             /// <summary>All configured skill slots.</summary>
+            [IgnoreMenu]
+            [Newtonsoft.Json.JsonIgnore]
             public IEnumerable<SkillSlotConfig> AllSkillSlots => new[] { Skill1, Skill2, Skill3, Skill4, Skill5, Skill6, Skill7, Skill8 };
 
             /// <summary>Find the first skill slot with PrimaryMovement role, or null.</summary>
@@ -191,7 +196,7 @@ namespace AutoExile
             {
                 foreach (var slot in AllSkillSlots)
                 {
-                    if (slot.Key.Value != Keys.None && slot.Role.Value == SkillRole.PrimaryMovement.ToString())
+                    if (slot.Key.Value.Key != Keys.None && slot.Role.Value == SkillRole.PrimaryMovement.ToString())
                         return slot;
                 }
                 return null;
@@ -203,7 +208,7 @@ namespace AutoExile
                 var result = new List<SkillSlotConfig>();
                 foreach (var slot in AllSkillSlots)
                 {
-                    if (slot.Key.Value != Keys.None && slot.Role.Value == SkillRole.MovementSkill.ToString())
+                    if (slot.Key.Value.Key != Keys.None && slot.Role.Value == SkillRole.MovementSkill.ToString())
                         result.Add(slot);
                 }
                 result.Sort((a, b) => b.Priority.Value.CompareTo(a.Priority.Value));
@@ -244,14 +249,29 @@ namespace AutoExile
 
             // ── Flasks ──
 
-            [Menu("Flasks Enabled", "Enable automatic flask usage.")]
+            [Menu("Flasks Enabled", "Enable automatic flask usage (Life / Mana flasks).")]
             public ToggleNode FlasksEnabled { get; set; } = new ToggleNode(true);
 
             [Menu("Life Flask Slot (0=none)", "Flask slot for life flask (1-5, 0 to disable).")]
             public RangeNode<int> LifeFlaskSlot { get; set; } = new RangeNode<int>(1, 0, 5);
 
-            [Menu("Life Flask HP Threshold", "Use life flask when HP below this (0-1).")]
-            public RangeNode<float> LifeFlaskHpThreshold { get; set; } = new RangeNode<float>(0.5f, 0.1f, 0.9f);
+            [Menu("Life Flask HP Threshold", "Use life flask when HP drops below this (0-1).")]
+            public RangeNode<float> LifeFlaskHpThreshold { get; set; } = new RangeNode<float>(0.8f, 0.1f, 0.95f);
+
+            [Menu("Life Flask Emergency HP", "Press life flask faster when HP drops below this (0-1).")]
+            public RangeNode<float> LifeFlaskEmergencyHpThreshold { get; set; } = new RangeNode<float>(0.45f, 0.1f, 0.85f);
+
+            [Menu("Life Flask Cooldown (ms)", "Normal delay between life flask presses (ms).")]
+            public RangeNode<int> LifeFlaskCooldownMs { get; set; } = new RangeNode<int>(850, 150, 3000);
+
+            [Menu("Life Flask Emergency CD (ms)", "Fast delay between life flask presses at emergency HP (ms).")]
+            public RangeNode<int> LifeFlaskEmergencyCooldownMs { get; set; } = new RangeNode<int>(350, 100, 1500);
+
+            [Menu("Life Flask on Ground Degen", "Press life flask proactively when standing in Burning/Caustic/Desecrated Ground (<92% HP).")]
+            public ToggleNode LifeFlaskOnGroundDegen { get; set; } = new ToggleNode(true);
+
+            [Menu("Life Flask on Bleed / CB", "Press life flask immediately on Bleeding / Corrupted Blood (<95% HP).")]
+            public ToggleNode LifeFlaskOnBleed { get; set; } = new ToggleNode(true);
 
             [Menu("Mana Flask Slot (0=none)", "Flask slot for mana flask (1-5, 0 to disable).")]
             public RangeNode<int> ManaFlaskSlot { get; set; } = new RangeNode<int>(0, 0, 5);
@@ -259,7 +279,10 @@ namespace AutoExile
             [Menu("Mana Flask Threshold", "Use mana flask when mana below this (0-1).")]
             public RangeNode<float> ManaFlaskManaThreshold { get; set; } = new RangeNode<float>(0.3f, 0.1f, 0.9f);
 
-            [Menu("Utility Flask Interval (ms)", "How often to press utility flasks during combat.")]
+            [Menu("Auto-Use Utility Flasks", "Off by default when utility flasks are automated in-game via Instilling Orbs.")]
+            public ToggleNode AutoUseUtilityFlasks { get; set; } = new ToggleNode(false);
+
+            [Menu("Utility Flask Interval (ms)", "How often to press utility flasks during combat (if Auto-Use Utility Flasks is enabled).")]
             public RangeNode<int> UtilityFlaskIntervalMs { get; set; } = new RangeNode<int>(5000, 1000, 30000);
 
             public BuildSettings()
@@ -276,7 +299,7 @@ namespace AutoExile
 
             public SkillSlotConfig(Keys defaultKey, SkillRole defaultRole = SkillRole.Disabled)
             {
-                Key = new HotkeyNode(defaultKey);
+                Key = new HotkeyNodeV2(defaultKey);
                 Role.SetListValues(Enum.GetNames<SkillRole>().ToList());
                 Role.Value = defaultRole.ToString();
                 TargetFilter.SetListValues(Enum.GetNames<SkillTargetFilter>().ToList());
@@ -284,7 +307,7 @@ namespace AutoExile
             }
 
             [Menu("Key", "Keyboard key bound to this skill slot in-game.")]
-            public HotkeyNode Key { get; set; } = new HotkeyNode(Keys.None);
+            public HotkeyNodeV2 Key { get; set; } = new HotkeyNodeV2(Keys.None);
 
             [Menu("Role", "Where to aim: Enemy (at target), Corpse (at corpse), Self (no cursor). PrimaryMovement/MovementSkill for navigation.")]
             public ListNode Role { get; set; } = new ListNode();
@@ -357,11 +380,17 @@ namespace AutoExile
         [Submenu(CollapsedByDefault = true)]
         public class LootSettings
         {
-            [Menu("Skip Low-Value Uniques", "Skip unique items below the minimum chaos value.")]
-            public ToggleNode SkipLowValueUniques { get; set; } = new ToggleNode(false);
+            [Menu("Skip Low-Value Uniques", "Skip unique items below the minimum value threshold.")]
+            public ToggleNode SkipLowValueUniques { get; set; } = new ToggleNode(true);
 
-            [Menu("Min Unique Chaos Value", "Minimum chaos value for a unique to be picked up.")]
-            public RangeNode<int> MinUniqueChaosValue { get; set; } = new RangeNode<int>(10, 1, 100);
+            [Menu("Min Unique Chaos Value", "Minimum chaos value for a unique to be picked up (used when Min Unique Divine Value is 0).")]
+            public RangeNode<int> MinUniqueChaosValue { get; set; } = new RangeNode<int>(10, 1, 5000);
+
+            [Menu("Min Unique Divine Value (0=use Chaos)", "Minimum Divine Orb value for a unique to be picked up (multiplied by live poe.ninja Divine price).")]
+            public RangeNode<int> MinUniqueDivineValue { get; set; } = new RangeNode<int>(5, 0, 50);
+
+            [Menu("Skip Unpriced (0c) Junk Uniques", "Skip 0c/unpriced unique gear bases while still keeping MustLootUniques and T0 bases (Heavy/Leather Belt, Amethyst Flask, Jewels).")]
+            public ToggleNode SkipUnpricedUniques { get; set; } = new ToggleNode(true);
 
             [Menu("Min Chaos Per Slot (0=off)", "Minimum chaos value per inventory slot. 0 to disable.")]
             public RangeNode<int> MinChaosPerSlot { get; set; } = new RangeNode<int>(0, 0, 10);
@@ -450,7 +479,7 @@ namespace AutoExile
             public RangeNode<float> MinCoverage { get; set; } = new RangeNode<float>(0.85f, 0f, 1f);
 
             [Menu("Prioritize Boss Completion", "Focus navigation on finding the Boss Arena / map boss, guarantee the boss kill (Map Complete), and exit once boss loot is collected instead of clearing 100% of trash.")]
-            public ToggleNode PrioritizeBossCompletion { get; set; } = new ToggleNode(true);
+            public ToggleNode PrioritizeBossCompletion { get; set; } = new ToggleNode(false);
 
             // ── Atlas setup (pre-populated by strategy defaults, user can override) ──
 
@@ -527,7 +556,8 @@ namespace AutoExile
         public class HeistSettings
         {
             [Menu("Companion Interact Key", "Key to press near doors/chests for companion interaction (default V).")]
-            public System.Windows.Forms.Keys CompanionInteractKey { get; set; } = System.Windows.Forms.Keys.V;
+            [Newtonsoft.Json.JsonConverter(typeof(FlexibleHotkeyNodeConverter))]
+            public HotkeyNodeV2 CompanionInteractKey { get; set; } = new HotkeyNodeV2(Keys.V);
 
             [Menu("Alert Threshold %", "Stop opening side chests above this alert level.")]
             public RangeNode<float> AlertThreshold { get; set; } = new RangeNode<float>(70f, 20f, 95f);
@@ -746,6 +776,7 @@ namespace AutoExile
             public HarvestMechanicSettings Harvest { get; set; } = new HarvestMechanicSettings();
             public WishesMechanicSettings Wishes { get; set; } = new WishesMechanicSettings();
             public EssenceMechanicSettings Essence { get; set; } = new EssenceMechanicSettings();
+            public LegionMechanicSettings Legion { get; set; } = new LegionMechanicSettings();
             public RitualMechanicSettings Ritual { get; set; } = new RitualMechanicSettings();
             public AuguryMechanicSettings Augury { get; set; } = new AuguryMechanicSettings();
             public EldritchAltarSettings EldritchAltar { get; set; } = new EldritchAltarSettings();
@@ -938,6 +969,28 @@ namespace AutoExile
         }
 
         [Submenu(CollapsedByDefault = false)]
+        public class LegionMechanicSettings
+        {
+            public LegionMechanicSettings()
+            {
+                Mode.SetListValues(new List<string> { "Skip", "Optional", "Required" });
+                Mode.Value = "Optional";
+            }
+
+            [Menu("Mode", "Skip=ignore, Optional=do Legion monoliths if found, Required=must complete for map done.")]
+            public ListNode Mode { get; set; } = new ListNode();
+
+            [Menu("Exit After", "Exit map right after Legion encounter completes.")]
+            public ToggleNode ExitAfter { get; set; } = new ToggleNode(false);
+
+            [Menu("Stasis Break Duration (s)", "How many seconds to spend breaking frozen Legion monsters before fighting released waves.")]
+            public RangeNode<float> StasisDurationSeconds { get; set; } = new RangeNode<float>(15f, 8f, 25f);
+
+            [Menu("Loot Sweep Seconds", "Seconds to sweep rewards (splinters, emblems, currency, maps) after clearing Legion.")]
+            public RangeNode<float> LootSweepSeconds { get; set; } = new RangeNode<float>(4f, 1.5f, 12f);
+        }
+
+        [Submenu(CollapsedByDefault = false)]
         public class RitualMechanicSettings
         {
             public RitualMechanicSettings()
@@ -978,16 +1031,16 @@ namespace AutoExile
             public ToggleNode InvokeFatesAtBoss { get; set; } = new ToggleNode(true);
 
             [Menu("S-Tier Rewards (100)", "Comma-separated chase reward keywords (highest priority, always tripled on boss).")]
-            public TextNode RewardTierS { get; set; } = new TextNode("Mirror,Hinekora,Fracturing,Divine Orb,Reflective Mist,Reflecting Mist,Sacred Orb,Annulment Orb,Exalted Orb,Exceptional Support,Exceptional,Awakened,Enlighten,Empower,Enhance,Gem-Modifier");
+            public TextNode RewardTierS { get; set; } = new TextNode("Mirror,Hinekora,Fracturing,Divine Orb,Reflective Mist,Reflecting Mist,Sacred Orb,Annulment Orb,Exalted Orb,Exceptional Support,Exceptional,Awakened,Enlighten Support,Empower Support,Enhance Support,Gem-Modifier");
 
-            [Menu("A-Tier Rewards (60)", "Comma-separated high-profit reward keywords.")]
-            public TextNode RewardTierA { get; set; } = new TextNode("Valuable Currency,Opulent,Dreadmaiden,Sacrament,Stacked Deck,Divination Card,Unique Jewellery,Unique Ring,Unique Amulet,Unique Belt,Unique Jewel,Threads of Creation,Thread,Scarab,Eldritch,Viscera,Grim Fate,Ordered Fate,Soul Core");
+            [Menu("A-Tier Rewards (75)", "Comma-separated high-profit reward keywords.")]
+            public TextNode RewardTierA { get; set; } = new TextNode("Valuable Currency,Opulent,Dreadmaiden,Sacrament,Stacked Deck,Divination Card,Threads of Creation,Thread,Item Rarity,IncreasedRarity,Rarity,Viscera,Scarab,Ordered Fate,Grim Fate,Soul Core");
 
-            [Menu("B-Tier Rewards (30)", "Comma-separated solid mid-tier reward keywords.")]
-            public TextNode RewardTierB { get; set; } = new TextNode("Currency,Essence,Fragment,Catalyst,Oil,Fossil,Unique Armour,Unique Weapon,Unique Flask,Unique,Item Rarity,Rare Map,Map");
+            [Menu("B-Tier Rewards (42)", "Comma-separated solid mid-tier reward keywords.")]
+            public TextNode RewardTierB { get; set; } = new TextNode("Currency,Eldritch,Fragment,Essence,Catalyst,Oil,Fossil,Unique Jewel,Rare Map,Map");
 
-            [Menu("C-Tier Rewards (8)", "Comma-separated low-priority filler reward keywords.")]
-            public TextNode RewardTierC { get; set; } = new TextNode("Quality,Gem,Rare,Gold");
+            [Menu("C-Tier Rewards (6)", "Comma-separated low-priority filler reward keywords.")]
+            public TextNode RewardTierC { get; set; } = new TextNode("Unique Jewellery,Unique Ring,Unique Amulet,Unique Belt,Unique Armour,Unique Weapon,Unique Flask,Unique,Quality,Gem,Rare,Gold");
 
             [Menu("Fate Name Bonuses", "Comma-separated FateName:Weight bonuses (e.g. Viscera-spawning Fates in PoE 3.30.0c).")]
             public TextNode FateNameBonuses { get; set; } = new TextNode("Savage:28,Pestilent:28,Sadist:28,Opulent:20,Dreadmaiden:16");
@@ -1002,6 +1055,12 @@ namespace AutoExile
             [Menu("Enabled", "Click eldritch altars during mapping when a choice scores above the threshold.")]
             public ToggleNode Enabled { get; set; } = new ToggleNode(true);
 
+            [Menu("Blue Altars (Eater of Worlds)", "Click Eater of Worlds (blue / Tangle) altars.")]
+            public ToggleNode BlueAltars { get; set; } = new ToggleNode(true);
+
+            [Menu("Red Altars (Searing Exarch)", "Click Searing Exarch (red / Cleansing Fire) altars.")]
+            public ToggleNode RedAltars { get; set; } = new ToggleNode(true);
+
             [Menu("Min Score Threshold", "Only take an altar if the best choice's net score (positive - negative weights) is at or above this value. Higher = pickier. 0 = take anything not net-negative.")]
             public RangeNode<int> MinScoreThreshold { get; set; } = new RangeNode<int>(0, -500, 500);
 
@@ -1010,6 +1069,7 @@ namespace AutoExile
             /// Positive = reward, negative = danger. Overrides the built-in defaults.
             /// Managed via web UI altar mod editor.
             /// </summary>
+            [IgnoreMenu]
             public Dictionary<string, int> ModWeights { get; set; } = new();
         }
 
@@ -1193,7 +1253,7 @@ namespace AutoExile
             public RangeNode<float> LootSweepTimeoutSeconds { get; set; } = new RangeNode<float>(5f, 3f, 60f);
 
             [Menu("Portal Key", "Hotkey to scroll a portal in-game (used to open a portal back to hideout). Match your in-game keybinding.")]
-            public HotkeyNode PortalKey { get; set; } = new HotkeyNode(Keys.F);
+            public HotkeyNodeV2 PortalKey { get; set; } = new HotkeyNodeV2(Keys.F);
 
             [Menu("Max Runtime (minutes)", "Stop the bot after this many minutes of *active* runtime (paused time doesn't count). 0 = no limit. Default 300 = 5 hours.")]
             public RangeNode<int> MaxRuntimeMinutes { get; set; } = new RangeNode<int>(300, 0, 1440);
@@ -1203,16 +1263,37 @@ namespace AutoExile
         public class MapRollingSettings
         {
             [Menu("Min Map Tier", "Minimum map tier to pick from stash. 0 = any tier.")]
-            public RangeNode<int> MinMapTier { get; set; } = new RangeNode<int>(0, 0, 16);
+            public RangeNode<int> MinMapTier { get; set; } = new RangeNode<int>(16, 0, 16);
 
             [Menu("Dangerous Map Mods", "Comma-separated mod group names to avoid. Maps with any of these get rerolled (e.g. MapElementalReflect, MapPhysicalReflect, MapNoRegen, MapHexproof, MapCannotLeech).")]
-            public TextNode DangerousMapMods { get; set; } = new TextNode("MapElementalReflect,MapPhysicalReflect,MapNoRegen,MapCannotLeech");
+            public TextNode DangerousMapMods { get; set; } = new TextNode("MapElementalReflect,MapPhysicalReflect,MapNoRegen,MapCannotLeech,MapPlayerMaxResists");
 
             [Menu("Min Map Quantity %", "Minimum item-quantity % on maps before running. 0 = don't check. Maps below this get rerolled.")]
-            public RangeNode<int> MinMapQuantity { get; set; } = new RangeNode<int>(0, 0, 150);
+            public RangeNode<int> MinMapQuantity { get; set; } = new RangeNode<int>(70, 0, 150);
 
             [Menu("Use Chisels", "Apply standard Cartographer's Chisels to non-corrupted maps below 20% quality (never uses Maven's Chisels).")]
-            public ToggleNode UseChisels { get; set; } = new ToggleNode(false);
+            public ToggleNode UseChisels { get; set; } = new ToggleNode(true);
+
+            [Menu("Use Exalted Orbs", "Apply Exalted Orb to safe Rare maps with fewer than 6 explicit mods before Vaal Orb (mods are re-checked after each Exalt).")]
+            public ToggleNode UseExaltedOrbs { get; set; } = new ToggleNode(true);
+
+            [Menu("Use Vaal Orbs", "Apply Vaal Orb to safe chiselled Rare maps (Vaal-bricked maps with dangerous mods or T17 upgrades are automatically stashed into the dump tab).")]
+            public ToggleNode UseVaalOrbs { get; set; } = new ToggleNode(true);
+
+            [Menu("Allow Unidentified Corrupted", "Allow running corrupted unidentified maps created by Vaal Orb (+30% IIQ bonus since pre-Vaal mods were verified safe).")]
+            public ToggleNode AllowUnidentifiedCorrupted { get; set; } = new ToggleNode(true);
+
+            [Menu("Auto-Buy Maps When Empty", "Automatically buy T16 maps via PoE's in-game Market (asynchronous Merchant Tab) when stash runs out of MinMapTier+ maps.")]
+            public ToggleNode AutoBuyMapsWhenEmpty { get; set; } = new ToggleNode(true);
+
+            [Menu("Auto-Buy Batch Count", "How many maps to purchase per Market restock trip.")]
+            public RangeNode<int> AutoBuyBatchCount { get; set; } = new RangeNode<int>(25, 1, 30);
+
+            [Menu("Auto-Buy Max Chaos / Map", "Maximum price per map in Chaos Orbs (cheap sub-chaos orbs like Chromatic/Alchemy/Vaal are also allowed up to 2x). Divine/Exalted are strictly blocked.")]
+            public RangeNode<int> AutoBuyMaxChaosPerMap { get; set; } = new RangeNode<int>(10, 1, 30);
+
+            [Menu("Auto-Buy Min Gold Reserve", "Never spend Gold below this reserve when auto-buying maps from the Market.")]
+            public RangeNode<int> AutoBuyMinGoldReserve { get; set; } = new RangeNode<int>(50000, 0, 500000);
         }
 
         [Submenu(CollapsedByDefault = false)]
@@ -1270,6 +1351,12 @@ namespace AutoExile
             [Menu("Slot 5", "Item path/name for slot 5. Requires 5th slot unlocked in-game.")]
             public TextNode Slot5 { get; set; } = new TextNode("");
 
+            [Menu("Map Thread Name (3.30)", "Thread type to keep active in the PoE 3.30 circular Thread slot (e.g. 'Legion Thread'). Empty = leave untouched.")]
+            public TextNode ThreadName { get; set; } = new TextNode("");
+
+            [Menu("Map Thread Count (3.30)", "Number of threads per map (1-8). 0 = do not modify threads.")]
+            public RangeNode<int> ThreadCount { get; set; } = new RangeNode<int>(0, 0, 8);
+
             /// <summary>Returns non-empty slot values in order.</summary>
             public List<string> ActiveSlots()
             {
@@ -1320,6 +1407,36 @@ namespace AutoExile
 
             [Menu("Pay Currency", "Currency BaseName to use when buying from Faustus (e.g. 'Chaos Orb' or 'Divine Orb').")]
             public TextNode FaustusPayCurrency { get; set; } = new TextNode("Chaos Orb");
+
+            [Menu("Auto-Liquidate Stash at Faustus", "Automatically convert excess small currency / cheap scarabs -> Chaos -> Divine at Faustus when dump tabs fill up or periodically.")]
+            public ToggleNode EnableAutoLiquidate { get; set; } = new ToggleNode(true);
+
+            [Menu("Liquidate Every N Maps", "Also run a quick Faustus compaction every N maps even before tabs overflow (0 = overflow / low craft currency only).")]
+            public RangeNode<int> LiquidateEveryNMaps { get; set; } = new RangeNode<int>(5, 0, 30);
+
+            [Menu("Sell Excess Small Currency", "Sell excess small currency stacks (above crafting reserves) for Chaos Orbs.")]
+            public ToggleNode LiquidateSmallCurrency { get; set; } = new ToggleNode(true);
+
+            [Menu("Sell Excess Cheap Scarabs", "Sell accumulated scarab stacks (>= 10) for Chaos Orbs to free stash space.")]
+            public ToggleNode LiquidateCheapScarabs { get; set; } = new ToggleNode(true);
+
+            [Menu("Convert Excess Chaos -> Divine", "Buy Divine Orbs with excess Chaos Orbs once Chaos exceeds the trigger threshold.")]
+            public ToggleNode LiquidateChaosToDivine { get; set; } = new ToggleNode(true);
+
+            [Menu("Chaos -> Divine Trigger", "Start converting Chaos Orbs to Divine Orbs when total Chaos stock reaches at least this amount.")]
+            public RangeNode<int> ChaosToDivineTrigger { get; set; } = new RangeNode<int>(600, 150, 5000);
+
+            [Menu("Chaos Orb Reserve", "Always keep at least this many Chaos Orbs untouched for crafting and map buying.")]
+            public RangeNode<int> ChaosReserve { get; set; } = new RangeNode<int>(200, 50, 2000);
+
+            [Menu("Auto-Restock Crafting Orbs", "When map crafting runs out of Alchemy/Scouring orbs, automatically buy a small batch from Faustus.")]
+            public ToggleNode AutoRestockCraftingCurrency { get; set; } = new ToggleNode(true);
+
+            [Menu("Faustus Min Gold Reserve", "Never spend Gold below this reserve on Faustus currency exchange trades.")]
+            public RangeNode<int> MinGoldReserve { get; set; } = new RangeNode<int>(40000, 0, 500000);
+
+            [Menu("Max Price Deviation %", "Safety guard: skip any Faustus trade whose live ratio is more than this % worse than poe.ninja.")]
+            public RangeNode<int> MaxPriceDeviationPercent { get; set; } = new RangeNode<int>(25, 5, 50);
         }
 
         [Submenu(CollapsedByDefault = true)]
@@ -1338,5 +1455,78 @@ namespace AutoExile
             public RangeNode<int> MinChaosValueNotification { get; set; } = new RangeNode<int>(100, 0, 10000);
         }
 
+        /// <summary>
+        /// Deserializes HotkeyNodeV2 from either standard object format ({"Value": {"Key": 86}}, {"Value": 86}) or legacy
+        /// raw Keys integer/string format (86 / "V") so existing AutoExile_settings.json files
+        /// never fail to load on startup.
+        /// </summary>
+        public sealed class FlexibleHotkeyNodeConverter : Newtonsoft.Json.JsonConverter<HotkeyNodeV2>
+        {
+            public override HotkeyNodeV2 ReadJson(
+                Newtonsoft.Json.JsonReader reader,
+                Type objectType,
+                HotkeyNodeV2? existingValue,
+                bool hasExistingValue,
+                Newtonsoft.Json.JsonSerializer serializer)
+            {
+                var target = existingValue ?? new HotkeyNodeV2(Keys.V);
+                try
+                {
+                    if (reader.TokenType == Newtonsoft.Json.JsonToken.Integer && reader.Value != null)
+                    {
+                        target.Value = new HotkeyNodeV2.HotkeyNodeValue((Keys)Convert.ToInt32(reader.Value), false);
+                        return target;
+                    }
+                    if (reader.TokenType == Newtonsoft.Json.JsonToken.String && reader.Value is string s)
+                    {
+                        if (Enum.TryParse<Keys>(s, ignoreCase: true, out var parsed))
+                            target.Value = new HotkeyNodeV2.HotkeyNodeValue(parsed, false);
+                        return target;
+                    }
+                    if (reader.TokenType == Newtonsoft.Json.JsonToken.StartObject)
+                    {
+                        var jo = Newtonsoft.Json.Linq.JObject.Load(reader);
+                        var valTok = jo["Value"] ?? jo["value"];
+                        if (valTok != null)
+                        {
+                            if (valTok.Type == Newtonsoft.Json.Linq.JTokenType.Integer)
+                                target.Value = new HotkeyNodeV2.HotkeyNodeValue((Keys)(int)valTok, false);
+                            else if (valTok.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                                     Enum.TryParse<Keys>((string?)valTok, ignoreCase: true, out var parsed))
+                                target.Value = new HotkeyNodeV2.HotkeyNodeValue(parsed, false);
+                            else if (valTok.Type == Newtonsoft.Json.Linq.JTokenType.Object)
+                            {
+                                var keyTok = valTok["Key"] ?? valTok["key"];
+                                var win = (bool?)(valTok["Win"] ?? valTok["win"]) ?? false;
+                                if (keyTok?.Type == Newtonsoft.Json.Linq.JTokenType.Integer)
+                                    target.Value = new HotkeyNodeV2.HotkeyNodeValue((Keys)(int)keyTok, win);
+                                else if (keyTok?.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                                         Enum.TryParse<Keys>((string?)keyTok, ignoreCase: true, out var parsedNested))
+                                    target.Value = new HotkeyNodeV2.HotkeyNodeValue(parsedNested, win);
+                            }
+                        }
+                        return target;
+                    }
+                }
+                catch { }
+                return target;
+            }
+
+            public override void WriteJson(
+                Newtonsoft.Json.JsonWriter writer,
+                HotkeyNodeV2? value,
+                Newtonsoft.Json.JsonSerializer serializer)
+            {
+                writer.WriteStartObject();
+                writer.WritePropertyName("Value");
+                writer.WriteStartObject();
+                writer.WritePropertyName("Key");
+                writer.WriteValue((int)(value?.Value.Key ?? Keys.V));
+                writer.WritePropertyName("Win");
+                writer.WriteValue(value?.Value.Win ?? false);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            }
+        }
     }
 }

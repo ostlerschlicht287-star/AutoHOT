@@ -188,8 +188,9 @@ namespace AutoExile.WebServer
             try
             {
                 var lines = File.ReadAllLines(filePath);
-                foreach (var line in lines)
+                foreach (var rawLine in lines)
                 {
+                    var line = rawLine.Trim('\0', ' ', '\t', '\r', '\n');
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     try
                     {

@@ -16,8 +16,29 @@ namespace AutoExile.Systems
         // Price service — set by BotCore each tick
         public NinjaPriceService? PriceService { get; set; }
 
+        /// <summary>
+        /// Universal minimum value floor (0.5 chaos) for tradeable items, uniques, cluster jewels,
+        /// gems, and gear. Unpriced (0c) uniques/clusters shown by the in-game PoE filter are NEVER skipped.
+        /// </summary>
+        public const double UniversalMinChaosValue = 0.5;
+
         // Configurable thresholds
-        public int MinUniqueChaosValue { get; set; } = 5;
+        public int MinUniqueChaosValue { get; set; } = 10;
+
+        /// <summary>Minimum Divine Orb value for a unique to be picked up (multiplied by live Divine price; 0 = use MinUniqueChaosValue).</summary>
+        public int MinUniqueDivineValue { get; set; } = 5;
+
+        /// <summary>When true, skip 0c/unpriced unique gear bases except MustLootUniques and narrow T0 bases.</summary>
+        public bool SkipUnpricedUniques { get; set; } = true;
+
+        private static readonly HashSet<string> UnpricedT0Bases = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Heavy Belt", "Leather Belt", "Amethyst Flask",
+            "Crimson Jewel", "Cobalt Jewel", "Viridian Jewel", "Prismatic Jewel", "Timeless Jewel",
+            "Large Cluster Jewel", "Medium Cluster Jewel", "Small Cluster Jewel",
+            "Unset Ring", "Gold Ring", "Diamond Flask", "Quartz Flask", "Topaz Flask",
+            "Ruby Flask", "Sapphire Flask", "Silver Flask", "Jade Flask", "Granite Flask", "Stibnite Flask",
+        };
         public bool SkipLowValueUniques { get; set; } = true;
 
         /// <summary>
@@ -71,7 +92,7 @@ namespace AutoExile.Systems
         private DateTime _toggleStartTime;
         private DateTime _lastToggleAttempt = DateTime.MinValue;
         private int _preToggleLabelCount;
-        private const int ToggleDelayMs = 500;
+        private const int ToggleDelayMs = 250;
 
         public enum LabelTogglePhase
         {
@@ -167,7 +188,6 @@ namespace AutoExile.Systems
 
             try
             {
-                var seenGoldIds = new HashSet<long>();
                 var labels = gc.IngameState.IngameUi.ItemsOnGroundLabelElement.VisibleGroundItemLabels;
                 if (labels != null)
                 {
@@ -188,26 +208,9 @@ namespace AutoExile.Systems
 
                         var itemName = label.Label.Text ?? "?";
 
-                        // Gold — actively walk over nearby piles (no click needed, auto-vacuum in PoE)
+                        // Gold auto-vacuums passively while running in PoE — never scan or detour for Gold piles
                         if (itemName.EndsWith(" Gold", StringComparison.OrdinalIgnoreCase))
-                        {
-                            float goldDist = worldItemEntity.DistancePlayer;
-                            if (goldDist <= 95f)
-                            {
-                                seenGoldIds.Add(worldItemEntity.Id);
-                                _candidates.Add(new LootCandidate
-                                {
-                                    Entity = worldItemEntity,
-                                    ItemName = itemName,
-                                    Distance = goldDist,
-                                    ChaosValue = 0.0,
-                                    InventorySlots = 0,
-                                    ChaosPerSlot = 0.0,
-                                    IsGold = true,
-                                });
-                            }
                             continue;
-                        }
 
                         // ── Check scan cache: skip component reads for already-evaluated items ──
                         if (_scanCache.TryGetValue(worldItemEntity.Id, out var cached))
@@ -251,38 +254,7 @@ namespace AutoExile.Systems
                     }
                 }
 
-                // Fallback Gold entity scan: catches Gold piles whose ground labels flickered,
-                // stacked off-screen, or were hidden while still lying on the floor nearby.
-                if (gc.EntityListWrapper.ValidEntitiesByType.TryGetValue(EntityType.WorldItem, out var worldItems))
-                {
-                    foreach (var wi in worldItems)
-                    {
-                        if (wi == null || !wi.IsValid) continue;
-                        if (seenGoldIds.Contains(wi.Id)) continue;
-                        if (_failedEntities.TryGetValue(wi.Id, out var failEntry) && !failEntry.IsExpired) continue;
-
-                        float dist = wi.DistancePlayer;
-                        if (dist > 85f) continue;
-
-                        if (wi.TryGetComponent<WorldItem>(out var worldComp) &&
-                            worldComp.ItemEntity is { IsValid: true } inner &&
-                            inner.Path != null &&
-                            inner.Path.Contains("Gold", StringComparison.OrdinalIgnoreCase))
-                        {
-                            seenGoldIds.Add(wi.Id);
-                            _candidates.Add(new LootCandidate
-                            {
-                                Entity = wi,
-                                ItemName = "Gold",
-                                Distance = dist,
-                                ChaosValue = 0.0,
-                                InventorySlots = 0,
-                                ChaosPerSlot = 0.0,
-                                IsGold = true,
-                            });
-                        }
-                    }
-                }
+                // Gold auto-vacuums passively while running — skip fallback WorldItem Gold scans completely.
 
                 // Always sort nearest first — efficient pathing beats value optimization
                 _candidates.Sort((a, b) => a.Distance.CompareTo(b.Distance));
@@ -310,8 +282,43 @@ namespace AutoExile.Systems
 
             var itemPath = itemEntity?.Path ?? "";
 
-            // Skip quest items first (cannot be stashed / not loot)
-            if (IgnoreQuestItems && !string.IsNullOrEmpty(itemPath) &&
+            // Explicit tradeable/boss-key league items (e.g. PoE 3.30 "The Black Barya", Foulborn orbs,
+            // Invitations, Reliquary Keys, Puzzle Boxes, Memories, Ultimatums) must ALWAYS be looted even
+            // if unpriced on poe.ninja (0c) or placed under a Quest/League path!
+            bool isTradeableBossOrLeagueKey =
+                itemName.Contains("Barya", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Foulborn", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Forbidden Tome", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Reliquary Key", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Vault Key", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Puzzle Box", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Valdo", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Voidborn", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Invitation", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Logbook", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Omen of ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Tattoo of ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Runegraft", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Inscribed Ultimatum", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Memory of ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Offering to the Goddess", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Gift to the Goddess", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Dedication to the Goddess", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Tribute to the Goddess", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Simulacrum", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Breachstone", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Scout Report", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Wombgift", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Bloodline", StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrEmpty(itemPath) &&
+                 (itemPath.Contains("Barya", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("Foulborn", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("BossKey", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("AtlasMemories", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("Reliquary", StringComparison.OrdinalIgnoreCase)));
+
+            // Skip generic quest items (cannot be stashed / not loot), except explicit boss/league keys
+            if (!isTradeableBossOrLeagueKey && IgnoreQuestItems && !string.IsNullOrEmpty(itemPath) &&
                 itemPath.Contains("/Quest", StringComparison.OrdinalIgnoreCase))
                 return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
 
@@ -329,24 +336,54 @@ namespace AutoExile.Systems
                   itemPath.Contains("DivinationCard", StringComparison.OrdinalIgnoreCase))) ||
                 itemName.Contains("Stacked Deck", StringComparison.OrdinalIgnoreCase);
 
+            bool isNonCurrencyPath = !string.IsNullOrEmpty(itemPath) &&
+                (itemPath.Contains("Metadata/Items/Gems/", StringComparison.OrdinalIgnoreCase) ||
+                 itemPath.Contains("Metadata/Items/Jewels/", StringComparison.OrdinalIgnoreCase) ||
+                 itemPath.Contains("Metadata/Items/Rings/", StringComparison.OrdinalIgnoreCase) ||
+                 itemPath.Contains("Metadata/Items/Amulets/", StringComparison.OrdinalIgnoreCase) ||
+                 itemPath.Contains("Metadata/Items/Belts/", StringComparison.OrdinalIgnoreCase) ||
+                 itemPath.Contains("Metadata/Items/Weapons/", StringComparison.OrdinalIgnoreCase) ||
+                 itemPath.Contains("Metadata/Items/Armours/", StringComparison.OrdinalIgnoreCase) ||
+                 itemPath.Contains("Metadata/Items/Flasks/", StringComparison.OrdinalIgnoreCase) ||
+                 itemPath.Contains("Metadata/Items/Quivers/", StringComparison.OrdinalIgnoreCase));
+            bool isUniqueItem = itemEntity != null && itemEntity.TryGetComponent<Mods>(out var itemModsCheck) &&
+                itemModsCheck.ItemRarity == ItemRarity.Unique;
+
             bool isCurrency =
                 (!string.IsNullOrEmpty(itemPath) &&
                  (itemPath.Contains("Metadata/Items/Currency/", StringComparison.OrdinalIgnoreCase) ||
                   itemPath.Contains("/Currency/", StringComparison.OrdinalIgnoreCase))) ||
-                IsCurrencyLabelName(itemName);
+                (!isNonCurrencyPath && !isUniqueItem && IsCurrencyLabelName(itemName));
 
             bool isMapOrFragment =
                 (!string.IsNullOrEmpty(itemPath) &&
                  (itemPath.Contains("Metadata/Items/Maps/", StringComparison.OrdinalIgnoreCase) ||
                   itemPath.Contains("Metadata/Items/MapFragments/", StringComparison.OrdinalIgnoreCase) ||
-                  itemPath.Contains("Metadata/Items/Scarabs/", StringComparison.OrdinalIgnoreCase))) ||
+                  itemPath.Contains("Metadata/Items/Scarabs/", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("Metadata/Items/Legion/", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("Metadata/Items/Heist/", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("Metadata/Items/Delve/", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("Metadata/Items/Ultimatum/", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("Metadata/Items/Expedition/", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("Metadata/Items/Harvest/", StringComparison.OrdinalIgnoreCase) ||
+                  itemPath.Contains("Metadata/Items/Sanctum/", StringComparison.OrdinalIgnoreCase))) ||
                 (itemEntity != null && itemEntity.HasComponent<MapKey>()) ||
                 itemName.StartsWith("Map (", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains(" Map", StringComparison.OrdinalIgnoreCase) ||
-                itemName.Contains("Scarab", StringComparison.OrdinalIgnoreCase);
+                itemName.Contains("Scarab", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Timeless ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Splinter", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Emblem", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Incubator", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Blueprint", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Contract", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Rogue's Marker", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Fragment of ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Mortal ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Sacrifice at ", StringComparison.OrdinalIgnoreCase);
 
             bool isLeaguePriorityDrop =
-                isThread || isDivinationCard || isCurrency || isMapOrFragment ||
+                isTradeableBossOrLeagueKey || isThread || isDivinationCard || isCurrency || isMapOrFragment ||
                 itemName.Contains("Viscera", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Grim Fate", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Ordered Fate", StringComparison.OrdinalIgnoreCase) ||
@@ -356,7 +393,26 @@ namespace AutoExile.Systems
                 itemName.Contains("Divine Vessel", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Allflame", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Lifeforce", StringComparison.OrdinalIgnoreCase) ||
-                itemName.Contains("Sacred Blossom", StringComparison.OrdinalIgnoreCase);
+                itemName.Contains("Sacred Blossom", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Delirium Orb", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Tainted ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Sacred ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Veiled ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Awakener", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Maven", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Crescent", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Reflecting", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Reflective", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Vial of ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Blessing of ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Deafening ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Shrieking ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Screaming ", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Remnant of Corruption", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Coffin", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Silver Coin", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Eldritch", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Graft", StringComparison.OrdinalIgnoreCase);
 
             bool isMustLoot = isLeaguePriorityDrop ||
                 (MustLootItems.Count > 0 && MustLootItems.Any(m =>
@@ -366,10 +422,71 @@ namespace AutoExile.Systems
             {
                 double mustLootChaos = 0;
                 try { mustLootChaos = GetPriceResult(gc, priceEntity).MaxChaosValue; } catch { }
+
+                // When MinChaosPerSlot >= 1 (speed-farming mode), skip penny basic orbs & low-tier maps
+                // worth < MinChaosPerSlot so the bot never wastes 30-60s/map bending over for 0c Whetstones,
+                // Jeweller's, Fusings, Chromatics, Alchs, or Scrolls. Big stacks (>= MinChaosPerSlot) and
+                // ALL real currency (Chaos/Divine/Exalt/Vaal/Scour/Chisel/Regret), DivCards, Stacked Decks,
+                // Threads, Scarabs, Fragments, Essences, Lifeforce, and T14+ Maps are ALWAYS looted!
+                if (MinChaosPerSlot >= 1 && mustLootChaos < MinChaosPerSlot)
+                {
+                    bool isPennyOrb =
+                        itemName.Contains("Whetstone", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Armourer's Scrap", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Scroll of Wisdom", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Portal Scroll", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Scroll Fragment", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Transmutation", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Augmentation", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Alteration", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Orb of Chance", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Chromatic Orb", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Jeweller's Orb", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Orb of Fusing", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Orb of Alchemy", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Alchemy Shard", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Orb of Binding", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Glassblower's Bauble", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Engineer's Orb", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Instilling Orb", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Enkindling Orb", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Rogue's Marker", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Lesser Eldritch Ichor", StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains("Lesser Eldritch Ember", StringComparison.OrdinalIgnoreCase);
+
+                    // Skip dirt-cheap non-Legion/non-Abyss threads (< 1.0c, e.g. 0.3c Blight/Ritual/Betrayal/Expedition threads)
+                    bool isCheapJunkThread = isThread && mustLootChaos > 0 && mustLootChaos < 1.0 &&
+                        !itemName.Contains("Legion", StringComparison.OrdinalIgnoreCase) &&
+                        !itemName.Contains("Abyss", StringComparison.OrdinalIgnoreCase) &&
+                        !itemName.Contains("Harvest", StringComparison.OrdinalIgnoreCase) &&
+                        !itemName.Contains("Delirium", StringComparison.OrdinalIgnoreCase);
+
+                    bool isLowTierMap =
+                        itemName.StartsWith("Map (Tier ", StringComparison.OrdinalIgnoreCase) &&
+                        !itemName.Contains("Tier 16", StringComparison.OrdinalIgnoreCase) &&
+                        !itemName.Contains("Tier 17", StringComparison.OrdinalIgnoreCase);
+
+                    if (isPennyOrb || isCheapJunkThread || isLowTierMap)
+                    {
+                        LastSkipReason = $"Skipped low-value orb/thread/map '{itemName}' ({mustLootChaos:F2}c < {MinChaosPerSlot}c)";
+                        return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
+                    }
+                }
+
+                bool highPriorityMustLoot =
+                    mustLootChaos >= 5.0 ||
+                    isDivinationCard ||
+                    (isThread && (mustLootChaos >= 1.5 || itemName.Contains("Legion", StringComparison.OrdinalIgnoreCase) || itemName.Contains("Abyss", StringComparison.OrdinalIgnoreCase))) ||
+                    itemName.Contains("Divine", StringComparison.OrdinalIgnoreCase) ||
+                    itemName.Contains("Tier 16", StringComparison.OrdinalIgnoreCase) ||
+                    itemName.Contains("Tier 17", StringComparison.OrdinalIgnoreCase) ||
+                    itemName.Contains("Emblem", StringComparison.OrdinalIgnoreCase) ||
+                    itemName.Contains("Stacked Deck", StringComparison.OrdinalIgnoreCase);
+
                 return new CachedScanResult
                 {
                     ShouldLoot = true,
-                    AlwaysBacktrack = true,
+                    AlwaysBacktrack = highPriorityMustLoot,
                     ItemName = itemName,
                     ChaosValue = mustLootChaos,
                     InventorySlots = 1,
@@ -410,19 +527,18 @@ namespace AutoExile.Systems
                     {
                         bool isSixLink = itemEntity.TryGetComponent<Sockets>(out var socks) &&
                                          socks.LargestLinkSize >= 6;
-                        bool isSynth = HasSynthesisedImplicit(itemEntity);
-                        bool isFractured = gearMods != null && gearMods.CountFractured > 0;
-                        bool isTier5MagicFractured = isFractured && itemName.Contains("(Tier 5)", StringComparison.OrdinalIgnoreCase);
-                        if (!isSixLink && !isSynth && !isFractured && !isTier5MagicFractured && chaosValue < 2.0)
+                        // Skip non-Unique trash gear/jewellery/flasks (including random 0c fractured/synth Gold Rings)
+                        // unless 6-link or priced >= 3.0c — keeps bow mapping fast and stash tabs clean.
+                        if (!isSixLink && chaosValue < 3.0)
                         {
-                            LastSkipReason = $"Skipped junk gear/flask '{itemName}' ({chaosValue:F1}c)";
+                            LastSkipReason = $"Skipped junk gear/flask '{itemName}' ({chaosValue:F1}c < 3.0c)";
                             LogSkipEvent(worldItemEntity.Id, itemName, LastSkipReason, chaosValue);
                             return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
                         }
                     }
                 }
             }
-            else if (chaosValue < 1.0 &&
+            else if (chaosValue < UniversalMinChaosValue &&
                      !itemName.StartsWith("Map (", StringComparison.OrdinalIgnoreCase) &&
                      !itemName.Contains("Map", StringComparison.OrdinalIgnoreCase) &&
                      !itemName.Contains("Scarab", StringComparison.OrdinalIgnoreCase) &&
@@ -430,15 +546,13 @@ namespace AutoExile.Systems
                      !itemName.Contains("Blueprint", StringComparison.OrdinalIgnoreCase) &&
                      !itemName.Contains("Contract", StringComparison.OrdinalIgnoreCase))
             {
-                // Unhydrated itemEntity during FPS drop (no Path yet): do NOT permanently cache a skip,
-                // because Divination Cards (e.g. "The Fortunate") have no keyword in their title and
-                // need their Path hydrated on the next scan!
-                bool looksLikeJunkGear = itemName.Contains("(Tier ", StringComparison.OrdinalIgnoreCase) ||
-                                         itemName.Contains("Flask", StringComparison.OrdinalIgnoreCase);
+                // Unhydrated itemEntity during FPS drop (no Path yet): NEVER permanently cache a skip,
+                // because Divination Cards AND Unique Flasks (e.g. Progenesis = "Amethyst Flask") have
+                // generic labels until WorldItem.ItemEntity finishes hydrating on the next scan!
                 return new CachedScanResult
                 {
                     ShouldLoot = false,
-                    SkipCache = !looksLikeJunkGear,
+                    SkipCache = true,
                     ItemName = itemName,
                 };
             }
@@ -464,15 +578,19 @@ namespace AutoExile.Systems
                 return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
             }
 
-            if (FilterSynthesisedItems && ShouldSkipSynthesised(priceEntity, itemName))
+            if (FilterSynthesisedItems && ShouldSkipSynthesised(priceEntity, itemName, chaosValue))
             {
                 LogSkipEvent(worldItemEntity.Id, itemName, LastSkipReason, chaosValue);
                 return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
             }
 
+            bool isUniqueFinal = priceEntity.TryGetComponent<Mods>(out var finalMods) &&
+                                 finalMods.ItemRarity == ItemRarity.Unique;
+
             return new CachedScanResult
             {
                 ShouldLoot = true,
+                AlwaysBacktrack = isUniqueFinal || chaosValue >= 10.0,
                 ItemName = itemName,
                 ChaosValue = chaosValue,
                 InventorySlots = invSlots,
@@ -631,12 +749,15 @@ namespace AutoExile.Systems
 
             // Check if WorldItem entities exist nearby but we have no candidates
             int nearbyItems = 0;
-            foreach (var entity in gc.EntityListWrapper.ValidEntitiesByType[EntityType.WorldItem])
+            if (gc.EntityListWrapper.ValidEntitiesByType.TryGetValue(EntityType.WorldItem, out var worldItems))
             {
-                if (entity.DistancePlayer > 30) continue; // within loot range
-                if (_failedEntities.ContainsKey(entity.Id)) continue;
-                nearbyItems++;
-                if (nearbyItems >= 2) break; // enough to justify a toggle
+                foreach (var entity in worldItems)
+                {
+                    if (entity.DistancePlayer > 30) continue; // within loot range
+                    if (_failedEntities.ContainsKey(entity.Id)) continue;
+                    nearbyItems++;
+                    if (nearbyItems >= 2) break; // enough to justify a toggle
+                }
             }
 
             return nearbyItems >= 2;
@@ -755,13 +876,18 @@ namespace AutoExile.Systems
 
         /// <summary>
         /// Check if a non-unique cluster jewel should be skipped based on value.
+        /// Never skips unpriced (0c) cluster jewels shown by the in-game PoE filter.
         /// </summary>
         private bool ShouldSkipClusterJewel(PriceResult priceResult, string itemName)
         {
             var maxValue = priceResult.MaxChaosValue;
-            if (maxValue <= 0 || maxValue < MinClusterJewelChaosValue)
+            if (maxValue <= 0)
+                return false;
+
+            double effectiveMin = Math.Max(MinClusterJewelChaosValue, UniversalMinChaosValue);
+            if (maxValue < effectiveMin)
             {
-                LastSkipReason = $"Skipped cluster '{itemName}' ({maxValue:F0}c < {MinClusterJewelChaosValue}c)";
+                LastSkipReason = $"Skipped cluster '{itemName}' ({maxValue:F2}c < {effectiveMin:F1}c)";
                 return true;
             }
             return false;
@@ -769,7 +895,7 @@ namespace AutoExile.Systems
 
         private static bool IsNonUniqueClusterJewel(Entity entity, string itemName)
         {
-            if (!itemName.EndsWith("Cluster Jewel")) return false;
+            if (!itemName.Contains("Cluster Jewel", StringComparison.OrdinalIgnoreCase)) return false;
             if (!entity.TryGetComponent<Mods>(out var mods)) return false;
             return mods.ItemRarity != ItemRarity.Unique;
         }
@@ -837,7 +963,7 @@ namespace AutoExile.Systems
         }
 
         /// <summary>
-        /// Check if a skill gem should be skipped based on value and quality.
+        /// Check if a skill gem should be skipped based on value, level, and quality.
         /// </summary>
         private bool ShouldSkipGem(Entity entity, PriceResult priceResult, string itemName)
         {
@@ -845,15 +971,20 @@ namespace AutoExile.Systems
             if (AlwaysLoot20QualityGems && entity.TryGetComponent<Quality>(out var quality) && quality.ItemQuality >= 20)
                 return false;
 
+            // Level 21+ gems are always worth picking up
+            if (entity.TryGetComponent<SkillGem>(out var sg) && sg.Level >= 21)
+                return false;
+
             var maxValue = priceResult.MaxChaosValue;
             if (maxValue <= 0)
             {
-                // Keep exceptional / awakened / transfigured gems when unpriced; skip common 0c gems
+                // Keep exceptional / awakened / transfigured / Vaal gems when unpriced; skip common 0c gems
                 bool isSpecialGem =
                     itemName.Contains("Awakened ", StringComparison.OrdinalIgnoreCase) ||
                     itemName.Contains("Enlighten", StringComparison.OrdinalIgnoreCase) ||
                     itemName.Contains("Empower", StringComparison.OrdinalIgnoreCase) ||
                     itemName.Contains("Enhance", StringComparison.OrdinalIgnoreCase) ||
+                    itemName.Contains("Vaal ", StringComparison.OrdinalIgnoreCase) ||
                     itemName.Contains(" of ", StringComparison.Ordinal);
                 if (isSpecialGem)
                     return false;
@@ -862,9 +993,10 @@ namespace AutoExile.Systems
                 return true;
             }
 
-            if (maxValue < MinGemChaosValue)
+            double effectiveMin = Math.Max(MinGemChaosValue, UniversalMinChaosValue);
+            if (maxValue < effectiveMin)
             {
-                LastSkipReason = $"Skipped gem '{itemName}' ({maxValue:F0}c < {MinGemChaosValue}c)";
+                LastSkipReason = $"Skipped gem '{itemName}' ({maxValue:F2}c < {effectiveMin:F1}c)";
                 return true;
             }
 
@@ -872,12 +1004,18 @@ namespace AutoExile.Systems
         }
 
         /// <summary>
-        /// Check if a synthesised item should be skipped based on its implicit mods.
-        /// Returns true if the item is synthesised and none of its implicits match the whitelist.
+        /// Check if a synthesised item should be skipped based on its implicit mods and value.
+        /// Never skips Uniques or items worth >= 0.5c.
         /// </summary>
-        private bool ShouldSkipSynthesised(Entity entity, string itemName)
+        private bool ShouldSkipSynthesised(Entity entity, string itemName, double chaosValue)
         {
+            if (chaosValue >= UniversalMinChaosValue)
+                return false;
+
             if (!entity.TryGetComponent<Mods>(out var mods))
+                return false;
+
+            if (mods.ItemRarity == ItemRarity.Unique)
                 return false;
 
             // Check if item has synthesised implicits
@@ -961,49 +1099,50 @@ namespace AutoExile.Systems
 
             var maxValue = priceResult.MaxChaosValue;
 
-            // If we can't price it: check if art mapping has candidates.
-            // If art resolved to known names but none have ninja prices, the item is unlisted junk — skip it.
-            // For unmapped 0c uniques, only keep high-potential chase bases (Belts/Jewels/Flasks/Rings/Amulets).
+            // Compute real unique threshold: MinUniqueDivineValue * live Divine price (fallback 195c/div)
+            double divChaos = 0;
+            try
+            {
+                if (PriceService != null)
+                {
+                    var divPrice = PriceService.GetPrice("Divine Orb", NinjaPriceCategory.Currency);
+                    divChaos = divPrice.MinChaosValue > 20 ? divPrice.MinChaosValue : divPrice.MaxChaosValue;
+                }
+            }
+            catch { }
+            if (divChaos < 20) divChaos = 195.0;
+
+            double effectiveMin = MinUniqueDivineValue > 0
+                ? Math.Max(MinUniqueChaosValue, MinUniqueDivineValue * divChaos)
+                : MinUniqueChaosValue;
+
             if (maxValue <= 0)
             {
-                if (!mods.Identified && PriceService != null)
-                {
-                    var candidates = PriceService.GetCandidateNames(entity);
-                    if (candidates.Count > 0)
-                    {
-                        LastSkipReason = $"Skipped '{itemName}' (art mapped to {string.Join(", ", candidates)} but no ninja price)";
-                        return true; // Known art, no price = junk
-                    }
-                }
-                bool isChaseBase =
-                    itemName.Contains("Belt", StringComparison.OrdinalIgnoreCase) ||
-                    itemName.Contains("Jewel", StringComparison.OrdinalIgnoreCase) ||
-                    itemName.Contains("Flask", StringComparison.OrdinalIgnoreCase) ||
-                    itemName.Contains("Ring", StringComparison.OrdinalIgnoreCase) ||
-                    itemName.Contains("Amulet", StringComparison.OrdinalIgnoreCase);
-                if (!isChaseBase)
-                {
-                    LastSkipReason = $"Skipped unpriced unique '{itemName}' (0c non-chase base)";
-                    return true;
-                }
-                return false;
-            }
+                if (!SkipUnpricedUniques)
+                    return false;
 
-            // Flat value check — use max (optimistic: don't skip if it could be valuable)
-            if (maxValue < MinUniqueChaosValue)
-            {
-                if (priceResult.MatchCount > 1)
-                    LastSkipReason = $"Skipped '{itemName}' (max {maxValue:F0}c across {priceResult.MatchCount} candidates < {MinUniqueChaosValue}c)";
-                else
-                    LastSkipReason = $"Skipped '{itemName}' ({maxValue:F0}c < {MinUniqueChaosValue}c threshold)";
+                string baseName = entity.TryGetComponent<Base>(out var b) ? (b.Name ?? "") : "";
+                if (UnpricedT0Bases.Contains(itemName) || (!string.IsNullOrEmpty(baseName) && UnpricedT0Bases.Contains(baseName)))
+                    return false;
+
+                LastSkipReason = $"Skipped unpriced unique '{itemName}' (0c, non-T0 base)";
                 return true;
             }
 
-            // Per-slot value check (if enabled)
-            if (MinChaosPerSlot > 0 && chaosPerSlot < MinChaosPerSlot)
+            if (maxValue < effectiveMin)
+            {
+                if (priceResult.MatchCount > 1)
+                    LastSkipReason = $"Skipped '{itemName}' (max {maxValue:F1}c across {priceResult.MatchCount} candidates < {effectiveMin:F0}c)";
+                else
+                    LastSkipReason = $"Skipped '{itemName}' ({maxValue:F1}c < {effectiveMin:F0}c threshold)";
+                return true;
+            }
+
+            // Per-slot value check only applies if the item is already below UniversalMinChaosValue
+            if (MinChaosPerSlot > 0 && maxValue < UniversalMinChaosValue && chaosPerSlot < MinChaosPerSlot)
             {
                 var slots = GetInventorySlots(entity);
-                LastSkipReason = $"Skipped '{itemName}' ({maxValue:F0}c / {slots} slots = {chaosPerSlot:F1}c/slot < {MinChaosPerSlot}c/slot)";
+                LastSkipReason = $"Skipped '{itemName}' ({maxValue:F2}c / {slots} slots = {chaosPerSlot:F1}c/slot < {MinChaosPerSlot}c/slot)";
                 return true;
             }
 

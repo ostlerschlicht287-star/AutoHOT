@@ -44,6 +44,9 @@ namespace AutoExile.Systems
             }
         }
 
+        /// <summary>Record a single timing/metric sample directly (e.g. frame DeltaTime or full Tick ms).</summary>
+        public void RecordValue(string name, double ms) => RecordSample(name, ms);
+
         private void RecordSample(string name, double ms)
         {
             if (!_sections.TryGetValue(name, out var buf))

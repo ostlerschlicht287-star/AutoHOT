@@ -45,6 +45,7 @@ namespace AutoExile.Modes.WaveFarm
         private int _runsCompleted;
         private bool _mapCompleted;
         private int _deathsThisMap;
+        public int DeathsThisMap => _deathsThisMap;
         private long _activeMapHash;
 
         // Exit map
@@ -55,6 +56,8 @@ namespace AutoExile.Modes.WaveFarm
         private int _portalClickAttempts;
         private DateTime _portalClickStartedAt;
         private Vector2? _entranceGridPos;
+        private readonly HashSet<int> _portalSearchVisitedRegions = new();
+        private Vector2? _portalSearchTarget;
 
         // Zone settle
         private DateTime? _zoneSettleUntil;
@@ -71,6 +74,7 @@ namespace AutoExile.Modes.WaveFarm
         private string _hideoutDumpTab = "";
         private string _hideoutBackupDumpTabs = "";
         private string _hideoutSupplyTab = "";
+        private int _hideoutMinMapTier = -1;
 
         public string Status { get; private set; } = "";
         public string Decision => _wave.Decision;
@@ -202,8 +206,8 @@ namespace AutoExile.Modes.WaveFarm
             if (gc?.Player == null || !gc.InGame) return;
 
             // Check for plan or hideout-setting changes (e.g. user edited MapName/Stash tabs in web UI).
-            // Never abort an active death portal re-entry just because hideout settings differ.
-            if (_phase == WaveFarmPhase.InHideout && !_hideoutFlow.IsPortalReentry)
+            // Never abort an active death portal re-entry, Faustus exchange, or Market map restock.
+            if (_phase == WaveFarmPhase.InHideout && !_hideoutFlow.IsPortalReentry && !_hideoutFlow.IsRestockingMaps && !_hideoutFlow.IsLiquidatingAtFaustus)
             {
                 bool hideoutSettingsChanged = false;
                 var selectedName = ctx.Settings.Farming.FarmStrategy.Value;
@@ -221,6 +225,7 @@ namespace AutoExile.Modes.WaveFarm
                 var curDump = ctx.Settings.Stash.DumpTabName.Value ?? "";
                 var curBackupDump = ctx.Settings.Stash.BackupDumpTabs.Value ?? "";
                 var curSupply = ctx.Settings.Stash.MappingSuppliesTabName.Value ?? "";
+                int curMinMapTier = ctx.Settings.MapRolling.MinMapTier.Value;
                 var ap = ctx.Settings.AtlasProgression;
                 bool curAtlasEnabled = IsAtlasProgressionEnabled(ctx);
                 int curAtlasMin = ap.MinTier.Value;
@@ -230,11 +235,12 @@ namespace AutoExile.Modes.WaveFarm
 
                 bool mapNameRelevant = !curAtlasEnabled || _atlasFallbackActive;
                 if ((mapNameRelevant && !string.Equals(curMap, _hideoutMapName, StringComparison.OrdinalIgnoreCase))
+                    || (mapNameRelevant && curMinMapTier != _hideoutMinMapTier)
                     || !string.Equals(curDump, _hideoutDumpTab, StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(curBackupDump, _hideoutBackupDumpTabs, StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(curSupply, _hideoutSupplyTab, StringComparison.OrdinalIgnoreCase))
                 {
-                    ctx.Log($"[WaveFarm] Hideout settings changed (map='{curMap}', dump='{curDump}', backup='{curBackupDump}', supply='{curSupply}') — restarting hideout flow");
+                    ctx.Log($"[WaveFarm] Hideout settings changed (map='{curMap}', minTier={curMinMapTier}, dump='{curDump}', backup='{curBackupDump}', supply='{curSupply}') — restarting hideout flow");
                     hideoutSettingsChanged = true;
                 }
 
@@ -482,6 +488,7 @@ namespace AutoExile.Modes.WaveFarm
             _hideoutDumpTab = stash.DumpTabName.Value ?? "";
             _hideoutBackupDumpTabs = stash.BackupDumpTabs.Value ?? "";
             _hideoutSupplyTab = stash.MappingSuppliesTabName.Value ?? "";
+            _hideoutMinMapTier = ctx.Settings.MapRolling.MinMapTier.Value;
 
             var ap = ctx.Settings.AtlasProgression;
             bool atlasEnabled = IsAtlasProgressionEnabled(ctx);
@@ -513,6 +520,12 @@ namespace AutoExile.Modes.WaveFarm
                 {
                     atlasCraft = _atlas.BuildCraftConfig(atlasTarget, ctx.Settings);
                     ctx.Log($"[Atlas] {atlasReason}");
+                }
+                else if (_atlas.LastTotalTrackableNodes == 0)
+                {
+                    // AtlasNodes data hasn't finished streaming in yet — wait cleanly instead of stopping or falling back
+                    Status = $"Atlas loading: {atlasReason}";
+                    return;
                 }
                 else if (!ctx.Settings.Running.Value)
                 {
@@ -582,6 +595,12 @@ namespace AutoExile.Modes.WaveFarm
             // Portal scrolls — single stack covers a session. PoE1 path:
             // Metadata/Items/Currency/CurrencyPortal
             withdrawals.Add(("CurrencyPortal", 20));
+
+            // Map crafting consumables: always keep Exalted & Vaal stocked in inventory when enabled
+            if (atlasCraft == null && ctx.Settings.MapRolling.UseExaltedOrbs.Value)
+                withdrawals.Add(("CurrencyAddModToRare", 10));
+            if (atlasCraft == null && ctx.Settings.MapRolling.UseVaalOrbs.Value)
+                withdrawals.Add(("CurrencyCorrupt", 10));
 
             // Harvest 3.30 Sacred Flora crafting orbs: always protect configured stocks from being
             // stashed while Harvest crafting is enabled, and auto-withdraw when enabled.
@@ -662,14 +681,25 @@ namespace AutoExile.Modes.WaveFarm
                         return true; // STASH — preserve Unique / unidentified maps safely
 
                     var invMaps = Systems.StashSystem.GetUsableInventoryMaps(ctx.Game);
+                    var modChecker = new Systems.MapModChecker(ctx.Settings.MapRolling.DangerousMapMods.Value ?? "");
                     long bestUsableAddr = 0;
                     int bestTier = -1;
+                    int bestScore = -1;
                     foreach (var m in invMaps)
                     {
-                        if (bestUsableAddr == 0 || m.Tier > bestTier)
+                        bool corr = Systems.StashSystem.IsCorruptedItem(m.Entity);
+                        bool readyCorr = corr && Systems.StashSystem.IsReadyCorruptedMap(
+                            m.Entity, m.Tier, ctx.Settings.MapRolling.DangerousMapMods.Value ?? "",
+                            ctx.Settings.MapRolling.AllowUnidentifiedCorrupted.Value);
+                        if (corr && !readyCorr) continue; // never keep bricked corrupted maps over clean ones
+                        bool hasM = m.Entity.TryGetComponent<ExileCore.PoEMemory.Components.Mods>(out var mm);
+                        bool safeRare = hasM && mm!.Identified && mm.ItemRarity == ExileCore.Shared.Enums.ItemRarity.Rare && modChecker.IsSafe(m.Entity);
+                        int score = readyCorr ? 3 : (safeRare ? 2 : 1);
+                        if (bestUsableAddr == 0 || m.Tier > bestTier || (m.Tier == bestTier && score > bestScore))
                         {
                             bestUsableAddr = m.Entity.Address;
                             bestTier = m.Tier;
+                            bestScore = score;
                         }
                     }
                     return bestUsableAddr != 0 && entity!.Address != bestUsableAddr;
@@ -678,6 +708,8 @@ namespace AutoExile.Modes.WaveFarm
                 // Harvest crafting orbs: keep only enough stacks (largest first) to satisfy the
                 // configured target stock so extra looted Chaos/Alch/Scouring/Wisdom stacks still
                 // get deposited cleanly into stash instead of filling the inventory.
+                // Never treat currency Shards (Alchemy Shard / Scroll Fragment) as crafting orbs!
+                if (!path.Contains("Shard", StringComparison.OrdinalIgnoreCase))
                 foreach (var (orbKey, targetStock) in harvestOrbTargets)
                 {
                     if (!path.Contains(orbKey, StringComparison.OrdinalIgnoreCase))
@@ -755,6 +787,8 @@ namespace AutoExile.Modes.WaveFarm
                                     ? null : stash.BackupDumpTabs.Value,
                 minMapQuantity: atlasCraft != null ? 0 : ctx.Settings.MapRolling.MinMapQuantity.Value,
                 useChisels: atlasCraft != null ? false : ctx.Settings.MapRolling.UseChisels.Value,
+                useVaalOrbs: atlasCraft != null ? false : ctx.Settings.MapRolling.UseVaalOrbs.Value,
+                allowUnidentifiedCorrupted: atlasCraft != null ? false : ctx.Settings.MapRolling.AllowUnidentifiedCorrupted.Value,
                 atlasCraft: atlasCraft);
 
             Status = atlasCraft != null
@@ -837,16 +871,21 @@ namespace AutoExile.Modes.WaveFarm
             _portalClickAttempts = 0;
             _portalClickStartedAt = DateTime.MinValue;
             _hasLastInMapPlayerPos = false;
-            _entranceGridPos = gc.Player?.GridPosNum;
+            _entranceGridPos = ModeHelpers.FindNearestPortal(gc)?.GridPosNum
+                               ?? FindPortalIconGridPos(gc)
+                               ?? gc.Player?.GridPosNum;
+            _portalSearchVisitedRegions.Clear();
+            _portalSearchTarget = null;
 
             var curMapHash = gc.IngameState?.Data?.CurrentAreaHash ?? 0;
-            if (curMapHash != 0 && curMapHash != _activeMapHash)
+            bool isNewMapInstance = curMapHash != 0 && curMapHash != _activeMapHash;
+            if (isNewMapInstance)
             {
                 _activeMapHash = curMapHash;
                 _deathsThisMap = 0;
             }
 
-            _wave.Initialize(_activePlan!);
+            _wave.Initialize(_activePlan!, preserveBossTracking: !isNewMapInstance);
             _activePlan!.Reset();
 
             // Guarantee Map Boss kill during Atlas Progression runs so Atlas bonus is credited,
@@ -876,7 +915,7 @@ namespace AutoExile.Modes.WaveFarm
             var tgtGrid = gc.IngameState?.Data?.RawTerrainTargetingData;
             bool restoredFromCache = ctx.Exploration.IsInitialized
                 && ctx.Exploration.ActiveBlobCoverage > 0.02f;
-            if (pfGrid != null)
+            if (pfGrid != null && gc.Player != null)
             {
                 if (!restoredFromCache)
                 {
@@ -889,7 +928,10 @@ namespace AutoExile.Modes.WaveFarm
             }
 
             if (!restoredFromCache)
+            {
                 ctx.Mechanics.Reset();
+                _wave.ResetMapTelemetry(ctx);
+            }
             ctx.Loot.ClearFailed();
 
             Status = isAtlasRun ? "In map — Atlas Boss Rush" : "In map — wave farming";
@@ -897,20 +939,86 @@ namespace AutoExile.Modes.WaveFarm
         }
 
         /// <summary>
-        /// Use ClearPlan's outward boss-rush frontier during Atlas Boss Rush, or when PrioritizeBossCompletion
-        /// is enabled with both Harvest and Augury disabled.
+        /// Use ClearPlan's outward boss-oriented frontier during Atlas Boss Rush or whenever PrioritizeBossCompletion
+        /// is enabled. WaveTick's readyForBossEncounter still guarantees we complete spotted Augury/Harvest/Strongboxes
+        /// and reach MinCoverage (~68%) along the outward sweep instead of grinding empty spawn corners to 98-100%.
         /// </summary>
         private bool ShouldRushBossExplore(BotContext ctx)
         {
             if (_wave.AtlasBossRush) return true;
-            if (!ctx.Settings.Farming.PrioritizeBossCompletion.Value) return false;
-            bool harvestEnabled = !string.Equals(ctx.Settings.Mechanics.Harvest.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase);
-            bool auguryEnabled = !string.Equals(ctx.Settings.Mechanics.Augury.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase);
-            return !harvestEnabled && !auguryEnabled;
+            return ctx.Settings.Farming.PrioritizeBossCompletion.Value;
+        }
+
+        private static bool IsLabyrinthTrialArea(string? areaName) =>
+            !string.IsNullOrEmpty(areaName) &&
+            (areaName.StartsWith("Trial of ", StringComparison.OrdinalIgnoreCase) ||
+             areaName.Contains("LabyrinthTrial", StringComparison.OrdinalIgnoreCase));
+
+        private bool TryEscapeLabyrinthTrial(BotContext ctx, ExileCore.GameController gc)
+        {
+            var areaName = gc.Area?.CurrentArea?.Name;
+            if (!IsLabyrinthTrialArea(areaName))
+                return false;
+
+            // Blacklisted Labyrinth Trial side-area: Portal Scrolls (F) are disabled here!
+            // Immediately walk to & click the LabyrinthTrialPortal exit back to the parent map.
+            Entity? exitPortal = null;
+            foreach (var e in gc.EntityListWrapper.OnlyValidEntities)
+            {
+                if (e == null || !e.IsValid || !e.IsTargetable) continue;
+                if (e.Type == ExileCore.Shared.Enums.EntityType.AreaTransition &&
+                    (e.Path?.Contains("LabyrinthTrialPortal", StringComparison.OrdinalIgnoreCase) == true ||
+                     (!string.IsNullOrEmpty(e.RenderName) &&
+                      !e.RenderName.StartsWith("Trial of ", StringComparison.OrdinalIgnoreCase))))
+                {
+                    exitPortal = e;
+                    break;
+                }
+            }
+
+            if (exitPortal != null)
+            {
+                float dist = exitPortal.DistancePlayer;
+                if (dist > 20f)
+                {
+                    if (!ctx.Navigation.IsNavigating ||
+                        Vector2.Distance(ctx.Navigation.Destination ?? Vector2.Zero, exitPortal.GridPosNum) > 10f)
+                        ctx.Navigation.NavigateTo(gc, exitPortal.GridPosNum);
+                    ctx.Navigation.Tick(gc);
+                    Status = $"Blacklisted Trial — returning to map ({dist:F0}g)";
+                }
+                else
+                {
+                    if (ctx.Navigation.IsNavigating)
+                        ctx.Navigation.Stop(gc);
+                    ModeHelpers.ClickEntity(gc, exitPortal, ref _lastClickTime);
+                    Status = "Blacklisted Trial — exiting back to map";
+                }
+                return true;
+            }
+
+            if (_entranceGridPos.HasValue)
+            {
+                float d = Vector2.Distance(gc.Player.GridPosNum, _entranceGridPos.Value);
+                if (d > 18f)
+                {
+                    if (!ctx.Navigation.IsNavigating)
+                        ctx.Navigation.NavigateTo(gc, _entranceGridPos.Value);
+                    ctx.Navigation.Tick(gc);
+                    Status = $"Blacklisted Trial — walking to exit ({d:F0}g)";
+                    return true;
+                }
+            }
+            return true;
         }
 
         private void TickInMap(BotContext ctx)
         {
+            // Self-rescue: if we ever land inside a blacklisted Labyrinth Trial ("Trial of ..."),
+            // immediately exit back to the parent map via LabyrinthTrialPortal instead of farming or pressing F!
+            if (TryEscapeLabyrinthTrial(ctx, ctx.Game))
+                return;
+
             // Continuous sub-zone detection — the one-shot check at hash-change can
             // miss SekhemaPortal if entities near portals haven't streamed in yet
             // (documented: ~3s post-transition). If EITHER signal ever shows up, we
@@ -919,10 +1027,15 @@ namespace AutoExile.Modes.WaveFarm
             // to the parent map. Portal-scroll exit is never allowed when this is set.
             RefreshSubZoneSignals(ctx, ctx.Game);
 
-            // Keep danger zones updated — prevents clicking loot near exit portals
+            // Keep danger zones updated — prevents clicking loot near exit portals & blacklisted Labyrinth Trials
             ctx.Interaction.DangerZones.Clear();
             if (_isInSubZone && _exitPortalGridPos.HasValue)
                 ctx.Interaction.DangerZones.Add(_exitPortalGridPos.Value);
+            foreach (var t in ctx.Entities.AreaTransitions)
+            {
+                if (t != null && t.IsValid && InteractionSystem.IsBlacklistedTrialEntity(t))
+                    ctx.Interaction.DangerZones.Add(t.GridPosNum);
+            }
 
             // Detect genuine same-zone teleport across a Boss Arena AreaTransition
             // (disconnected terrain blob on the SAME zone hash, e.g. Marshes Arena).
@@ -1006,6 +1119,7 @@ namespace AutoExile.Modes.WaveFarm
                     // Intentional ExitMap after exhausting the map/boss — mark completed so Hideout
                     // never treats our own exit as an accidental portal return and loops back in.
                     _mapCompleted = true;
+                    _wave.LogMapTelemetry(ctx, "MapEnd");
                     Status = bossKilled ? $"Map Complete ({_wave.KilledBossSummary}) — exiting" : "Map ended (no boss confirmed) — exiting";
                     ctx.Log(bossKilled
                         ? $"[WaveFarm] MAP COMPLETE! Boss killed: {_wave.KilledBossSummary} (cov={ctx.Exploration.ActiveBlobCoverage:P0}) — opening portal"
@@ -1020,8 +1134,23 @@ namespace AutoExile.Modes.WaveFarm
 
         private void TickExitMap(BotContext ctx, ExileCore.GameController gc)
         {
+            // Safety guard: if we are already physically in Hideout or Town while still in ExitMap,
+            // immediately hand off to OnAreaChanged so we can never stall clicking Hideout portals.
+            var curArea = gc.Area?.CurrentArea;
+            if (curArea != null && (curArea.IsHideout || curArea.IsTown))
+            {
+                _lastAreaName = curArea.Name ?? "";
+                _lastZoneHash = gc.IngameState?.Data?.CurrentAreaHash ?? 0;
+                OnAreaChanged(ctx, _lastAreaName);
+                return;
+            }
+
             // Keep emergency Life/Mana flasks active while opening/clicking exit portal
             ctx.Combat.TickFlasks(gc, ctx.Settings.Build, emergencyOnly: true);
+
+            // Never spam F (Portal Scroll) inside a blacklisted Labyrinth Trial — exit via LabyrinthTrialPortal!
+            if (TryEscapeLabyrinthTrial(ctx, gc))
+                return;
 
             // Last-chance sub-zone check before touching the portal key. Pressing a
             // portal scroll in a mirage zone does nothing and leaves us stuck; a
@@ -1058,7 +1187,7 @@ namespace AutoExile.Modes.WaveFarm
                 if (BotInput.HasHeldKeys)
                     BotInput.ReleaseAllKeys();
 
-                var portalKey = ctx.Settings.Run.PortalKey.Value;
+                var portalKey = ctx.Settings.Run.PortalKey.Value.Key;
                 if (BotInput.CanAct && BotInput.PressKey(portalKey))
                 {
                     _portalKeyPressed = true;
@@ -1199,8 +1328,16 @@ namespace AutoExile.Modes.WaveFarm
                     ctx.Navigation.Tick(gc);
                     Status = $"Walking to entrance portal ({portal.DistancePlayer:F0}g)...";
                 }
-                else if (_entranceGridPos.HasValue)
+                else
                 {
+                    // Refresh entrance portal position from server minimap radar if available
+                    var radarPortal = FindPortalIconGridPos(gc);
+                    if (radarPortal.HasValue)
+                    {
+                        _entranceGridPos = radarPortal.Value;
+                        _portalSearchTarget = null;
+                    }
+
                     // If isolated inside Boss Arena without portal scrolls, take the non-"Arena" exit transition first
                     var arenaExit = _wave.InBossArena
                         ? ctx.Entities.AreaTransitions
@@ -1222,21 +1359,112 @@ namespace AutoExile.Modes.WaveFarm
                         }
                         Status = $"No portal scrolls — exiting arena ({arenaExit.DistancePlayer:F0}g)...";
                     }
+                    else if (_entranceGridPos.HasValue)
+                    {
+                        float distToEntrance = Vector2.Distance(gc.Player.GridPosNum, _entranceGridPos.Value);
+                        if (distToEntrance <= 22f)
+                        {
+                            // Arrived at saved entrance pos (e.g. after mid-map HUD reload) and still no portal visible — sweep map to locate real entrance portal
+                            ctx.Log($"[WaveFarm] No portal visible at saved entrance ({_entranceGridPos.Value.X:F0},{_entranceGridPos.Value.Y:F0}) — scanning map for entrance portal");
+                            _entranceGridPos = null;
+                            _portalSearchTarget = null;
+                            if (ctx.Navigation.IsNavigating)
+                                ctx.Navigation.Stop(gc);
+                        }
+                        else
+                        {
+                            if (!ctx.Navigation.IsNavigating)
+                                ctx.Navigation.NavigateTo(gc, _entranceGridPos.Value);
+                            ctx.Navigation.Tick(gc);
+                            Status = $"No portal scrolls — returning to entrance ({distToEntrance:F0}g)...";
+                        }
+                    }
                     else
                     {
-                        if (!ctx.Navigation.IsNavigating)
-                            ctx.Navigation.NavigateTo(gc, _entranceGridPos.Value);
-                        ctx.Navigation.Tick(gc);
-                        Status = $"No portal scrolls — returning to entrance ({Vector2.Distance(gc.Player.GridPosNum, _entranceGridPos.Value):F0}g)...";
+                        // Sweep map regions until TownPortal entity or minimap radar spots the entrance portal
+                        var playerPos = gc.Player.GridPosNum;
+                        if (!_portalSearchTarget.HasValue ||
+                            Vector2.Distance(playerPos, _portalSearchTarget.Value) <= 35f ||
+                            !ctx.Navigation.IsNavigating)
+                        {
+                            _portalSearchTarget = PickNextPortalSearchPoint(ctx, playerPos);
+                            if (_portalSearchTarget.HasValue)
+                                ctx.Navigation.NavigateTo(gc, _portalSearchTarget.Value);
+                        }
+                        if (_portalSearchTarget.HasValue)
+                        {
+                            ctx.Navigation.Tick(gc);
+                            Status = $"No portal scrolls — searching map for entrance portal ({Vector2.Distance(playerPos, _portalSearchTarget.Value):F0}g)...";
+                        }
+                        else
+                        {
+                            _portalRetryCount = 0;
+                            _portalKeyPressed = false;
+                            Status = "Portal not found — retrying";
+                        }
                     }
                 }
-                else
-                {
-                    _portalRetryCount = 0;
-                    _portalKeyPressed = false;
-                    Status = "Portal not found — retrying";
-                }
             }
+        }
+
+        private static Vector2? FindPortalIconGridPos(ExileCore.GameController gc)
+        {
+            try
+            {
+                var icons = gc.IngameState?.ServerData?.MinimapIcons;
+                if (icons == null) return null;
+                Vector2 playerPos = gc.Player?.GridPosNum ?? Vector2.Zero;
+                Vector2? best = null;
+                float bestDist = float.MaxValue;
+                foreach (var icon in icons)
+                {
+                    if (icon == null) continue;
+                    string id = icon.MinimapIcon?.Id ?? "";
+                    bool isPortal = id.Contains("Portal", StringComparison.OrdinalIgnoreCase) &&
+                                    !id.Contains("Sekhema", StringComparison.OrdinalIgnoreCase) &&
+                                    !id.Contains("Vaal", StringComparison.OrdinalIgnoreCase) &&
+                                    !id.Contains("Breach", StringComparison.OrdinalIgnoreCase);
+                    if (!isPortal) continue;
+                    var grid = new Vector2(icon.GridPosition.X, icon.GridPosition.Y);
+                    if (grid.X <= 0f && grid.Y <= 0f) continue;
+                    float d = Vector2.Distance(playerPos, grid);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        best = grid;
+                    }
+                }
+                return best;
+            }
+            catch { return null; }
+        }
+
+        private Vector2? PickNextPortalSearchPoint(BotContext ctx, Vector2 playerPos)
+        {
+            var blob = ctx.Exploration.ActiveBlob;
+            if (blob == null || blob.Regions.Count == 0)
+                return ctx.Exploration.GetNextExplorationTarget(playerPos);
+
+            // Mark any nearby region visited
+            foreach (var r in blob.Regions)
+            {
+                if (Vector2.Distance(playerPos, r.Center) <= 55f)
+                    _portalSearchVisitedRegions.Add(r.Index);
+            }
+
+            if (_portalSearchVisitedRegions.Count >= blob.Regions.Count)
+                _portalSearchVisitedRegions.Clear();
+
+            var next = blob.Regions
+                .Where(r => !_portalSearchVisitedRegions.Contains(r.Index) && !ctx.Exploration.FailedRegions.Contains(r.Index))
+                .OrderBy(r => Vector2.Distance(playerPos, r.Center))
+                .FirstOrDefault();
+
+            if (next == null)
+                return ctx.Exploration.GetNextExplorationTarget(playerPos);
+
+            _portalSearchVisitedRegions.Add(next.Index);
+            return ctx.Exploration.SnapToActiveBlob(next.Center, 80f) ?? next.Center;
         }
 
         private static bool HasAnyBlockingUiOpen(ExileCore.GameController gc)
@@ -1505,21 +1733,41 @@ namespace AutoExile.Modes.WaveFarm
         private void OnAreaChanged(BotContext ctx, string newArea)
         {
             var gc = ctx.Game;
+            var area = gc.Area?.CurrentArea;
+            if (_hideoutFlow.IsRestockingMaps && area?.IsHideout == true)
+            {
+                ctx.Log($"[WaveFarm] Hideout transition during map restock -> {newArea}");
+                return;
+            }
+
             ModeHelpers.CancelAllSystems(ctx);
             _hideoutFlow.Cancel();
 
-            if (gc.Area.CurrentArea.IsHideout || gc.Area.CurrentArea.IsTown)
+            if (area != null && (area.IsHideout || area.IsTown))
             {
+                bool cameFromMap = _phase == WaveFarmPhase.InMap || _phase == WaveFarmPhase.ExitMap;
                 ctx.Mechanics.Reset();
-                _wave.Reset();
 
-                if (_mapCompleted)
+                if (!cameFromMap)
                 {
+                    // Arrived in hideout from town (e.g. /hideout after startup) — never waste 2 minutes
+                    // looking for a non-existent map death portal!
+                    _wave.Reset(preserveBossTracking: false);
+                    _mapCompleted = false;
+                    _deathsThisMap = 0;
+                    StartHideoutFlow(ctx);
+                    ctx.Log($"[WaveFarm] Entered hideout/town from non-map state ({_phase}) — starting hideout flow");
+                }
+                else if (_mapCompleted)
+                {
+                    _wave.Reset(preserveBossTracking: false);
                     _mapCompleted = false;
                     _runsCompleted++;
-                    ctx.LootTracker.RecordMapComplete();
+                    int mapDeaths = _deathsThisMap;
+                    _deathsThisMap = 0;
+                    ctx.LootTracker.RecordMapComplete(mapDeaths);
                     StartHideoutFlow(ctx);
-                    ctx.Log($"[WaveFarm] Run #{_runsCompleted} complete");
+                    ctx.Log($"[WaveFarm] Run #{_runsCompleted} complete (deaths={mapDeaths})");
                 }
                 else
                 {
@@ -1528,16 +1776,24 @@ namespace AutoExile.Modes.WaveFarm
                     // the boss instead of throwing away remaining portals and opening a new map!
                     _deathsThisMap++;
                     int maxDeaths = ctx.Settings.Run.MaxDeaths.Value;
+                    // In standard WaveFarm (non-Atlas-Progression), abandon a rippy map after 2 consecutive
+                    // deaths instead of burning all 6 portals in a death-loop (e.g. Run 939: 6/6 in Harvest).
                     int effectiveMaxDeaths = (maxDeaths > 0 && IsAtlasProgressionEnabled(ctx))
                         ? Math.Max(maxDeaths, 5)
-                        : maxDeaths;
+                        : (maxDeaths > 0 ? Math.Min(maxDeaths, 2) : 2);
                     if (effectiveMaxDeaths > 0 && _deathsThisMap >= effectiveMaxDeaths)
                     {
+                        _wave.Reset(preserveBossTracking: false);
                         ctx.Log($"[WaveFarm] Reached max deaths ({_deathsThisMap}/{effectiveMaxDeaths}) on map — abandoning map and starting fresh run");
+                        ctx.LootTracker.RecordMapAbandoned(_deathsThisMap);
+                        _deathsThisMap = 0;
                         StartHideoutFlow(ctx);
                     }
                     else
                     {
+                        // Preserve tracked boss positions & kill status across death re-entry into the same map
+                        // so re-entering at 100% coverage still hunts down the boss instead of exiting immediately!
+                        _wave.Reset(preserveBossTracking: true);
                         _phase = WaveFarmPhase.InHideout;
                         _hideoutFlow.StartPortalReentry();
                         Status = $"Returned to hideout (death {_deathsThisMap}/{(effectiveMaxDeaths > 0 ? effectiveMaxDeaths.ToString() : "∞")}) — re-entering";

@@ -43,7 +43,6 @@ namespace AutoExile.Systems
         private DateTime _lastFullEntityScan = DateTime.MinValue;
         private const float EntityScanIntervalMs = 100; // full scan every 100ms, not every tick
         private List<RecordedEntity> _cachedEntities = new();
-        private bool _entitiesUpdatedThisTick;
 
         // Exploration change tracking — only write regions when coverage changes
         private float _lastWrittenCoverage = -1f;
@@ -255,19 +254,17 @@ namespace AutoExile.Systems
             // Cursor position
             try
             {
-                var mousePos = ExileCore.Input.MousePosition;
+                var mousePos = ExileCore.Input.MousePositionNum;
                 tick.CursorX = mousePos.X;
                 tick.CursorY = mousePos.Y;
             }
             catch { }
 
             // Entities — only written on scan ticks to avoid repeating identical data
-            _entitiesUpdatedThisTick = false;
             if ((DateTime.Now - _lastFullEntityScan).TotalMilliseconds >= EntityScanIntervalMs)
             {
                 _cachedEntities = CaptureEntities(gc);
                 _lastFullEntityScan = DateTime.Now;
-                _entitiesUpdatedThisTick = true;
                 tick.Entities = _cachedEntities;
             }
             // Non-scan ticks: Entities stays empty (default), analyzer forward-fills
@@ -355,7 +352,8 @@ namespace AutoExile.Systems
             }
 
             // Area change detection — auto-stop if returning to hideout
-            if (gc.Area.CurrentArea.IsHideout || gc.Area.CurrentArea.IsTown)
+            var curArea = gc.Area?.CurrentArea;
+            if (curArea != null && (curArea.IsHideout || curArea.IsTown))
             {
                 _log?.Invoke("[Recorder] Area changed to hideout/town — stopping");
                 Stop();
@@ -433,7 +431,7 @@ namespace AutoExile.Systems
 
         private void PollInputState()
         {
-            var mousePos = ExileCore.Input.MousePosition;
+            var mousePos = ExileCore.Input.MousePositionNum;
             var ms = (float)(DateTime.Now - _tickStartTime).TotalMilliseconds;
 
             // Keyboard
@@ -641,12 +639,15 @@ namespace AutoExile.Systems
                     try
                     {
                         var rw = ui.RitualWindow;
-                        var tributeText = rw.GetChildAtIndex(7)?.GetChildAtIndex(0)?.Text ?? "";
-                        var digits = new string(tributeText.Where(char.IsDigit).ToArray());
-                        if (int.TryParse(digits, out var tribute)) snap.RitualTribute = tribute;
+                        if (rw != null)
+                        {
+                            var tributeText = rw.GetChildAtIndex(7)?.GetChildAtIndex(0)?.Text ?? "";
+                            var digits = new string(tributeText.Where(char.IsDigit).ToArray());
+                            if (int.TryParse(digits, out var tribute)) snap.RitualTribute = tribute;
 
-                        var rerollText = rw.GetChildAtIndex(12)?.GetChildAtIndex(0)?.Text ?? "";
-                        if (int.TryParse(rerollText.Trim(), out var rerolls)) snap.RitualRerolls = rerolls;
+                            var rerollText = rw.GetChildAtIndex(12)?.GetChildAtIndex(0)?.Text ?? "";
+                            if (int.TryParse(rerollText.Trim(), out var rerolls)) snap.RitualRerolls = rerolls;
+                        }
                     }
                     catch { }
                 }

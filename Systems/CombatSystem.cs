@@ -42,6 +42,9 @@ namespace AutoExile.Systems
         /// <summary>Metadata path of the nearest dormant monster (for timeout-based ignore).</summary>
         public string? NearestDormantPath { get; private set; }
 
+        /// <summary>Rarity of the nearest dormant monster (so maps only approach dormant Unique bosses).</summary>
+        public MonsterRarity NearestDormantRarity { get; private set; } = MonsterRarity.White;
+
         /// <summary>Total number of alive hostile monsters in the entity list (awareness tier).</summary>
         public int CachedMonsterCount { get; private set; }
 
@@ -77,6 +80,9 @@ namespace AutoExile.Systems
         /// <summary>Player ES percentage (0-1) last tick.</summary>
         public float EsPercent { get; private set; }
 
+        /// <summary>Effective survival pool percentage (0-1): accounts for CI and hybrid ES builds.</summary>
+        public float EffectiveHpPercent { get; private set; } = 1f;
+
         /// <summary>Player mana percentage (0-1) last tick.</summary>
         public float ManaPercent { get; private set; }
 
@@ -108,6 +114,18 @@ namespace AutoExile.Systems
         public bool BossInvulnerable { get; set; }
 
         /// <summary>
+        /// Optional high-priority target override set by a mechanic (e.g. Legion General / War Hoard / reward sergeant).
+        /// Cleared by caller after Tick(); when valid, alive, in range and in LOS, it strongly wins target selection.
+        /// </summary>
+        public Entity? PriorityTargetOverride { get; set; }
+
+        /// <summary>
+        /// When true (during Legion BreakStasis), skip Legion monsters whose stasis bar is already broken (HP <= 1%)
+        /// so ranged builds never waste stasis seconds shooting already-freed enemies.
+        /// </summary>
+        public bool IgnoreBrokenLegionStasis { get; set; }
+
+        /// <summary>
         /// When true (AtlasBossRush transit toward boss — outside Boss Arena and not fighting a Unique),
         /// avoids starting movement-channel skills (Cyclone) on 1-6 scattered trash mobs at high HP
         /// so Navigation + Leap Slam / Frostblink sprint straight to the boss room at full speed.
@@ -134,9 +152,17 @@ namespace AutoExile.Systems
 
         /// <summary>All configured movement skills (dash/blink), sorted by priority.</summary>
         public List<MovementSkillInfo> MovementSkills { get; private set; } = new();
+        public int PrimaryAttackCastCount { get; private set; }
+        public void ResetAttackTelemetry() => PrimaryAttackCastCount = 0;
 
         /// <summary>Whether any movement skill can cross terrain gaps.</summary>
         public bool HasGapCrosser => MovementSkills.Any(m => m.CanCrossTerrain);
+
+        /// <summary>Optional ThreatSystem reference for ground-hazard-aware kiting and Life Flask triggers.</summary>
+        public ThreatSystem? Threats { get; set; }
+
+        /// <summary>Optional penalty applied to ranged kite landing spots (e.g., avoid fog-of-war &amp; unclaimed Shrine packs).</summary>
+        public Func<Vector2, float>? KiteSpotPenalty { get; set; }
 
         // ── Global enemy blacklist (by render name) ──
 
@@ -170,6 +196,8 @@ namespace AutoExile.Systems
             "Archnemesis",  // Archnemesis invisible curse/effect markers
             "Proxy",        // Proxy / spawner helpers
             "Spawner",      // Monster spawner placeholders
+            "BloodWorm",    // Writhing Jar / flask worms — irrelevant dormant entities
+            "FlaskWorm",    // Flask-spawned worms
         };
 
         /// <summary>Number of dormant paths learned this session (not counting pre-seeded).</summary>
@@ -214,8 +242,22 @@ namespace AutoExile.Systems
 
         private DateTime _lastSkillUseAt = DateTime.MinValue;
         private DateTime _lastFlaskUseAt = DateTime.MinValue;
-        private const int MinSkillIntervalMs = 80;
-        private const int MinFlaskIntervalMs = 200;
+        private DateTime _lastKiteDashAt = DateTime.MinValue;
+        private DateTime _lastKiteBlinkAt = DateTime.MinValue;
+        private DateTime _lastObstructionStrafeAt = DateTime.MinValue;
+        private DateTime _obstacleStrafeUntil = DateTime.MinValue;
+        private Vector2? _obstacleStrafeTarget;
+        private int _strafeSign = 1;
+        private const float RangedNoDamageStrafeSec = 0.85f;
+        private const double ObstructionStrafeCooldownMs = 950.0;
+        private DateTime _rangedHoldStartAt = DateTime.MinValue;
+        private DateTime _lastCombatStrafeAt = DateTime.MinValue;
+        private const double RangedStutterHoldMs = 2600.0;
+        private const double RangedStutterCooldownMs = 1500.0;
+        private DateTime _kiteMoveUntil = DateTime.MinValue;
+        private const int MinSkillIntervalMs = 45;
+        private const int MinFlaskIntervalMs = 120;
+        private const int KiteDashCooldownMs = 250;
 
         // ── Channel tracking ──
         /// <summary>Currently channeling skill entry, or null if not channeling.</summary>
@@ -259,6 +301,7 @@ namespace AutoExile.Systems
         private readonly EquippedFlaskKind[] _flaskKinds = new EquippedFlaskKind[5];
         private DateTime _lastFlaskScanAt = DateTime.MinValue;
         private readonly DateTime[] _lastFlaskPress = new DateTime[5];
+        private bool _seenMasterSurgeon;
 
         private static readonly Keys[] DefaultFlaskKeys = { Keys.D1, Keys.D2, Keys.D3, Keys.D4, Keys.D5 };
 
@@ -318,6 +361,34 @@ namespace AutoExile.Systems
             // Refresh skill bar data periodically
             RefreshSkillBar(gc, settings);
 
+            // Ranged melee-ambush emergency escape: MUST run BEFORE flasks, self-skills, and the
+            // BotInput.CanAct gate because ForceCursorPressKey preempts normal input pacing.
+            // Prevents burrowed/leaping mobs (e.g. Carrion Burrowers @ 5g at a Shrine) from killing
+            // the archer while a flask or self-buff temporarily holds CanAct == false.
+            if (Profile.Positioning == CombatPositioning.Ranged &&
+                InCombat && NearestMonsterPos.HasValue && gc.Player != null && !BotInput.HasHeldModifiers)
+            {
+                float emergencyDist = Vector2.Distance(gc.Player.GridPosNum, NearestMonsterPos.Value);
+                bool canPreemptNow = !SuppressPositioning || emergencyDist < 20f;
+                bool emergencyMelee = emergencyDist < 21f ||
+                    (emergencyDist < 26f && (NearbyMonsterCount >= 5 || EffectiveHpPercent < 0.78f));
+                if (canPreemptNow && emergencyMelee &&
+                    (DateTime.Now - _lastKiteBlinkAt).TotalMilliseconds >= KiteDashCooldownMs &&
+                    MovementSkills.Any(ms =>
+                        SafeSkillHelper.IsInstant(ms.ActorSkill) &&
+                        SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false) &&
+                        !SafeSkillHelper.IsOnCooldown(ms.ActorSkill)))
+                {
+                    _rangedHoldStartAt = DateTime.MinValue;
+                    if (IsChanneling)
+                        ForceReleaseChannel();
+                    var prevEmergencyBlinkAt = _lastKiteBlinkAt;
+                    TickPositioning(ctx);
+                    if (_lastKiteBlinkAt != prevEmergencyBlinkAt)
+                        return true;
+                }
+            }
+
             // Keep active channel cursor smoothly steered every tick (even while flasks/self-skills
             // are on the CanAct gate, or during brief gaps between packs) so Cyclone never freezes.
             // Never touch the cursor while a higher-priority dodge or click holds the cursor lock.
@@ -338,7 +409,7 @@ namespace AutoExile.Systems
                 foreach (var entry in _skillBar)
                 {
                     if (!IsMovementChannel(entry)) continue;
-                    if (entry.Skill != null && !entry.Skill.CanBeUsed) continue;
+                    if (entry.Skill != null && !SafeSkillHelper.CanBeUsed(entry.Skill)) continue;
                     if (IsChannelManaRecoveryWait(entry)) continue;
                     if (!CheckSkillConditions(gc, entry, settings)) continue;
                     var targetGridPos = GetSkillTargetGrid(gc, entry);
@@ -351,15 +422,38 @@ namespace AutoExile.Systems
             }
 
             // Flasks (always check, even out of combat)
-            // Only one input per tick — prevent concurrent async input tasks
+            // Only one input per tick — prevent concurrent async input tasks.
+            // Safety for Ranged builds: if flasks just consumed the CanAct gate while walking
+            // forward (Move key T held) into a pack within 65g, immediately brake forward movement
+            // so drinking Silver/Diamond/Quicksilver flasks never walks the archer straight into 50 mobs!
             TickFlasks(gc, settings);
-            if (!BotInput.CanAct) return false;
+            if (!BotInput.CanAct)
+            {
+                if (Profile.Positioning == CombatPositioning.Ranged && InCombat &&
+                    NearestMonsterPos.HasValue && gc.Player != null &&
+                    DateTime.Now >= _obstacleStrafeUntil &&
+                    Vector2.Distance(gc.Player.GridPosNum, NearestMonsterPos.Value) <= 28f)
+                {
+                    BotInput.StopMovement();
+                }
+                return false;
+            }
 
             // Self-cast skills (buffs, guards, summons) fire regardless of InCombat.
             // They don't move the cursor, so they're safe during navigation/interaction.
             // Targeted skills still require InCombat (monsters in range + reachable).
             bool usedSkill = TickSelfSkills(gc, settings);
-            if (usedSkill) return true; // gate consumed, don't fire more this tick
+            if (usedSkill)
+            {
+                if (Profile.Positioning == CombatPositioning.Ranged && InCombat &&
+                    NearestMonsterPos.HasValue && gc.Player != null &&
+                    DateTime.Now >= _obstacleStrafeUntil &&
+                    Vector2.Distance(gc.Player.GridPosNum, NearestMonsterPos.Value) <= 28f)
+                {
+                    BotInput.StopMovement();
+                }
+                return true; // gate consumed, don't fire more this tick
+            }
 
             if (!InCombat)
             {
@@ -376,17 +470,191 @@ namespace AutoExile.Systems
                 return false;
             }
 
-            // Execute targeted skills (Enemy/Corpse roles need combat context)
+            // Track attack connectivity every combat tick (even when skills fire continuously)
+            TickAttackConnectivity(gc, settings);
+
+            // For Ranged builds (e.g. Elemental Hit of the Spectrum):
+            // 1) Continue a brief in-progress obstacle sidestep (around Augury Cauldron / pillar / rock)
+            //    so the character cleanly steps 15-20g sideways before resuming full-speed firing.
+            // 2) If actively shooting a target whose HP hasn't dropped for ~0.85s OR an Augury Cauldron
+            //    sits directly on the line of fire, trigger a short perpendicular sidestep.
+            if (!SuppressPositioning && Profile.Positioning == CombatPositioning.Ranged &&
+                BestTarget != null && gc.Player != null && BotInput.CanAct)
+            {
+                var pGrid = gc.Player.GridPosNum;
+                bool urgentBlinkInterrupt = NearestMonsterPos.HasValue &&
+                    Vector2.Distance(pGrid, NearestMonsterPos.Value) < 25f &&
+                    (DateTime.Now - _lastKiteBlinkAt).TotalMilliseconds >= KiteDashCooldownMs &&
+                    MovementSkills.Any(ms =>
+                        SafeSkillHelper.IsInstant(ms.ActorSkill) &&
+                        SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false) &&
+                        !SafeSkillHelper.IsOnCooldown(ms.ActorSkill));
+                if (_obstacleStrafeTarget.HasValue && DateTime.Now < _obstacleStrafeUntil && !urgentBlinkInterrupt)
+                {
+                    if (Vector2.Distance(pGrid, _obstacleStrafeTarget.Value) <= 5f)
+                    {
+                        _obstacleStrafeTarget = null;
+                        _obstacleStrafeUntil = DateTime.MinValue;
+                    }
+                    else
+                    {
+                        if (IsChanneling)
+                            ForceReleaseChannel();
+                        WantsToMove = true;
+                        MoveTargetGrid = _obstacleStrafeTarget.Value;
+                        MoveTarget = ToWorld(_obstacleStrafeTarget.Value);
+                        ExecuteMove(gc, _obstacleStrafeTarget.Value);
+                        return true;
+                    }
+                }
+                else if (_obstacleStrafeTarget.HasValue)
+                {
+                    _obstacleStrafeTarget = null;
+                    _obstacleStrafeUntil = DateTime.MinValue;
+                    // Measure the post-walk shooting window AFTER the walk-kite finishes so the bow
+                    // NEVER enters a zero-DPS walk-lock when Frostblink (Q) is on cooldown!
+                    _lastKiteDashAt = DateTime.Now;
+                }
+
+                float distToBest = Vector2.Distance(pGrid, BestTarget.GridPosNum);
+                float maxStrafeDist = Math.Max(36f, settings.FightRange.Value + 16f);
+                if (BestTargetHasLOS && distToBest <= maxStrafeDist &&
+                    (DateTime.Now - _lastObstructionStrafeAt).TotalMilliseconds >= ObstructionStrafeCooldownMs)
+                {
+                    double noDamageSec = (_lastAttackTargetId == BestTarget.Id && _attackConnectivityStart != DateTime.MinValue)
+                        ? (DateTime.Now - _attackConnectivityStart).TotalSeconds
+                        : 0.0;
+                    bool cauldronBlocks = distToBest > 10f &&
+                        IsCauldronBlockingLineOfFire(gc, pGrid, BestTarget.GridPosNum);
+                    bool noDamageStalled = noDamageSec >= RangedNoDamageStrafeSec &&
+                        noDamageSec < BaseAttackConnectTimeoutSec + ExtraLatencySec;
+
+                    if (cauldronBlocks || noDamageStalled)
+                    {
+                        var pfGridStrafe = gc.IngameState?.Data?.RawFramePathfindingData;
+                        var tgtGridStrafe = gc.IngameState?.Data?.RawTerrainTargetingData;
+                        var strafeSpot = FindObstacleStrafeSpot(
+                            gc, pfGridStrafe, tgtGridStrafe, pGrid, BestTarget.GridPosNum);
+                        if (strafeSpot.HasValue)
+                        {
+                            _lastObstructionStrafeAt = DateTime.Now;
+                            _obstacleStrafeTarget = strafeSpot.Value;
+                            _obstacleStrafeUntil = DateTime.Now.AddMilliseconds(340);
+                            if (noDamageStalled)
+                                _strafeSign = -_strafeSign;
+                            if (IsChanneling)
+                                ForceReleaseChannel();
+                            WantsToMove = true;
+                            MoveTargetGrid = strafeSpot.Value;
+                            MoveTarget = ToWorld(strafeSpot.Value);
+                            LastAction = cauldronBlocks
+                                ? "ranged: strafing around Cauldron"
+                                : $"ranged: obstacle strafe (no dmg {noDamageSec:F1}s)";
+                            ExecuteMove(gc, strafeSpot.Value);
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // Long-range bow playstyle (Elemental Hit of the Spectrum):
+            // Balance safe range AND constant DPS/Leech: kite/blink when mobs breach 28-32g
+            // (34-38g when swarmed/low HP, Unique boss < 44g) so we don't starve shots by over-running!
+            if (!SuppressPositioning && Profile.Positioning == CombatPositioning.Ranged &&
+                NearestMonsterPos.HasValue && gc.Player != null && BotInput.CanAct)
+            {
+                float nearestDist = Vector2.Distance(gc.Player.GridPosNum, NearestMonsterPos.Value);
+                bool bossTooClose = BestTarget != null && BestTarget.Rarity == MonsterRarity.Unique &&
+                    Vector2.Distance(gc.Player.GridPosNum, BestTarget.GridPosNum) < 44f;
+                bool criticalMelee = nearestDist < 28f || (nearestDist < 34f && NearbyMonsterCount >= 5);
+                bool meleeRush = criticalMelee || nearestDist < 32f ||
+                    (nearestDist < 38f && (NearbyMonsterCount >= 4 || EffectiveHpPercent < 0.80f));
+                bool instantBlinkReady = (DateTime.Now - _lastKiteBlinkAt).TotalMilliseconds >= KiteDashCooldownMs &&
+                    MovementSkills.Any(ms =>
+                        SafeSkillHelper.IsInstant(ms.ActorSkill) &&
+                        SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false) &&
+                        !SafeSkillHelper.IsOnCooldown(ms.ActorSkill));
+                bool urgentBlinkNow = instantBlinkReady && (
+                    nearestDist < 28f
+                    || (nearestDist < 34f && (NearbyMonsterCount >= 4 || EffectiveHpPercent < 0.80f)));
+                double kiteCdMs = meleeRush ? 380.0 : 480.0;
+                bool needKite = urgentBlinkNow || ((DateTime.Now - _lastKiteDashAt).TotalMilliseconds >= kiteCdMs &&
+                    (meleeRush || bossTooClose));
+                if (needKite)
+                {
+                    _rangedHoldStartAt = DateTime.MinValue;
+                    if (IsChanneling)
+                        ForceReleaseChannel();
+                    var prevBlinkAt = _lastKiteBlinkAt;
+                    TickPositioning(ctx);
+                    if (WantsToMove)
+                    {
+                        // If we walked instead of blinking, update ONLY walk-kite pacing (_lastKiteDashAt)
+                        // — NEVER reset _lastKiteBlinkAt, or walking backwards permanently starves Frostblink (Q)!
+                        if (_lastKiteBlinkAt == prevBlinkAt)
+                        {
+                            _lastKiteDashAt = DateTime.Now;
+                            _obstacleStrafeTarget = MoveTargetGrid;
+                            int walkMs = nearestDist < 14f ? 190 : 150;
+                            _obstacleStrafeUntil = DateTime.Now.AddMilliseconds(walkMs);
+                        }
+                        return true;
+                    }
+                }
+            }
+
+            // Ranged stutter-step (micro lateral strafe): never stand frozen like a turret for >1.35s
+            // while firing into a ranged pack (e.g. Eater Consuming Thralls) — a crisp 175ms sidestep
+            // causes synchronized enemy projectile volleys aimed at our previous spot to miss cleanly.
+            if (!SuppressPositioning && Profile.Positioning == CombatPositioning.Ranged &&
+                gc.Player != null && BestTarget != null && BestTargetHasLOS && BotInput.CanAct)
+            {
+                if (IsChanneling && NearbyMonsterCount >= 2)
+                {
+                    if (_rangedHoldStartAt == DateTime.MinValue)
+                        _rangedHoldStartAt = DateTime.Now;
+                    else if ((DateTime.Now - _rangedHoldStartAt).TotalMilliseconds >= RangedStutterHoldMs &&
+                             (DateTime.Now - _lastCombatStrafeAt).TotalMilliseconds >= RangedStutterCooldownMs)
+                    {
+                        var pGrid = gc.Player.GridPosNum;
+                        var pfStrafe = gc.IngameState?.Data?.RawFramePathfindingData;
+                        var tgtStrafe = gc.IngameState?.Data?.RawTerrainTargetingData;
+                        var strafeSpot = FindObstacleStrafeSpot(gc, pfStrafe, tgtStrafe, pGrid, BestTarget.GridPosNum);
+                        _rangedHoldStartAt = DateTime.MinValue;
+                        _lastCombatStrafeAt = DateTime.Now;
+                        if (strafeSpot.HasValue)
+                        {
+                            _strafeSign = -_strafeSign;
+                            ForceReleaseChannel();
+                            _obstacleStrafeTarget = strafeSpot.Value;
+                            _obstacleStrafeUntil = DateTime.Now.AddMilliseconds(175);
+                            WantsToMove = true;
+                            MoveTargetGrid = strafeSpot.Value;
+                            MoveTarget = ToWorld(strafeSpot.Value);
+                            LastAction = "ranged: combat stutter-step";
+                            ExecuteMove(gc, strafeSpot.Value);
+                            return true;
+                        }
+                    }
+                }
+                else
+                {
+                    _rangedHoldStartAt = DateTime.MinValue;
+                }
+            }
+            else
+            {
+                _rangedHoldStartAt = DateTime.MinValue;
+            }
+
+            // Execute targeted skills (Enemy/Corpse roles need combat context) — ALWAYS first!
             if (!BotInput.CanAct) return false;
             usedSkill = TickSkills(gc, settings);
-            if (usedSkill) return true;
+            if (usedSkill)
+                return true;
 
-            // Track attack connectivity — detect unreachable monsters
-            TickAttackConnectivity(gc);
-
-            // Positioning — uses cursor + move key (same as NavigationSystem)
-            // Suppressed when another system is navigating (e.g. loot pickup)
-            if (!SuppressPositioning && BotInput.CanAct)
+            // Positioning — uses cursor + move key (only runs when no skill fired, e.g. out of range / no LOS)
+            if (!SuppressPositioning && !IsChanneling && BotInput.CanAct)
                 TickPositioning(ctx);
 
             return false;
@@ -414,6 +682,7 @@ namespace AutoExile.Systems
             _walkableMonsterWeighted.Clear();
             _allMonsterWeighted.Clear();
             BestTargetHasLOS = false;
+            _seenMasterSurgeon = false;
             _skillBar.Clear();
             _primaryMovementEntry = null;
             _movementSkillEntries.Clear();
@@ -424,6 +693,14 @@ namespace AutoExile.Systems
             _curMana = 0;
             _unreservedMaxMana = 0;
             _channelManaPausedUntil = DateTime.MinValue;
+            NearestDormantPos = null;
+            NearestDormantDistance = float.MaxValue;
+            NearestDormantPath = null;
+            NearestDormantRarity = MonsterRarity.White;
+            _obstacleStrafeTarget = null;
+            _obstacleStrafeUntil = DateTime.MinValue;
+            _lastKiteDashAt = DateTime.MinValue;
+            _lastKiteBlinkAt = DateTime.MinValue;
             Profile = CombatProfile.Default;
             ClearUnreachable();
         }
@@ -439,6 +716,22 @@ namespace AutoExile.Systems
             {
                 HpPercent = life.HPPercentage;
                 EsPercent = life.ESPercentage;
+                // Effective survival pool: CI builds (MaxHP <= 10 with ES) use ES.
+                // Life-based builds running Petrified Blood / Blood Rage / Master Surgeon (e.g. Corrupted Soul
+                // or Sorrow of the Divine with ES=0 out of combat) must track real HP% instead of blending
+                // 100% HP + 0% ES down to ~70% HP (which falsely triggers loot aborts, Harvest interrupts, and panic dodges).
+                bool lifeBasedWithEsDrain = life.MaxHP > 10 && gc.Player != null &&
+                    (_seenMasterSurgeon ||
+                     EntityHasBuff(gc.Player, "petrified_blood") ||
+                     EntityHasBuff(gc.Player, "blood_rage") ||
+                     EntityHasBuff(gc.Player, "flask_effect_life_not_removed_when_full"));
+                if (life.MaxHP <= 10 && life.MaxES > 0)
+                    EffectiveHpPercent = life.ESPercentage;
+                else if (!lifeBasedWithEsDrain && life.MaxES > 0 && life.MaxES >= life.MaxHP * 0.25f)
+                    EffectiveHpPercent = Math.Clamp((float)(life.CurHP + life.CurES) / Math.Max(1, life.MaxHP + life.MaxES), 0f, 1f);
+                else
+                    EffectiveHpPercent = life.HPPercentage;
+
                 ManaPercent = life.MPPercentage;
                 _curMana = life.CurMana;
                 if (life.MPPercentage > 0.05f && life.CurMana > 0)
@@ -496,9 +789,12 @@ namespace AutoExile.Systems
         public bool BestTargetHasLOS { get; private set; }
 
         // Rate limit: full threat scan is expensive (entity iteration + LOS checks).
-        // Cache results for ~50ms (3 ticks at 60fps). Positions update fast enough.
+        // 25ms gives 2x faster reaction to newly emerging/ambush mobs for high-speed Ranged builds.
         private DateTime _lastThreatScan = DateTime.MinValue;
-        private const double ThreatScanIntervalMs = 50;
+        private const double ThreatScanIntervalMs = 16;
+
+        /// <summary>Force immediate monster scan on next Tick (used after lag spikes or emergency stops).</summary>
+        public void InvalidateThreatScan() => _lastThreatScan = DateTime.MinValue;
 
         private void ScanThreats(GameController gc, BotSettings.BuildSettings settings,
             EntityCache? entityCache = null)
@@ -523,6 +819,7 @@ namespace AutoExile.Systems
             float nearestDormantDist = float.MaxValue;
             Vector2? nearestDormantPos = null;
             string? nearestDormantPath = null;
+            MonsterRarity nearestDormantRarity = MonsterRarity.White;
             float nearestCorpseDist = float.MaxValue;
             Vector2? nearestCorpse = null;
             float nearestMonsterDist = float.MaxValue;
@@ -574,6 +871,11 @@ namespace AutoExile.Systems
                         if (life == null || life.CurHP <= 0)
                             goto skipDormant;
 
+                        // Never approach monsters locked in Essence monoliths or Augury Boss stasis
+                        // (CannotBeDamaged / MonsterInsideMonolith) — proximity cannot wake them!
+                        if (IsInsideMonolith(entity))
+                            goto skipDormant;
+
                         bool ignoredPath = false;
                         foreach (var ignored in _ignoredDormantPaths)
                         {
@@ -588,6 +890,7 @@ namespace AutoExile.Systems
                             nearestDormantDist = dist;
                             nearestDormantPos = entity.GridPosNum;
                             nearestDormantPath = entity.Path;
+                            nearestDormantRarity = entity.Rarity;
                         }
                     }
                     skipDormant:
@@ -620,6 +923,9 @@ namespace AutoExile.Systems
                 // Skip monsters blacklisted as unreachable (attacks don't connect)
                 if (_unreachableMonsters.Contains(entity.Id)) continue;
 
+                // During Legion BreakStasis, skip Legion monsters whose stasis shell is already broken
+                if (IgnoreBrokenLegionStasis && IsLegionStasisBroken(entity)) continue;
+
                 cachedCount++;
 
                 // Rarity weight used for both targeting and density
@@ -647,13 +953,16 @@ namespace AutoExile.Systems
                 if (dist > combatRange) continue;
 
                 // Reachability classification via terrain LOS.
-                // Close-range monsters (<= 28g) are ALWAYS treated as reachable: standing next to
-                // trees, rocks, or Augury Cauldrons puts the player on a fringe cell (pfGrid < 4 or
-                // tgtGrid == 0) which caused HasLineOfSight/HasTargetingLOS to reject EVERY mob!
-                bool closeRange = dist <= 28f;
-                bool isWalkable = closeRange || (pfGrid != null && Pathfinding.HasLineOfSight(pfGrid, playerGrid, entity.GridPosNum));
-                bool isTargetable = closeRange || (!isWalkable && tgtGrid != null &&
-                    Pathfinding.HasTargetingLOS(tgtGrid, px, py, (int)entity.GridPosNum.X, (int)entity.GridPosNum.Y));
+                // Very close monsters (<= 10g) are always treated as reachable (avoids fringe-cell rejection
+                // next to trees/rocks/Cauldrons). Between 10g and 28g, require targeting LOS so solid walls
+                // or closed jail doors (Cells/Dungeon) are NOT treated as walkable.
+                bool veryClose = dist <= 10f;
+                bool hasTgtLos = tgtGrid != null &&
+                    Pathfinding.HasTargetingLOS(tgtGrid, px, py, (int)entity.GridPosNum.X, (int)entity.GridPosNum.Y);
+                bool isWalkable = veryClose
+                    || (pfGrid != null && Pathfinding.HasLineOfSight(pfGrid, playerGrid, entity.GridPosNum))
+                    || (dist <= 28f && (tgtGrid == null || hasTgtLos));
+                bool isTargetable = veryClose || hasTgtLos;
 
                 // Skip unreachable monsters (far away and can't walk to AND can't shoot)
                 if (pfGrid != null && !isWalkable && !isTargetable)
@@ -690,6 +999,10 @@ namespace AutoExile.Systems
 
                 float score = rarityWeight - dist * 0.1f;
 
+                // Mechanic priority target override (e.g. Legion General / War Hoard / Reward Sergeant)
+                if (PriorityTargetOverride != null && entity.Id == PriorityTargetOverride.Id)
+                    score += 1000f;
+
                 // Target focus timeout — deprioritize monsters we've been attacking too long.
                 // Rarity-based timeouts: normals 2s, magic 3s, rares 5s, uniques 10s.
                 // Once timed out, apply a large penalty so other targets win.
@@ -719,6 +1032,7 @@ namespace AutoExile.Systems
             NearestDormantPos = nearestDormantPos;
             NearestDormantDistance = nearestDormantDist;
             NearestDormantPath = nearestDormantPath;
+            NearestDormantRarity = nearestDormantRarity;
             BestTarget = bestTarget;
             InCombat = combatCount > 0;
             PackCenter = combatCount > 0 ? combatSum / combatCount : playerGrid;
@@ -861,7 +1175,7 @@ namespace AutoExile.Systems
         {
             // Update movement skill readiness every tick (cheap check)
             foreach (var ms in MovementSkills)
-                ms.IsReady = ms.ActorSkill?.CanBeUsed ?? true;
+                ms.IsReady = SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: true);
 
             if ((DateTime.Now - _lastSkillBarReadAt).TotalMilliseconds < SkillBarRefreshMs && (_skillBar.Count > 0 || _primaryMovementEntry != null))
                 return;
@@ -879,7 +1193,7 @@ namespace AutoExile.Systems
             // Iterate user-configured slots (key-based, not slot-index-based)
             foreach (var slotConfig in settings.AllSkillSlots)
             {
-                var key = slotConfig.Key.Value;
+                var key = slotConfig.Key.Value.Key;
                 if (key == Keys.None) continue;
 
                 if (!Enum.TryParse<SkillRole>(slotConfig.Role.Value, out var role))
@@ -988,8 +1302,9 @@ namespace AutoExile.Systems
                     effectiveCanCrossTerrain =
                         !internalName.Contains("whirling_blades", StringComparison.OrdinalIgnoreCase) &&
                         !internalName.Contains("shield_charge", StringComparison.OrdinalIgnoreCase);
-                    effectiveMinCastIntervalMs = matchedSkill.IsInstant ? 0 : Math.Min(effectiveMinCastIntervalMs, 800);
-                    effectivePriority = matchedSkill.IsInstant ? Math.Max(effectivePriority, 8) : Math.Max(effectivePriority, 5);
+                    bool matchedInstant = SafeSkillHelper.IsInstant(matchedSkill);
+                    effectiveMinCastIntervalMs = matchedInstant ? 0 : Math.Min(effectiveMinCastIntervalMs, 800);
+                    effectivePriority = matchedInstant ? Math.Max(effectivePriority, 8) : Math.Max(effectivePriority, 5);
                 }
                 else if (internalName.Contains("desecrate", StringComparison.OrdinalIgnoreCase) &&
                     (effectiveRole == SkillRole.Self || effectiveSummonRecast))
@@ -1058,8 +1373,8 @@ namespace AutoExile.Systems
             // instant blinks first (e.g. Frostblink), then gap-crossers (e.g. Leap Slam), then priority.
             _movementSkillEntries.Sort((a, b) =>
             {
-                bool aInstant = a.Skill?.IsInstant ?? false;
-                bool bInstant = b.Skill?.IsInstant ?? false;
+                bool aInstant = SafeSkillHelper.IsInstant(a.Skill);
+                bool bInstant = SafeSkillHelper.IsInstant(b.Skill);
                 int instantCompare = bInstant.CompareTo(aInstant);
                 if (instantCompare != 0) return instantCompare;
                 int crossCompare = b.CanCrossTerrain.CompareTo(a.CanCrossTerrain);
@@ -1086,7 +1401,7 @@ namespace AutoExile.Systems
                 {
                     Key = entry.Key,
                     CanCrossTerrain = entry.CanCrossTerrain,
-                    IsReady = entry.Skill?.CanBeUsed ?? true,
+                    IsReady = SafeSkillHelper.CanBeUsed(entry.Skill, fallback: true),
                     ActorSkill = entry.Skill,
                     MinCastIntervalMs = effectiveInterval,
                     LastUsedAt = lastUsed,
@@ -1236,7 +1551,7 @@ namespace AutoExile.Systems
             foreach (var entry in _skillBar)
             {
                 if (entry.Role != SkillRole.Self) continue;
-                if (entry.Skill != null && !entry.Skill.CanBeUsed) continue;
+                if (entry.Skill != null && !SafeSkillHelper.CanBeUsed(entry.Skill)) continue;
                 if (!CheckSkillConditions(gc, entry, settings)) continue;
 
                 UseSkill(gc, entry, null);
@@ -1268,7 +1583,7 @@ namespace AutoExile.Systems
                 if (entry.Role == SkillRole.Self) continue;
 
                 // Universal gate: game says skill can't be used (cooldown/mana/souls)
-                if (entry.Skill != null && !entry.Skill.CanBeUsed) continue;
+                if (entry.Skill != null && !SafeSkillHelper.CanBeUsed(entry.Skill)) continue;
 
                 // Suppress cursor-moving skills during loot pickup to avoid cursor interference
                 if (SuppressTargetedSkills && (entry.Role == SkillRole.Enemy || entry.Role == SkillRole.Corpse))
@@ -1392,7 +1707,7 @@ namespace AutoExile.Systems
             // an active channel (e.g. Cyclone) or heavy combat with a non-instant summon cast.
             if (entry.SummonRecast && entry.Skill != null)
             {
-                if (!entry.Skill.IsInstant &&
+                if (!SafeSkillHelper.IsInstant(entry.Skill) &&
                     (IsChanneling || (InCombat && (NearbyMonsterCount >= 4 || HpPercent < 0.85f))))
                     return false;
                 if (!ShouldResummon(entry.Skill, entry.Role, settings))
@@ -1600,11 +1915,18 @@ namespace AutoExile.Systems
                         {
                             var screenPos = Pathfinding.GridToScreen(gc, steerAnchor.Value);
                             var windowRect = gc.Window.GetWindowRectangle();
-                            if (screenPos.X >= 0 && screenPos.X <= windowRect.Width &&
-                                screenPos.Y >= 0 && screenPos.Y <= windowRect.Height)
+                            if (windowRect.Width > 100 && windowRect.Height > 200)
                             {
-                                var absPos = new Vector2(windowRect.X + screenPos.X, windowRect.Y + screenPos.Y);
-                                BotInput.SetVirtualCursor(absPos);
+                                bool offScreen = screenPos.X < 20f || screenPos.X > windowRect.Width - 20f ||
+                                                 screenPos.Y < 20f || screenPos.Y > windowRect.Height - 135f;
+                                if (offScreen && Profile.Positioning == CombatPositioning.Ranged)
+                                    screenPos = NavigationSystem.ClampWalkScreenPoint(screenPos, windowRect.Width, windowRect.Height);
+                                if (screenPos.X >= 0 && screenPos.X <= windowRect.Width &&
+                                    screenPos.Y >= 0 && screenPos.Y <= windowRect.Height)
+                                {
+                                    var absPos = new Vector2(windowRect.X + screenPos.X, windowRect.Y + screenPos.Y);
+                                    BotInput.SetVirtualCursor(absPos);
+                                }
                             }
                         }
                     }
@@ -1628,11 +1950,18 @@ namespace AutoExile.Systems
                     {
                         var screenPos = Pathfinding.GridToScreen(gc, steerAnchor.Value);
                         var windowRect = gc.Window.GetWindowRectangle();
-                        if (screenPos.X >= 0 && screenPos.X <= windowRect.Width &&
-                            screenPos.Y >= 0 && screenPos.Y <= windowRect.Height)
+                        if (windowRect.Width > 100 && windowRect.Height > 200)
                         {
-                            var absPos = new Vector2(windowRect.X + screenPos.X, windowRect.Y + screenPos.Y);
-                            BotInput.SetVirtualCursor(absPos);
+                            bool offScreen = screenPos.X < 20f || screenPos.X > windowRect.Width - 20f ||
+                                             screenPos.Y < 20f || screenPos.Y > windowRect.Height - 135f;
+                            if (offScreen && Profile.Positioning == CombatPositioning.Ranged)
+                                screenPos = NavigationSystem.ClampWalkScreenPoint(screenPos, windowRect.Width, windowRect.Height);
+                            if (screenPos.X >= 0 && screenPos.X <= windowRect.Width &&
+                                screenPos.Y >= 0 && screenPos.Y <= windowRect.Height)
+                            {
+                                var absPos = new Vector2(windowRect.X + screenPos.X, windowRect.Y + screenPos.Y);
+                                BotInput.SetVirtualCursor(absPos);
+                            }
                         }
                     }
                 }
@@ -1657,14 +1986,50 @@ namespace AutoExile.Systems
                     // Targeted skill — needs cursor, suspends movement
                     var screenPos = Pathfinding.GridToScreen(gc, gridTarget.Value);
                     var windowRect = gc.Window.GetWindowRectangle();
-                    if (screenPos.X < 0 || screenPos.X > windowRect.Width ||
-                        screenPos.Y < 0 || screenPos.Y > windowRect.Height)
+                    bool offScreen = screenPos.X < 20f || screenPos.X > windowRect.Width - 20f ||
+                                     screenPos.Y < 20f || screenPos.Y > windowRect.Height - 135f;
+                    if (offScreen)
                     {
-                        LastSkillAction = $"{entry.Skill?.Name ?? entry.Key.ToString()}: target off-screen";
-                        return;
+                        // For Ranged builds (Elemental Hit of the Spectrum, Vaal Burning Arrow, etc.),
+                        // clamp aim along the ray from screen center into the safe playable viewport
+                        // so bow projectiles still fire accurately toward edge/off-screen targets!
+                        if (Profile.Positioning == CombatPositioning.Ranged && entry.Role == SkillRole.Enemy &&
+                            windowRect.Width > 100 && windowRect.Height > 200)
+                        {
+                            screenPos = NavigationSystem.ClampWalkScreenPoint(screenPos, windowRect.Width, windowRect.Height);
+                        }
+                        else
+                        {
+                            LastSkillAction = $"{entry.Skill?.Name ?? entry.Key.ToString()}: target off-screen";
+                            return;
+                        }
                     }
+                    // For melee targeted attacks (e.g. Viper Strike of the Mamba), avoid spamming redundant
+                    // presses while the previous swing is still mid-animation, and use FastTargetPressKey
+                    // (no center-snapping SuspendMovement / slow cursor interpolation) for crisp strike cadence.
+                    bool isMeleeTargeted = Profile.Positioning != CombatPositioning.Ranged && entry.Role == SkillRole.Enemy;
+                    if (isMeleeTargeted)
+                    {
+                        var skillId = entry.Skill?.Id ?? 0;
+                        if (skillId != 0)
+                        {
+                            try
+                            {
+                                var pActor = gc.Player?.GetComponent<Actor>();
+                                if (pActor?.CurrentAction?.Skill?.Id == skillId &&
+                                    (pActor.AnimationController?.AnimationProgress ?? 1f) < 0.72f)
+                                {
+                                    return;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
                     var absPos = new Vector2(windowRect.X + screenPos.X, windowRect.Y + screenPos.Y);
-                    acted = BotInput.CursorPressKey(absPos, entry.Key);
+                    acted = isMeleeTargeted
+                        ? BotInput.FastTargetPressKey(absPos, entry.Key)
+                        : BotInput.CursorPressKey(absPos, entry.Key);
                 }
                 else
                 {
@@ -1677,6 +2042,8 @@ namespace AutoExile.Systems
 
             _lastSkillUseAt = DateTime.Now;
             entry.LastCastAt = DateTime.Now;
+            if (entry.Role == SkillRole.Enemy)
+                PrimaryAttackCastCount++;
             var skillName = entry.Skill?.Name ?? entry.Key.ToString();
             var channelTag = entry.IsChannel ? " [HOLD]" : "";
             LastSkillAction = $"{skillName} ({entry.Key}, {entry.Role}){channelTag}";
@@ -1724,9 +2091,9 @@ namespace AutoExile.Systems
             {
                 // Release channel cleanly if PoE stops channeling due to low mana / unusable state
                 // so TickPositioning & Navigation aren't locked behind a phantom held key.
-                int skillCost = _activeChannel.Skill?.Cost ?? 0;
+                int skillCost = SafeSkillHelper.Cost(_activeChannel.Skill);
                 bool heldLongEnough = (DateTime.Now - _channelStartedAt).TotalMilliseconds >= 220;
-                bool cantUse = _activeChannel.Skill != null && !_activeChannel.Skill.CanBeUsed;
+                bool cantUse = _activeChannel.Skill != null && !SafeSkillHelper.CanBeUsed(_activeChannel.Skill);
                 bool outOfMana = skillCost > 0 && _curMana < skillCost;
                 if (heldLongEnough && (cantUse || outOfMana))
                 {
@@ -1831,9 +2198,66 @@ namespace AutoExile.Systems
             }
             else
             {
-                // No more targets
-                if (_activeChannel.Role == SkillRole.Enemy && (BestTarget == null || !InCombat))
+                // No more targets or target lost LOS (don't keep shooting into walls)
+                if (_activeChannel.Role == SkillRole.Enemy && (BestTarget == null || !InCombat || !BestTargetHasLOS))
                     shouldRelease = true;
+
+                // CRITICAL: Detect phantom held attack (e.g. Elemental Hit R with isChannel=true):
+                // If PoE interrupted the held key (stun, freeze, Frostblink Q, micro-lag, or OOM) so the
+                // character is standing Idle in a pack while AutoExile still thinks R is held, IMMEDIATELY
+                // release R so the next tick re-presses R (or walks/blinks) instead of freezing and dying!
+                bool heldLongEnough = (DateTime.Now - _channelStartedAt).TotalMilliseconds >= 180;
+                if (!shouldRelease && heldLongEnough)
+                {
+                    int skillCost = SafeSkillHelper.Cost(_activeChannel.Skill);
+                    bool cantUse = _activeChannel.Skill != null && !SafeSkillHelper.CanBeUsed(_activeChannel.Skill);
+                    bool outOfMana = skillCost > 0 && _curMana < skillCost;
+                    bool osKeyDropped = !BotInput.BackgroundMode && BotInput.IsRealForeground &&
+                        !BotInput.IsOsKeyDown(_activeChannel.Key);
+
+                    if (osKeyDropped || cantUse || outOfMana)
+                    {
+                        shouldRelease = true;
+                        _channelIdleSince = DateTime.MinValue;
+                    }
+                    else if (InCombat)
+                    {
+                        bool gameIdle = false;
+                        try
+                        {
+                            var pActor = gc.Player?.GetComponent<Actor>();
+                            if (pActor != null)
+                            {
+                                var animStr = pActor.Animation.ToString();
+                                var curActionSkillId = pActor.CurrentAction?.Skill?.Id ?? 0;
+                                var channelSkillId = _activeChannel.Skill?.Id ?? 0;
+                                bool actionMatchesChannel = channelSkillId != 0 && curActionSkillId == channelSkillId;
+                                bool isIdleAnim = animStr.Equals("Idle", StringComparison.OrdinalIgnoreCase) ||
+                                                  animStr.Equals("None", StringComparison.OrdinalIgnoreCase) ||
+                                                  pActor.CurrentAction == null;
+                                gameIdle = isIdleAnim && !actionMatchesChannel;
+                            }
+                        }
+                        catch { }
+
+                        if (gameIdle)
+                        {
+                            if (_channelIdleSince == DateTime.MinValue)
+                                _channelIdleSince = DateTime.Now;
+                            else if ((DateTime.Now - _channelIdleSince).TotalMilliseconds >= 140)
+                            {
+                                shouldRelease = true;
+                                _channelIdleSince = DateTime.MinValue;
+                                var sName = _activeChannel.Skill?.Name ?? _activeChannel.Key.ToString();
+                                LastSkillAction = $"{sName}: restarted (character Idle in combat)";
+                            }
+                        }
+                        else
+                        {
+                            _channelIdleSince = DateTime.MinValue;
+                        }
+                    }
+                }
 
                 // Conditions no longer met (target died, moved out of range, etc.)
                 if (!shouldRelease && !CheckSkillConditions(gc, _activeChannel, settings))
@@ -1980,10 +2404,21 @@ namespace AutoExile.Systems
             catch { }
         }
 
-        internal void TickFlasks(GameController gc, BotSettings.BuildSettings settings, bool emergencyOnly = false)
+        internal void TickFlasks(GameController gc, BotSettings.BuildSettings settings, bool emergencyOnly = false, bool forceUtility = false)
         {
             if (!settings.FlasksEnabled.Value) return;
             if ((DateTime.Now - _lastFlaskUseAt).TotalMilliseconds < MinFlaskIntervalMs) return;
+
+            // Never break PoE portal re-entry grace_period invulnerability by drinking a flask
+            var graceBuffs = gc.Player?.Buffs;
+            if (graceBuffs != null)
+            {
+                foreach (var b in graceBuffs)
+                {
+                    if (b?.Name != null && b.Name.Contains("grace_period", StringComparison.OrdinalIgnoreCase))
+                        return;
+                }
+            }
 
             // Always read live vitals here so standalone callers (ExitMap, UI phases, BotCore
             // emergency guard) never act on stale HP/Mana values.
@@ -1991,25 +2426,100 @@ namespace AutoExile.Systems
             RefreshEquippedFlaskKinds(gc);
             var now = DateTime.Now;
 
+            // Master Surgeon / Petrified Blood awareness:
+            // Read active life flask buff remaining timer so we keep continuous uptime (healing both HP
+            // above Petrified Blood's 50% cap AND ES via The Sorrow of the Divine) WITHOUT wasting charges
+            // by re-drinking a non-instant life flask while it still has >0.70s remaining.
+            bool inCombatArea = gc.Area?.CurrentArea != null && !gc.Area.CurrentArea.IsHideout && !gc.Area.CurrentArea.IsTown;
+            bool isPlayerMoving = gc.Player?.GetComponent<Actor>()?.isMoving == true;
+            float lifeFlaskRemaining = GetActiveLifeFlaskRemainingSeconds(gc, out bool hasNotRemovedWhenFull);
+            if (hasNotRemovedWhenFull)
+                _seenMasterSurgeon = true;
+            bool hasPetrifiedBlood = gc.Player != null && EntityHasBuff(gc.Player, "petrified_blood");
+            bool isMasterSurgeonMode = hasPetrifiedBlood || hasNotRemovedWhenFull || _seenMasterSurgeon;
+            bool lifeFlaskAlreadyActive = isMasterSurgeonMode && lifeFlaskRemaining > 0.90f;
+
             // Life flask — uses ForcePressKeyOverlay so in-flight clicks/dashes/skills NEVER block
-            // emergency healing on T16 maps. Rotates across ALL equipped Life/Hybrid flasks with charges.
-            if (HpPercent > 0f && HpPercent < settings.LifeFlaskHpThreshold.Value)
+            // emergency healing on T16 maps. Respects dedicated Life Flask settings (normal & emergency
+            // thresholds/cooldowns, proactive trigger on Ground Degen or Bleed/Corrupted Blood).
+            // Prefer pure Life flasks first; only use a Hybrid flask for healing at emergency HP or if
+            // no pure Life flask has charges, keeping Hybrid charges reserved for mana.
+            float emergencyHp = settings.LifeFlaskEmergencyHpThreshold.Value;
+            bool needLifeForHp = HpPercent > 0f && HpPercent < settings.LifeFlaskHpThreshold.Value;
+            bool needLifeForDegen = settings.LifeFlaskOnGroundDegen.Value &&
+                                    Threats?.IsStandingInGroundDegen == true &&
+                                    HpPercent > 0f && HpPercent < 0.92f;
+            bool needLifeForBleed = settings.LifeFlaskOnBleed.Value &&
+                                    Threats?.HasBleedOrCorruptedBlood == true &&
+                                    HpPercent > 0f && HpPercent < 0.95f;
+            bool needFreezeCure = Threats?.IsFrozen == true;
+            bool needIgniteCure = Threats?.IsIgnited == true && HpPercent > 0f && HpPercent < 0.90f;
+            bool needLifeForSustain = isMasterSurgeonMode && inCombatArea && lifeFlaskRemaining <= 0.90f &&
+                                      (InCombat || isPlayerMoving || HpPercent < 0.98f || EsPercent < 0.90f ||
+                                       Threats?.IsIgnited == true || Threats?.IsStandingInGroundDegen == true ||
+                                       Threats?.HasBleedOrCorruptedBlood == true);
+
+            // While Master Surgeon life flask is already active (>0.70s left), avoid wasting charges by
+            // re-pressing it unless truly critical (<40% HP as safety net for instant flask/desync) or frozen.
+            bool skipActiveLifeFlaskRefresh = lifeFlaskAlreadyActive && HpPercent >= 0.40f && !needFreezeCure;
+
+            // Instant freeze-shatter: if frozen (e.g. Strongbox "Freezes you when activated"),
+            // immediately fire an emergency Utility or Life flask bypassing input locks so Q/W can fire!
+            if (needFreezeCure || (needIgniteCure && HpPercent < 0.78f))
             {
-                int perFlaskCdMs = HpPercent < 0.45f ? 350 : 850;
-                int bestIdx = -1;
-                double bestScore = double.MinValue;
                 for (int i = 0; i < 5; i++)
                 {
-                    bool isLife = _flaskKinds[i] is EquippedFlaskKind.Life or EquippedFlaskKind.Hybrid
-                        || i == (settings.LifeFlaskSlot.Value - 1);
-                    if (!isLife) continue;
+                    if (_flaskKinds[i] == EquippedFlaskKind.Mana) continue;
+                    bool isLifeSlot = _flaskKinds[i] == EquippedFlaskKind.Life ||
+                                      (i == (settings.LifeFlaskSlot.Value - 1) && _flaskKinds[i] != EquippedFlaskKind.Hybrid);
+                    if (isLifeSlot && skipActiveLifeFlaskRefresh) continue;
                     if (!FlaskHasCharges(gc, i)) continue;
-                    var elapsed = (now - _lastFlaskPress[i]).TotalMilliseconds;
-                    if (elapsed < perFlaskCdMs) continue;
-                    if (elapsed > bestScore)
+                    if ((now - _lastFlaskPress[i]).TotalMilliseconds < 450) continue;
+                    TryFlask(i, emergency: true);
+                    break;
+                }
+            }
+
+            if ((needLifeForSustain || needLifeForHp || needLifeForDegen || needLifeForBleed || needFreezeCure || needIgniteCure) &&
+                !skipActiveLifeFlaskRefresh)
+            {
+                bool isEmergencyHp = (HpPercent < emergencyHp && lifeFlaskRemaining <= 0f) || needFreezeCure ||
+                                     (needIgniteCure && HpPercent < 0.75f && !lifeFlaskAlreadyActive);
+                int perFlaskCdMs = lifeFlaskAlreadyActive
+                    ? Math.Max(900, settings.LifeFlaskCooldownMs.Value)
+                    : (isEmergencyHp ? settings.LifeFlaskEmergencyCooldownMs.Value : settings.LifeFlaskCooldownMs.Value);
+                int bestIdx = -1;
+                double bestScore = double.MinValue;
+                bool allowHybridForLife = isEmergencyHp;
+                for (int pass = 0; pass < 2 && bestIdx < 0; pass++)
+                {
+                    if (pass == 1 && !allowHybridForLife)
                     {
-                        bestScore = elapsed;
-                        bestIdx = i;
+                        // Only fall back to Hybrid on pass 1 if NO pure Life flask has charges
+                        bool anyPureLifeCharged = false;
+                        for (int j = 0; j < 5; j++)
+                        {
+                            bool pureLife = _flaskKinds[j] == EquippedFlaskKind.Life ||
+                                (j == (settings.LifeFlaskSlot.Value - 1) && _flaskKinds[j] != EquippedFlaskKind.Hybrid);
+                            if (pureLife && FlaskHasCharges(gc, j)) { anyPureLifeCharged = true; break; }
+                        }
+                        if (anyPureLifeCharged) break;
+                    }
+
+                    for (int i = 0; i < 5; i++)
+                    {
+                        bool isPureLife = _flaskKinds[i] == EquippedFlaskKind.Life
+                            || (i == (settings.LifeFlaskSlot.Value - 1) && _flaskKinds[i] != EquippedFlaskKind.Hybrid);
+                        bool isHybrid = _flaskKinds[i] == EquippedFlaskKind.Hybrid;
+                        if (pass == 0 ? !isPureLife : !isHybrid) continue;
+                        if (!FlaskHasCharges(gc, i)) continue;
+                        var elapsed = (now - _lastFlaskPress[i]).TotalMilliseconds;
+                        if (elapsed < perFlaskCdMs) continue;
+                        if (elapsed > bestScore)
+                        {
+                            bestScore = elapsed;
+                            bestIdx = i;
+                        }
                     }
                 }
                 if (bestIdx >= 0)
@@ -2020,24 +2530,28 @@ namespace AutoExile.Systems
             }
 
             // Mana flask — rotate across ALL equipped Mana/Hybrid flasks with usable charges.
-            // Also trigger proactively if our movement-channel skill (Cyclone) is low on mana.
+            // Also trigger proactively (even out of combat!) whenever unreserved mana drops below
+            // 2x main skill cost (e.g. <70 mana for 35-cost Elemental Hit on 115 unreserved mana)
+            // so the character NEVER runs dry at 12 mana unable to shoot or Frostblink!
             bool channelNeedsMana = false;
-            if (InCombat && ManaPercent < 0.85f)
+            int maxAttackCost = 0;
+            foreach (var s in _skillBar)
             {
-                foreach (var s in _skillBar)
+                if (s.Skill == null) continue;
+                int cost = SafeSkillHelper.Cost(s.Skill);
+                bool isMainRangedOrAttack = (s.Role == SkillRole.Enemy && cost >= 15) || IsMovementChannel(s);
+                if (!isMainRangedOrAttack) continue;
+                if (cost > maxAttackCost) maxAttackCost = cost;
+                if ((InCombat && !SafeSkillHelper.CanBeUsed(s.Skill)) || (cost > 0 && _curMana < cost * 2))
                 {
-                    if (!IsMovementChannel(s) || s.Skill == null) continue;
-                    int cost = s.Skill.Cost;
-                    if (!s.Skill.CanBeUsed || (cost > 0 && _curMana < cost * 2))
-                    {
-                        channelNeedsMana = true;
-                        break;
-                    }
+                    channelNeedsMana = true;
+                    break;
                 }
             }
+            bool criticallyLowMana = maxAttackCost > 0 && _curMana < maxAttackCost + 10;
             if (ManaPercent < settings.ManaFlaskManaThreshold.Value || channelNeedsMana)
             {
-                const int manaPerFlaskCdMs = 1000;
+                int manaPerFlaskCdMs = criticallyLowMana ? 550 : 900;
                 int bestIdx = -1;
                 double bestScore = double.MinValue;
                 for (int i = 0; i < 5; i++)
@@ -2061,11 +2575,12 @@ namespace AutoExile.Systems
                 }
             }
 
-            if (emergencyOnly || !BotInput.CanAct) return;
+            if (emergencyOnly || (!forceUtility && !settings.AutoUseUtilityFlasks.Value) || !BotInput.CanAct) return;
 
-            // Utility flasks (use in combat when nearby enemies are targetable and damageable).
-            // Never press Life/Mana/Hybrid flasks as utility flasks!
-            if (InCombat && BestTarget?.IsTargetable == true && !BossInvulnerable)
+            // Utility flasks (Quicksilver / Silver / Jade / Diamond): keep active both in combat
+            // AND while actively running across a map (never in Hideout/Town or while standing idle).
+            if (forceUtility || (inCombatArea && !BossInvulnerable &&
+                ((InCombat && BestTarget?.IsTargetable == true) || isPlayerMoving)))
             {
                 for (int i = 0; i < 5; i++)
                 {
@@ -2107,6 +2622,35 @@ namespace AutoExile.Systems
             }
             catch { }
             return true;
+        }
+
+        /// <summary>
+        /// Returns remaining duration in seconds of the active life flask buff, or -1 if none is active.
+        /// Sets <paramref name="notRemovedWhenFull"/> when Master Surgeon's
+        /// flask_effect_life_not_removed_when_full buff is active.
+        /// </summary>
+        private static float GetActiveLifeFlaskRemainingSeconds(GameController gc, out bool notRemovedWhenFull)
+        {
+            notRemovedWhenFull = false;
+            float maxTimer = -1f;
+            try
+            {
+                var buffs = gc.Player?.Buffs;
+                if (buffs == null) return -1f;
+                foreach (var b in buffs)
+                {
+                    var name = b?.Name;
+                    if (string.IsNullOrEmpty(name)) continue;
+                    if (!name.Contains("flask_effect_life", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (name.Contains("not_removed_when_full", StringComparison.OrdinalIgnoreCase))
+                        notRemovedWhenFull = true;
+                    float t = b!.Timer;
+                    if (float.IsNaN(t) || float.IsInfinity(t)) t = 0f;
+                    if (t > maxTimer) maxTimer = t;
+                }
+            }
+            catch { }
+            return maxTimer;
         }
 
         private void TryFlask(int index, bool emergency = false)
@@ -2204,22 +2748,118 @@ namespace AutoExile.Systems
                     break;
 
                 case CombatPositioning.Ranged:
-                    // Orbit around pack at roughly fight range
-                    // Move perpendicular to pack direction — never retreat, just circle
-                    if (dist > fightRange * 1.5f)
+                    // Run-and-Gun Ranged Kiting (Elemental Hit of the Spectrum):
+                    // Never backpedal from 1-2 harmless white trash mobs at full HP — stand & one-shot them in 0.15s
+                    // Glass-cannon Ranged distance discipline (3.30 spec): never ignore Normal/Magic mobs
+                    // in close range and proactively kite before fast packs breach melee range.
                     {
-                        // Too far — close in
-                        desiredGridPos = DenseClusterCenter;
+                        float idealRange = Math.Clamp(fightRange, 42f, 75f);
+                        bool bossClose = BestTarget != null && BestTarget.Rarity == MonsterRarity.Unique &&
+                            Vector2.Distance(playerGrid, BestTarget.GridPosNum) < 48f;
+                        float retreatTrigger = bossClose
+                            ? 48f
+                            : ((NearbyMonsterCount >= 4 || EffectiveHpPercent < 0.85f) ? 42f : 36f);
+                        float approachTrigger = idealRange * 1.15f;
+                        var bestPos = BestTarget != null ? BestTarget.GridPosNum : DenseClusterCenter;
+                        float distToBest = Vector2.Distance(playerGrid, bestPos);
+                        float nearestDist = NearestMonsterPos.HasValue
+                            ? Vector2.Distance(playerGrid, NearestMonsterPos.Value)
+                            : distToBest;
+
+                        if (nearestDist < retreatTrigger)
+                        {
+                            // Compute repulsion vector away from ALL nearby monsters (avoids backing into another pack)
+                            Vector2 awaySum = Vector2.Zero;
+                            foreach (var mPos in _nearbyMonsterPositions)
+                            {
+                                float md = Vector2.Distance(playerGrid, mPos);
+                                if (md > idealRange * 0.9f || md < 0.1f) continue;
+                                var diff = playerGrid - mPos;
+                                awaySum += (diff / md) * (1f / MathF.Max(4f, md));
+                            }
+                            if (awaySum.LengthSquared() < 0.0001f)
+                                awaySum = playerGrid - (NearestMonsterPos ?? bestPos);
+                            var awayDir = SafeNormalize(awaySum);
+
+                            var pfKite = gc.IngameState?.Data?.RawFramePathfindingData;
+                            var tgtKite = gc.IngameState?.Data?.RawTerrainTargetingData;
+                            float stepDist = Math.Clamp(retreatTrigger - nearestDist + 20f, 26f, 38f);
+                            Vector2? bestRetreatPos = FindBestRangedKiteSpot(
+                                pfKite, tgtKite, playerGrid, awayDir, bestPos, stepDist, Profile.LeashAnchor, Profile.LeashRadius);
+
+                            if (bestRetreatPos.HasValue)
+                            {
+                                // Reserve instant Frostblink (Q) for melee emergencies (< 34g,
+                                // or < 40g when swarmed/low HP) so fast chargers (Brutes/Rhoa) can't close to 7g!
+                                // If instant blink is on cooldown and a hostile is close (< 28g),
+                                // fall back to any ready secondary MovementSkill (e.g. Dash / Flame Dash / Blink Arrow).
+                                bool shouldBlinkEscape = nearestDist < MathF.Min(34f, idealRange * 0.55f)
+                                    || (nearestDist < 40f && (NearbyMonsterCount >= 4 || EffectiveHpPercent < 0.82f));
+                                if (shouldBlinkEscape &&
+                                    (DateTime.Now - _lastKiteBlinkAt).TotalMilliseconds >= KiteDashCooldownMs &&
+                                    MovementSkills.Count > 0)
+                                {
+                                    MovementSkillInfo? escapeSkill = null;
+                                    foreach (var ms in MovementSkills)
+                                    {
+                                        if (!SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false)) continue;
+                                        if (SafeSkillHelper.IsOnCooldown(ms.ActorSkill)) continue;
+                                        if (ms.MinCastIntervalMs > 0 && (DateTime.Now - ms.LastUsedAt).TotalMilliseconds < ms.MinCastIntervalMs)
+                                            continue;
+                                        // STRICTLY instant blink (Q) only — never freeze on non-instant Blink Arrow (W) during combat kite!
+                                        if (SafeSkillHelper.IsInstant(ms.ActorSkill))
+                                        {
+                                            escapeSkill = ms;
+                                            break;
+                                        }
+                                    }
+                                    if (escapeSkill != null)
+                                    {
+                                        var winRect = gc.Window.GetWindowRectangle();
+                                        var dashScreen = NavigationSystem.ClampWalkScreenPoint(
+                                            Pathfinding.GridToScreen(gc, bestRetreatPos.Value), winRect.Width, winRect.Height);
+                                        var dashAbs = new Vector2(winRect.X + dashScreen.X, winRect.Y + dashScreen.Y);
+                                        if (BotInput.ForceCursorPressKey(dashAbs, escapeSkill.Key, instantSkill: SafeSkillHelper.IsInstant(escapeSkill.ActorSkill)))
+                                        {
+                                            _lastKiteBlinkAt = DateTime.Now;
+                                            _lastKiteDashAt = DateTime.Now;
+                                            escapeSkill.LastUsedAt = DateTime.Now;
+                                            WantsToMove = true;
+                                            MoveTargetGrid = bestRetreatPos.Value;
+                                            MoveTarget = ToWorld(bestRetreatPos.Value);
+                                            LastAction = $"ranged: kite-dash {escapeSkill.Key} (nearest={nearestDist:F0}g)";
+                                            return;
+                                        }
+                                    }
+                                }
+
+                                WantsToMove = true;
+                                MoveTargetGrid = bestRetreatPos.Value;
+                                MoveTarget = ToWorld(bestRetreatPos.Value);
+                                LastAction = $"ranged: kiting back (nearest={nearestDist:F0}g -> {Vector2.Distance(bestRetreatPos.Value, NearestMonsterPos ?? bestPos):F0}g)";
+                                ExecuteMove(gc, bestRetreatPos.Value);
+                                return;
+                            }
+                        }
+                        else if (!BestTargetHasLOS)
+                        {
+                            // Target behind wall — ask mode to A* path toward line of sight
+                            WantsToMove = true;
+                            MoveTargetGrid = bestPos;
+                            MoveTarget = ToWorld(bestPos);
+                            LastAction = $"ranged: seeking LOS to ({bestPos.X:F0},{bestPos.Y:F0})";
+                            return;
+                        }
+                        else if (distToBest > approachTrigger)
+                        {
+                            // Stop at safe firing distance (idealRange * 0.90), never walk onto target
+                            var toTarget = SafeNormalize(bestPos - playerGrid);
+                            float moveStep = MathF.Min(distToBest - idealRange * 0.90f, 22f);
+                            if (moveStep > 4f)
+                                desiredGridPos = playerGrid + toTarget * moveStep;
+                        }
+                        // Else: in ideal safe shooting band [retreatTrigger .. approachTrigger] with LOS — hold ground and fire!
                     }
-                    else if (dist > fightRange * 0.5f)
-                    {
-                        // In orbit zone — move perpendicular to pack direction
-                        var toPack = DenseClusterCenter - playerGrid;
-                        var perpendicular = new Vector2(-toPack.Y, toPack.X); // 90 degree rotation
-                        perpendicular = SafeNormalize(perpendicular);
-                        desiredGridPos = playerGrid + perpendicular * fightRange * 0.5f;
-                    }
-                    // else: inside fight range — don't retreat, let skills fire
                     break;
             }
 
@@ -2241,7 +2881,7 @@ namespace AutoExile.Systems
             }
 
             // Validate the desired position: must be walkable and have targeting LOS to monsters
-            var pfGrid2 = gc.IngameState.Data.RawFramePathfindingData;
+            var pfGrid2 = gc.IngameState?.Data?.RawFramePathfindingData;
             bool canWalkToDesired = pfGrid2 != null &&
                 Pathfinding.HasLineOfSight(pfGrid2, playerGrid, desiredGridPos.Value);
 
@@ -2313,7 +2953,174 @@ namespace AutoExile.Systems
         /// If HP doesn't change for BaseAttackConnectTimeoutSec + ExtraLatencySec, blacklist the entire
         /// cluster of monsters near the target as unreachable.
         /// </summary>
-        private void TickAttackConnectivity(GameController gc)
+        private Vector2? FindBestRangedKiteSpot(
+            int[][]? pfGrid, int[][]? tgtGrid,
+            Vector2 playerGrid, Vector2 awayDir, Vector2 targetPos,
+            float stepDist, Vector2? leashAnchor, float leashRadius)
+        {
+            // Unified TacticalSafety evaluator: guarantees kite steps respect walkability, ground hazards,
+            // ALL nearby hostile mobs (including ThreatSystem's wider 85g emerging-mob list), and firing LOS.
+            var mobList = (Threats != null && Threats.NearbyMobPositions.Count > _nearbyMonsterPositions.Count)
+                ? Threats.NearbyMobPositions
+                : (IReadOnlyList<Vector2>)_nearbyMonsterPositions;
+
+            var opt = new TacticalSafety.EvalOptions
+            {
+                PlayerPos = playerGrid,
+                PreferredDir = awayDir,
+                HazardCenter = NearestMonsterPos ?? targetPos,
+                PreferPerpendicular = false,
+                FiringTarget = targetPos,
+                TargetingGrid = tgtGrid,
+                LeashAnchor = leashAnchor,
+                LeashRadius = leashRadius,
+                MobAvoidanceWeight = 1.25f,
+                HazardWeight = 2.6f,
+                RequireWalkLos = true,
+                MinWalkCell = 2,
+                ExtraPenalty = KiteSpotPenalty,
+            };
+
+            var spot = TacticalSafety.FindSafestSpot(pfGrid, Threats, mobList, stepDist, in opt);
+            if (spot.HasValue)
+                return spot;
+
+            // Surrounded / corner fallback: relax walk-LOS and MinWalkCell so the archer NEVER freezes
+            // in place at 5g when pinned against rocks/trees by a dense pack!
+            var fallbackOpt = new TacticalSafety.EvalOptions
+            {
+                PlayerPos = playerGrid,
+                PreferredDir = awayDir,
+                HazardCenter = NearestMonsterPos ?? targetPos,
+                PreferPerpendicular = false,
+                LeashAnchor = leashAnchor,
+                LeashRadius = leashRadius,
+                MobAvoidanceWeight = 1.5f,
+                HazardWeight = 2.6f,
+                RequireWalkLos = false,
+                MinWalkCell = 1,
+                ExtraPenalty = KiteSpotPenalty,
+            };
+            return TacticalSafety.FindSafestSpot(pfGrid, Threats, mobList, MathF.Min(stepDist, 18f), in fallbackOpt);
+        }
+
+        /// <summary>
+        /// Checks whether a small solid league prop (such as an Augury Cauldron, which isn't
+        /// marked impassable in RawTerrainTargetingData) lies directly on the projectile segment
+        /// between <paramref name="from"/> and <paramref name="to"/>.
+        /// </summary>
+        private static bool IsCauldronBlockingLineOfFire(GameController gc, Vector2 from, Vector2 to)
+        {
+            var seg = to - from;
+            float segLenSq = seg.LengthSquared();
+            if (segLenSq < 100f) return false; // < 10g — too close to be blocked by a cauldron between us
+
+            foreach (var e in gc.EntityListWrapper.OnlyValidEntities)
+            {
+                var path = e.Path;
+                if (path == null || !path.Contains("AuguryCardObject", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var p = e.GridPosNum;
+                float t = Vector2.Dot(p - from, seg) / segLenSq;
+                if (t <= 0.06f || t >= 0.94f) continue;
+
+                var proj = from + seg * t;
+                float perpDist = Vector2.Distance(p, proj);
+                if (perpDist <= 9.5f)
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Picks a short perpendicular sidestep spot around a Cauldron or small obstacle so a
+        /// Ranged build immediately gets a clean projectile angle to <paramref name="targetPos"/>.
+        /// </summary>
+        private Vector2? FindObstacleStrafeSpot(
+            GameController gc, int[][]? pfGrid, int[][]? tgtGrid,
+            Vector2 playerGrid, Vector2 targetPos)
+        {
+            var toTarget = SafeNormalize(targetPos - playerGrid);
+            if (toTarget.LengthSquared() < 0.001f) return null;
+
+            float[] baseAngles = { 90f, 65f, 115f, -90f, -65f, -115f };
+            float[] stepDists = { 18f, 24f, 14f };
+
+            float curMinMobDist = float.MaxValue;
+            foreach (var mPos in _nearbyMonsterPositions)
+            {
+                float md = Vector2.Distance(playerGrid, mPos);
+                if (md < curMinMobDist) curMinMobDist = md;
+            }
+
+            Vector2? bestSpot = null;
+            float bestScore = float.MinValue;
+
+            foreach (float d in stepDists)
+            {
+                foreach (float rawDeg in baseAngles)
+                {
+                    float deg = rawDeg * _strafeSign;
+                    float rad = deg * (MathF.PI / 180f);
+                    float cos = MathF.Cos(rad);
+                    float sin = MathF.Sin(rad);
+                    var dir = new Vector2(toTarget.X * cos - toTarget.Y * sin, toTarget.X * sin + toTarget.Y * cos);
+                    var cand = playerGrid + dir * d;
+
+                    if (Profile.LeashAnchor.HasValue && Vector2.Distance(cand, Profile.LeashAnchor.Value) > Profile.LeashRadius)
+                        continue;
+
+                    if (Threats != null && Threats.IsPointInHazard(cand, 3f))
+                        continue;
+
+                    if (pfGrid != null)
+                    {
+                        int cx = (int)cand.X;
+                        int cy = (int)cand.Y;
+                        if (cy < 0 || cy >= pfGrid.Length || cx < 0 || cx >= pfGrid[0].Length)
+                            continue;
+                        if (pfGrid[cy][cx] < 2)
+                            continue;
+                        if (!Pathfinding.HasLineOfSight(pfGrid, playerGrid, cand))
+                            continue;
+                    }
+
+                    bool hasLos = tgtGrid == null || Pathfinding.HasTargetingLOS(
+                        tgtGrid, (int)cand.X, (int)cand.Y, (int)targetPos.X, (int)targetPos.Y);
+                    if (!hasLos) continue;
+
+                    bool stillBlockedByCauldron = IsCauldronBlockingLineOfFire(gc, cand, targetPos);
+                    if (stillBlockedByCauldron) continue;
+
+                    float minMobDist = float.MaxValue;
+                    foreach (var mPos in _nearbyMonsterPositions)
+                    {
+                        float md = Vector2.Distance(cand, mPos);
+                        if (md < minMobDist) minMobDist = md;
+                    }
+                    if (minMobDist == float.MaxValue)
+                        minMobDist = Vector2.Distance(cand, targetPos);
+
+                    // Never strafe into another monster pack closer than 24g (or closer than current distance)
+                    if (minMobDist < 24f && minMobDist < curMinMobDist - 1f)
+                        continue;
+
+                    float score = minMobDist * 1.5f - MathF.Abs(MathF.Abs(rawDeg) - 90f) * 0.2f + (d == 18f ? 4f : 0f);
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestSpot = cand;
+                    }
+                }
+                if (bestSpot.HasValue)
+                    break;
+            }
+
+            return bestSpot;
+        }
+
+        private void TickAttackConnectivity(GameController gc, BotSettings.BuildSettings settings)
         {
             // Clean up focus tracking for dead entities
             if (_targetFocusStart.Count > 0)
@@ -2372,12 +3179,14 @@ namespace AutoExile.Systems
             }
 
             // ── Attack connectivity — detect zero-damage (unreachable) ──
-            // Only judge connectivity when the player is actually within strike distance of
-            // BestTarget — otherwise a melee/Cyclone character walking across the screen toward
-            // a distant target would falsely blacklist an entire pack before even arriving!
+            // Judge connectivity within realistic engagement distance (wider for Ranged builds so bow/caster
+            // characters firing from 40-65g still detect immune/blocked targets).
             var playerGridConn = gc.Player.GridPosNum;
             float distToTarget = Vector2.Distance(playerGridConn, BestTarget.GridPosNum);
-            if (distToTarget > 28f)
+            float maxConnDist = Profile.Positioning == CombatPositioning.Ranged
+                ? Math.Max(32f, settings.FightRange.Value + 18f)
+                : 28f;
+            if (distToTarget > maxConnDist)
             {
                 _attackConnectivityStart = DateTime.Now;
                 _lastAttackTargetId = targetId;
@@ -2394,11 +3203,17 @@ namespace AutoExile.Systems
                 return;
             }
 
-            // HP changed — attacks are connecting, reset timer
+            // HP changed — attacks are connecting, reset connectivity AND focus timeout
+            // so tanky Map Bosses actively taking damage are never deprioritized after 10s!
             if (Math.Abs(targetHp - _lastAttackTargetHp) > 1f)
             {
                 _lastAttackTargetHp = targetHp;
                 _attackConnectivityStart = DateTime.Now;
+                if (BestTarget.Rarity == MonsterRarity.Unique)
+                {
+                    _targetFocusStart[targetId] = DateTime.Now;
+                    _deprioritizedTargets.Remove(targetId);
+                }
                 return;
             }
 
@@ -2447,6 +3262,8 @@ namespace AutoExile.Systems
             _ignoredDormantPaths.Add("Archnemesis");
             _ignoredDormantPaths.Add("Proxy");
             _ignoredDormantPaths.Add("Spawner");
+            _ignoredDormantPaths.Add("BloodWorm");
+            _ignoredDormantPaths.Add("FlaskWorm");
             LearnedDormantIgnoreCount = 0;
         }
 
@@ -2471,6 +3288,26 @@ namespace AutoExile.Systems
         }
 
         public static bool IsMonsterInvulnerable(Entity entity) => IsInsideMonolith(entity);
+
+        /// <summary>
+        /// During Legion BreakStasis, once a frozen monster's stasis shell is broken its HP drops to 1 (<= 1.5%)
+        /// while staying alive & targetable until the stasis timer ends. Skip these so we break new targets.
+        /// </summary>
+        public static bool IsLegionStasisBroken(Entity entity)
+        {
+            if (entity == null || !entity.IsValid) return true;
+            var p = entity.Path;
+            if (string.IsNullOrEmpty(p) || !p.Contains("Legion", StringComparison.OrdinalIgnoreCase))
+                return false;
+            try
+            {
+                var life = entity.GetComponent<Life>();
+                if (life != null && life.MaxHP > 10 && (life.CurHP <= 1 || life.HPPercentage <= 0.015f))
+                    return true;
+            }
+            catch { }
+            return false;
+        }
 
         private static bool IsInsideMonolith(Entity entity)
         {

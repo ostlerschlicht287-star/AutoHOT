@@ -1,6 +1,7 @@
 using System.Numerics;
 using AutoExile.Mechanics;
 using AutoExile.Modes.Shared;
+using AutoExile.Modes.WaveFarm.Tasks;
 using AutoExile.Systems;
 using ExileCore.PoEMemory.MemoryObjects;
 
@@ -17,22 +18,53 @@ namespace AutoExile.Modes.WaveFarm
     {
         private readonly DirectionTracker _direction = new();
         private readonly DeferredMechanicLog _deferred = new();
-        private readonly LootFilter _lootFilter = new();
-        private readonly LootPickupTracker _lootTracker = new();
         private readonly ClearPlan _clearPlan = new();
+        private readonly WaveTaskPipeline _pipeline = new();
+        private readonly PassiveRadarService _passiveRadar = new();
+        private readonly WorldActivationTask _worldActivation;
+        private readonly LootPickupTask _lootPickup;
+        private WorldThreatSnapshot _lastSafety;
         public ClearPlan ClearPlan => _clearPlan;
+        public string LastPipelineTask => _pipeline.LastHandledTask;
+
+        public WaveTick()
+        {
+            _worldActivation = new WorldActivationTask(
+                _passiveRadar,
+                () => _inBossArena,
+                () => _sawUniqueBoss,
+                () => _clearPlan.IsInitialized && _clearPlan.IsComplete,
+                IsFailedExploreTarget,
+                () => _clearPlan.TouchProgress(),
+                (st, dec) => { Status = st; Decision = dec; },
+                () => _forceReEval = true,
+                TriggerStrongboxRetreat);
+
+            _lootPickup = new LootPickupTask(
+                _direction,
+                () => _bossKilled,
+                () => _clearPlan.TouchProgress(),
+                (st, dec) => { Status = st; Decision = dec; },
+                () => _forceReEval = true);
+
+            _pipeline.Register(new DelegateWaveTask(WaveTaskPriority.Survival, "P0:Survival", TickSurvivalTask));
+            _pipeline.Register(new DelegateWaveTask(WaveTaskPriority.ModalMechanic, "P1:ModalMechanic", TickModalMechanicTask));
+            _pipeline.Register(new DelegateWaveTask(WaveTaskPriority.ActiveMechanic, "P2:ActiveMechanic", TickActiveMechanicTask));
+            _pipeline.Register(new DelegateWaveTask(WaveTaskPriority.Combat, "P3:Combat", TickCombatTask));
+            _pipeline.Register(_worldActivation);
+            _pipeline.Register(_lootPickup);
+            _pipeline.Register(new DelegateWaveTask(WaveTaskPriority.ExploreAndBoss, "P6:ExploreAndBoss", TickExploreAndBossTask));
+        }
 
         private IFarmPlan _plan = null!;
-        private DateTime _lastLootScan = DateTime.MinValue;
         private DateTime _lastMechanicScan = DateTime.MinValue;
-        private const int LootScanIntervalMs = 500;
-        private const int MechanicScanIntervalMs = 1000;
-
-        // Interactable tracking
-        private readonly HashSet<long> _failedInteractables = new();
-        private long _pendingInteractableId;
-        private long _pendingGoldEntityId;
-        private int _interactableClickAttempts;
+        // Compact per-map telemetry (60s periodic + MapEnd summary)
+        private readonly Dictionary<string, double> _phaseSeconds = new();
+        private DateTime _lastPhaseTickAt = DateTime.MinValue;
+        private DateTime _lastTelemetryLogAt = DateTime.MinValue;
+        private const double TelemetryLogIntervalSec = 60.0;
+        private const int MechanicScanIntervalMs = 180;
+        private IMapMechanic? _lastActiveMechanic;
 
         // Boss Arena transition & Boss Kill tracking (True Map Complete)
         private readonly List<Vector2> _visitedBossTransitions = new();
@@ -56,6 +88,16 @@ namespace AutoExile.Modes.WaveFarm
         private readonly Dictionary<long, Vector2> _trackedBossPositions = new();
         private readonly HashSet<long> _killedBossIds = new();
         private readonly List<string> _killedBossNames = new();
+        private DateTime _lastBossTrackErrorLog = DateTime.MinValue;
+        private DateTime _lastBossRadarErrorLog = DateTime.MinValue;
+        private Vector2 _channelOrbitLastPos;
+        private DateTime _channelOrbitStuckSince = DateTime.MinValue;
+        private DateTime _lastCloseKiteStepAt = DateTime.MinValue;
+        private DateTime _closeKiteShootUntil = DateTime.MinValue;
+        private Vector2 _pendingCloseBlinkStartPos;
+        private DateTime _pendingCloseBlinkAt = DateTime.MinValue;
+        private DateTime _graceEnteredAt = DateTime.MinValue;
+        private bool _graceExitedActionPending;
 
         // Map-wide Boss & Boss-Room Radar (mirrors Augury Cauldron & Harvest radar:
         // TileMap on load + Data.TileEntities ~400g + ServerData.MinimapIcons ~250g+ with ghost guard)
@@ -80,8 +122,15 @@ namespace AutoExile.Modes.WaveFarm
         private Vector2 _bossRadarLastPlayerPos;
 
         private DateTime _bossClearSettleStart = DateTime.MinValue;
+        private DateTime _bossPhaseWaitStart = DateTime.MinValue;
+        private DateTime _bossPhaseLastDamageableAt = DateTime.MinValue;
+        // Unkillable boss / mutant single-target exit watchdog (fixes 5+ min spinning around invincible Blacksmith)
+        private uint _singleTargetId;
+        private DateTime _singleTargetStart = DateTime.MinValue;
+        private DateTime _singleTargetProgressAt = DateTime.MinValue;
+        private float _singleTargetBestHp = 1f;
         private DateTime _mapStartTime = DateTime.MinValue;
-        private const float BossLootSettleSeconds = 3.0f;
+        private const float BossLootSettleSeconds = 1.2f;
         private const double ArenaMinDwellSeconds = 12.0;
         private const double MapBossHuntMaxSeconds = 420.0; // 7 min safety cap if map has unreachable boss
         private const int MaxBossTransitionAttempts = 3;
@@ -91,13 +140,21 @@ namespace AutoExile.Modes.WaveFarm
 
         // Combat engagement lock — once we commit to a pack, finish it
         private bool _engagedInCombat;
+        private DateTime _lastBlinkDodgeAt = DateTime.MinValue;
+        private Vector2 _lastBlinkDodgeFromPos = Vector2.Zero;
         private DateTime _engageStartTime;
-        private DateTime _lastUrgentBossAuguryScan = DateTime.MinValue;
 
         // Top-priority dodge state (interrupts combat & looting on big attacks/explosions/AoE)
         private DateTime _lastDodgeTime = DateTime.MinValue;
         private DateTime _dodgeWalkUntil = DateTime.MinValue;
         private Vector2 _dodgeWalkTarget;
+        private Vector2 _strongboxRetreatCenter;
+        private Vector2 _strongboxBlinkFromPos;
+        private Vector2 _strongboxBlinkTarget;
+        private DateTime _strongboxBlinkAt = DateTime.MinValue;
+        private DateTime _strongboxBlinkLastTryAt = DateTime.MinValue;
+        private int _strongboxBlinkRetryCount;
+        private System.Windows.Forms.Keys _strongboxLastBlinkKey = System.Windows.Forms.Keys.None;
         public string LastDodgeAction { get; private set; } = "";
 
         // Dormant approach timeout — if we're close to a dormant entity for too long
@@ -111,13 +168,24 @@ namespace AutoExile.Modes.WaveFarm
 
         // Repath throttle — prevents rapid stop/start of movement key
         private DateTime _lastExplorePath = DateTime.MinValue;
+        // Watchdog for stalled Explore targets (e.g. unreachable remembered Cauldron/Monolith)
+        private Vector2 _exploreWatchTarget = Vector2.Zero;
+        private float _exploreWatchBestDist = float.MaxValue;
+        private DateTime _exploreWatchProgressAt = DateTime.MinValue;
+        private DateTime _exploreWatchLastTick = DateTime.MinValue;
+        private Vector2 _exploreLastPlayerPos = Vector2.Zero;
+        private DateTime _explorePlayerMovedAt = DateTime.MinValue;
+        // Global non-resettable unreachable-target watchdog (never cleared by Combat/Dodge/Task switches)
+        private int _exploreUnreachableStreak;
+        private DateTime _exploreGlobalUnreachableSince = DateTime.MinValue;
+        private Vector2 _exploreUnreachableAnchor = Vector2.Zero;
 
         // Failed explore targets — positions where NavigateTo failed (unreachable).
         // Prevents the bot from repeatedly pathing to the same unreachable position
         // (e.g., stale monsters from wish zones, entities across walls).
         private readonly List<FailedExploreTarget> _failedExploreTargets = new();
         private const float FailedTargetRadius = 30f; // grid — consider nearby targets as "same"
-        private const float FailedTargetExpirySeconds = 30f; // forget after this long
+        private const float FailedTargetExpirySeconds = 300f; // keep unreachable spots banned for the rest of the map run
 
         // Action evaluation throttle — re-running the P1..P5 priority list every
         // frame rescans loot candidates and queries ThreatMap twice per tick.
@@ -136,16 +204,8 @@ namespace AutoExile.Modes.WaveFarm
         private DateTime _lastFullReconcile = DateTime.MinValue;
         private const double FullReconcileIntervalSeconds = 3.0;
 
-        // Missed valuable loot — items that failed pickup but are worth going back for.
-        // Stored as (gridPos, itemName, chaosValue, firstSeen) so we can navigate back.
-        private readonly List<MissedLootEntry> _missedLoot = new();
-        private const double MissedLootMinValue = 5.0; // chaos — minimum value to remember
-        private const float MissedLootMaxAge = 120f; // seconds — forget after this long
-        private const int MissedLootMaxAttempts = 2; // drop after this many re-dispatches
-        private const float MissedLootBubbleConfirmSeconds = 1.0f; // in-bubble duration before declaring phantom
-
-        // Loot decision logging — tracks why loot wasn't chosen each tick for debugging
-        public string LootDebug { get; private set; } = "";
+        // Loot decision logging — delegated to LootPickupTask
+        public string LootDebug => _lootPickup.LootDebug;
 
         // Status for overlay
         public string Status { get; private set; } = "";
@@ -163,26 +223,25 @@ namespace AutoExile.Modes.WaveFarm
         public bool InBossArena => _inBossArena;
         public DirectionTracker Direction => _direction;
         public DeferredMechanicLog Deferred => _deferred;
-        public LootFilter LootMetrics => _lootFilter;
-        public LootPickupTracker LootTracker => _lootTracker;
+        public LootFilter LootMetrics => _lootPickup.LootMetrics;
+        public LootPickupTracker LootTracker => _lootPickup.LootTracker;
 
-        public void Initialize(IFarmPlan plan)
+        public void Initialize(IFarmPlan plan, bool preserveBossTracking = false)
         {
             _plan = plan;
-            Reset();
+            Reset(preserveBossTracking);
         }
 
-        public void Reset()
+        public void Reset(bool preserveBossTracking = false)
         {
             _direction.Reset();
             _deferred.Reset();
-            _lootFilter.Reset();
-            _lootTracker.Reset();
             _clearPlan.Reset();
-            _failedInteractables.Clear();
-            _pendingInteractableId = 0;
-            _pendingGoldEntityId = 0;
-            _interactableClickAttempts = 0;
+            _passiveRadar.Reset();
+            _worldActivation.Reset();
+            _lootPickup.Reset();
+            _lastSafety = default;
+            _lastActiveMechanic = null;
             _visitedBossTransitions.Clear();
             _blobLandingPositions.Clear();
             _bossTransitionAttempts.Clear();
@@ -193,19 +252,32 @@ namespace AutoExile.Modes.WaveFarm
             _newBlobLandingPos = Vector2.Zero;
             _arenaWalkedIntoCenter = false;
             _invulnBossSince = DateTime.MinValue;
-            _sawUniqueBoss = false;
-            _bossKilled = false;
-            _lastBossKillAt = DateTime.MinValue;
+            if (!preserveBossTracking)
+            {
+                _sawUniqueBoss = false;
+                _bossKilled = false;
+                _lastBossKillAt = DateTime.MinValue;
+                _trackedBosses.Clear();
+                _trackedBossPositions.Clear();
+                _killedBossIds.Clear();
+                _killedBossNames.Clear();
+            }
             _safetyPortalDropped = false;
             _safetyPortalAttempts = 0;
             _safetyPortalLastAttempt = DateTime.MinValue;
             _safetyPortalHoldUntil = DateTime.MinValue;
-            _trackedBosses.Clear();
-            _trackedBossPositions.Clear();
-            _killedBossIds.Clear();
-            _killedBossNames.Clear();
             _lastBossRadarScan = DateTime.MinValue;
             _tileBossHintsScanned = false;
+            if (!preserveBossTracking)
+            {
+                _phaseSeconds.Clear();
+                _lastPhaseTickAt = DateTime.MinValue;
+                _lastTelemetryLogAt = DateTime.MinValue;
+            }
+            else
+            {
+                _lastPhaseTickAt = DateTime.MinValue;
+            }
             _bossRadarRestoredThisRun = false;
             _rememberedBossDoors.Clear();
             _rememberedBossBeacons.Clear();
@@ -215,6 +287,7 @@ namespace AutoExile.Modes.WaveFarm
             _bossRadarNavBestDist = float.MaxValue;
             _bossRadarNavProgressAt = DateTime.MinValue;
             _bossClearSettleStart = DateTime.MinValue;
+            _bossPhaseWaitStart = DateTime.MinValue;
             ForceBossCompletion = false;
             AtlasBossRush = false;
             _mapStartTime = DateTime.Now;
@@ -222,15 +295,40 @@ namespace AutoExile.Modes.WaveFarm
             _lastDodgeTime = DateTime.MinValue;
             _dodgeWalkUntil = DateTime.MinValue;
             _dodgeWalkTarget = Vector2.Zero;
+            _lastCloseKiteStepAt = DateTime.MinValue;
+            _closeKiteShootUntil = DateTime.MinValue;
+            _pendingCloseBlinkStartPos = Vector2.Zero;
+            _pendingCloseBlinkAt = DateTime.MinValue;
+            _graceEnteredAt = DateTime.MinValue;
+            _graceExitedActionPending = false;
+            _strongboxRetreatCenter = Vector2.Zero;
+            _strongboxBlinkFromPos = Vector2.Zero;
+            _strongboxBlinkTarget = Vector2.Zero;
+            _strongboxBlinkAt = DateTime.MinValue;
+            _strongboxBlinkLastTryAt = DateTime.MinValue;
+            _strongboxBlinkRetryCount = 0;
             LastDodgeAction = "";
             _dormantApproachStart = DateTime.MinValue;
             _dormantTotalStart = DateTime.MinValue;
             _dormantApproachPath = null;
-            _missedLoot.Clear();
             _failedExploreTargets.Clear();
             _lastExplorePath = DateTime.MinValue;
+            _exploreWatchTarget = Vector2.Zero;
+            _exploreWatchBestDist = float.MaxValue;
+            _exploreWatchProgressAt = DateTime.MinValue;
+            _exploreWatchLastTick = DateTime.MinValue;
+            _exploreLastPlayerPos = Vector2.Zero;
+            _explorePlayerMovedAt = DateTime.MinValue;
+            _exploreUnreachableStreak = 0;
+            _exploreGlobalUnreachableSince = DateTime.MinValue;
+            _exploreUnreachableAnchor = Vector2.Zero;
+            _bossPhaseWaitStart = DateTime.MinValue;
+            _bossPhaseLastDamageableAt = DateTime.MinValue;
+            _singleTargetId = 0;
+            _singleTargetStart = DateTime.MinValue;
+            _singleTargetProgressAt = DateTime.MinValue;
+            _singleTargetBestHp = 1f;
             _lastFullReconcile = DateTime.MinValue;
-            _lastLootScan = DateTime.MinValue;
             _lastMechanicScan = DateTime.MinValue;
             _cachedAction = WaveAction.None;
             _lastEvalTime = DateTime.MinValue;
@@ -285,7 +383,7 @@ namespace AutoExile.Modes.WaveFarm
             _clearPlan.Reset();
             _clearPlan.Initialize(ctx, landingPos, AtlasBossRush || ctx.Settings.Farming.PrioritizeBossCompletion.Value);
             _lastMechanicScan = DateTime.MinValue; // immediately detect boss Augury / Invoke Fates
-            _lastLootScan = DateTime.MinValue;
+            _lootPickup.ForceRescan();
             _forceReEval = true;
         }
 
@@ -325,128 +423,467 @@ namespace AutoExile.Modes.WaveFarm
             // Continuously track map boss spawns & deaths (runs even during mechanics/combat!)
             UpdateBossTracking(ctx);
 
-            // Map-wide Boss & Boss-Room radar (TileMap + Data.TileEntities + ServerData.MinimapIcons)
-            if (AtlasBossRush && !_bossKilled &&
+            // Map-wide Boss & Boss-Room radar (TileMap + Data.TileEntities + ServerData.MinimapIcons).
+            // Runs in ALL Wave Farming modes (not just AtlasBossRush) so boss coordinates & Arena doors
+            // are spotted early AND restored from _persistedBossPositions on death re-entry!
+            if (!_bossKilled &&
                 (DateTime.Now - _lastBossRadarScan).TotalMilliseconds >= 250)
             {
                 ScanBossRadar(ctx, playerPos);
                 _lastBossRadarScan = DateTime.Now;
             }
 
+            // Sync live build positioning & ranged fog-of-war dash suppression before safety capture & pipeline
+            if (Enum.TryParse<CombatPositioning>(ctx.Settings.Build.DefaultPositioning.Value, out var livePos) &&
+                ctx.Combat.Profile.Positioning != livePos)
+            {
+                ctx.Combat.Profile.Positioning = livePos;
+            }
+            bool isRanged = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
+
+            // Single shared per-tick safety & live-hostile snapshot (zero duplicate entity loops across tasks,
+            // plus immediate CombatSystem.InvalidateThreatScan() when a mob emerges within 52g of a Ranged build).
+            WorldThreatSnapshot safety;
+            using (ctx.Perf.SectionScope("safety.capture"))
+                safety = InteractionSafetyGuard.Capture(ctx, playerPos, isRanged, _lastDodgeTime);
+            _lastSafety = safety;
+
+            // Portal re-entry Grace Period protection: NEVER press flasks while grace_period is active —
+            // in PoE 1 ANY flask use breaks invulnerability immediately and causes portal domino deaths!
+            bool hasGrace = false;
+            var pBuffs = gc.Player?.Buffs;
+            if (pBuffs != null)
+            {
+                foreach (var b in pBuffs)
+                {
+                    if (b?.Name != null && b.Name.Contains("grace_period", StringComparison.OrdinalIgnoreCase))
+                    { hasGrace = true; break; }
+                }
+            }
+            if (hasGrace)
+            {
+                if (_graceEnteredAt == DateTime.MinValue) _graceEnteredAt = DateTime.Now;
+                double graceSec = (DateTime.Now - _graceEnteredAt).TotalSeconds;
+                float graceDangerDist = isRanged ? 45f : 28f;
+                if ((safety.NearestLiveMobDist <= graceDangerDist || ctx.Threat.ActiveHazardCount > 0) && graceSec < 5.0)
+                {
+                    _graceExitedActionPending = true;
+                    Status = $"Portal grace ({graceSec:F1}s) — holding invuln";
+                    Decision = "PortalGrace";
+                    return false;
+                }
+                // Ready to step out: mark pending so the very first tick after grace ends pops flasks + blinks safely
+                _graceExitedActionPending = true;
+            }
+            else
+            {
+                if (_graceExitedActionPending)
+                {
+                    _graceExitedActionPending = false;
+                    _graceEnteredAt = DateTime.MinValue;
+                    ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
+                    bool portalSwarmed = isRanged
+                        ? safety.NearestLiveMobDist <= 38f
+                        : (safety.LiveHostileCount >= 8 && safety.NearestLiveMobDist <= 22f);
+                    if (portalSwarmed && !BotInput.IsCursorLocked)
+                    {
+                        var exitBlink = ctx.Navigation.MovementSkills.FirstOrDefault(ms =>
+                            SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false) &&
+                            !SafeSkillHelper.IsOnCooldown(ms.ActorSkill));
+                        if (exitBlink != null)
+                        {
+                            var away = playerPos - safety.NearestLiveMobPos;
+                            var dir = away.LengthSquared() > 0.5f ? Vector2.Normalize(away) : new Vector2(1f, 0f);
+                            var target = playerPos + dir * 36f;
+                            var winRect = gc.Window.GetWindowRectangle();
+                            var scr = NavigationSystem.ClampWalkScreenPoint(
+                                Pathfinding.GridToScreen(gc, target), winRect.Width, winRect.Height);
+                            var absPos = new Vector2(winRect.X + scr.X, winRect.Y + scr.Y);
+                            if (BotInput.ForceCursorPressKey(absPos, exitBlink.Key, instantSkill: SafeSkillHelper.IsInstant(exitBlink.ActorSkill)))
+                            {
+                                exitBlink.LastUsedAt = DateTime.Now;
+                                _pendingCloseBlinkStartPos = playerPos;
+                                _pendingCloseBlinkAt = DateTime.Now;
+                                Status = $"Portal exit blink ({safety.NearestLiveMobDist:F0}g, {safety.LiveHostileCount} mobs)";
+                                Decision = "PortalExitBlink";
+                                return false;
+                            }
+                        }
+                    }
+                }
+                _graceEnteredAt = DateTime.MinValue;
+            }
+
+            // Safe high-speed dashing for Ranged builds:
+            // - ALWAYS reserve instant Frostblink (Q) 100% for combat survival (TryDodge, CloseHostileBlink, StrongboxEscape)!
+            //   Speed traversal uses Blink Arrow (W) on already-revealed, mob-free terrain with a 24g forward lookahead
+            //   so we NEVER dash onto the very edge of fog-of-war into unrevealed packs or Shrines.
+            ctx.Navigation.ReserveInstantBlinkForCombat = isRanged;
+            ctx.Navigation.SuppressDashForSpeed = isRanged && (
+                safety.NearestLiveMobDist <= 75f ||
+                ctx.Combat.InCombat ||
+                safety.EffectiveHpPercent < 0.88f ||
+                _worldActivation.HasPending ||
+                _strongboxRetreatCenter != Vector2.Zero ||
+                _passiveRadar.OpeningStrongboxes.Count > 0);
+            ctx.Navigation.DashLandingValidator = isRanged
+                ? landing =>
+                {
+                    // NEVER blink/dash blindly into unrevealed fog-of-war OR right onto its edge!
+                    if (!ctx.Exploration.IsRevealed(landing))
+                        return false;
+                    var delta = landing - playerPos;
+                    if (delta.LengthSquared() > 4f)
+                    {
+                        var forwardLookahead = landing + Vector2.Normalize(delta) * 38f;
+                        if (!ctx.Exploration.IsRevealed(forwardLookahead))
+                            return false;
+                    }
+                    if (ctx.Threat.IsPointInHazard(landing, 24f))
+                        return false;
+                    // NEVER blink onto an unclaimed Shrine's guard pack!
+                    foreach (var shr in _passiveRadar.RememberedShrines.Values)
+                    {
+                        if (Vector2.DistanceSquared(landing, shr) < 70f * 70f)
+                            return false;
+                    }
+                    var mobs = ctx.Threat.NearbyMobPositions;
+                    for (int i = 0; i < mobs.Count; i++)
+                    {
+                        if (Vector2.DistanceSquared(landing, mobs[i]) < 68f * 68f)
+                            return false;
+                    }
+                    return true;
+                }
+                : null;
+            ctx.Combat.KiteSpotPenalty = isRanged
+                ? spot => EvaluateRangedLandingPenalty(ctx, spot)
+                : null;
+
+            // If Wishes / Mirage modal opened accidentally while mode is Skip, close it immediately
+            if (string.Equals(ctx.Settings.Mechanics.Wishes.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var mech in ctx.Mechanics.AllMechanics)
+                {
+                    if (mech is WishesMechanic wishes && wishes.TryDismissIfOpen(gc))
+                    {
+                        ctx.Log("[Wave] Dismissed accidental Wishes/Mirage panel (mode=Skip)");
+                        return false;
+                    }
+                }
+            }
+
+            // Decoupled map-wide passive radar (Shrines, Altars, Cauldrons, Harvest, Legion) —
+            // automatically paused during heavy combat (12+ mobs / urgent dodge) to protect FPS!
+            _passiveRadar.Tick(ctx, playerPos, AtlasBossRush, safety, _worldActivation.FailedInteractables);
+
             // Advance the chunk plan — pops cleared/stalled chunks, updates status.
-            // Keep progress alive while actively fighting, doing mechanics, or looting so
-            // ClearPlan's 45s stall timeout never abandons unexplored map regions mid-fight.
             if (ctx.Mechanics.ActiveMechanic != null || ctx.Combat.InCombat || _engagedInCombat || ctx.Interaction.IsBusy)
                 _clearPlan.TouchProgress();
             using (ctx.Perf.SectionScope("clearPlan.update"))
                 _clearPlan.Update(ctx, playerPos);
 
-            // ── 0. TOP PRIORITY: Dodge lethal attacks, explosions, Volatiles, and AoE puddles ──
-            // Interrupts combat, looting, and interactions immediately.
-            if (TryDodge(ctx, playerPos))
-                return false;
-
-            // ── 1. Active mechanic — tick it first (mechanics manage their own combat) ──
-            if (ctx.Mechanics.ActiveMechanic != null)
+            var frame = new WaveTickFrame
             {
-                _clearPlan.TouchProgress();
-                // CRITICAL: never leak SuppressTargetedSkills=true from a prior loot/gold pickup
-                // into an active mechanic (mechanics return early before Step 2 resets it).
-                if (ctx.Interaction.IsBusy)
-                    ctx.Interaction.Cancel(gc);
-                ctx.Combat.SuppressTargetedSkills = false;
-                ctx.Combat.SuppressPositioning = false;
+                Ctx = ctx,
+                PlayerPos = playerPos,
+                IsRanged = isRanged,
+                AtlasBossRush = AtlasBossRush,
+                Config = config,
+                Safety = safety,
+            };
 
-                using var _s = ctx.Perf.SectionScope("mechanic.tickActive");
-                var mechResult = ctx.Mechanics.TickActive(ctx);
-                if (mechResult == MechanicResult.InProgress)
-                {
-                    Status = $"Mechanic: {ctx.Mechanics.ActiveMechanic.Name} — {ctx.Mechanics.ActiveMechanic.Status}";
-                    Decision = "Mechanic";
-                    return false;
-                }
-                // Mechanic finished — fall through to pick next action
+            var result = _pipeline.Run(frame);
+
+            // Compact phase timing + periodic 60s telemetry snapshot
+            var telNow = DateTime.Now;
+            if (_lastPhaseTickAt != DateTime.MinValue)
+            {
+                double dt = Math.Clamp((telNow - _lastPhaseTickAt).TotalSeconds, 0.0, 1.0);
+                var phaseKey = string.IsNullOrEmpty(_pipeline.LastHandledTask) ? "None" : _pipeline.LastHandledTask;
+                _phaseSeconds[phaseKey] = _phaseSeconds.TryGetValue(phaseKey, out var cur) ? cur + dt : dt;
+            }
+            _lastPhaseTickAt = telNow;
+
+            if (_lastTelemetryLogAt == DateTime.MinValue)
+                _lastTelemetryLogAt = telNow;
+            else if ((telNow - _lastTelemetryLogAt).TotalSeconds >= TelemetryLogIntervalSec)
+            {
+                _lastTelemetryLogAt = telNow;
+                LogMapTelemetry(ctx, "60s");
             }
 
-            // ── 1b. Eldritch Altar handler ── (skip during AtlasBossRush for maximum boss-rush speed)
-            if (!AtlasBossRush)
+            // Unkillable boss / heavy single-target watchdog: never spin for 5+ minutes around a
+            // tanky/over-buffed/immune boss (e.g. Run #956 Blacksmith 324s / 1080 attacks).
+            if (ctx.Combat.InCombat && ctx.Combat.BestTarget != null && ctx.Combat.BestTarget.IsValid && ctx.Combat.BestTarget.IsAlive)
             {
-                Mechanics.AltarTickResult altarResult;
-                using (ctx.Perf.SectionScope("altar.tick"))
-                    altarResult = ctx.AltarHandler.Tick(ctx);
-                if (altarResult == Mechanics.AltarTickResult.Busy)
+                var bt = ctx.Combat.BestTarget;
+                bool isBossOrHeavySingle = bt.Rarity == ExileCore.Shared.Enums.MonsterRarity.Unique ||
+                                           (ctx.Combat.NearbyMonsterCount <= 1 && ctx.Combat.WeightedDensity >= 7f);
+                if (isBossOrHeavySingle)
                 {
-                    _clearPlan.TouchProgress();
-                    Status = "Eldritch Altar — interacting";
-                    Decision = "Altar";
-                    return false;
-                }
-            }
-
-            // Sync whether Boss Altar invocation (AuguryBossObject) is allowed right now:
-            // Skipped entirely during AtlasBossRush (we skip all Cauldrons & league mechanics and kill boss directly).
-            if (!AtlasBossRush)
-            {
-                float currentCoverage = ctx.Exploration.ActiveBlobCoverage;
-                float configuredMinCov = config.MinCoverage > 0f
-                    ? config.MinCoverage
-                    : ctx.Settings.Farming.MinCoverage.Value;
-                bool hasUnfinishedRememberedNow = false;
-                bool hasMissingCounterCauldrons = false;
-                foreach (var m in ctx.Mechanics.AllMechanics)
-                {
-                    if (m is AuguryMechanic augChk &&
-                        !string.Equals(ctx.Settings.Mechanics.Augury.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                    float curHp = bt.GetComponent<ExileCore.PoEMemory.Components.Life>()?.HPPercentage ?? 1f;
+                    var btNow = DateTime.Now;
+                    if (bt.Id != _singleTargetId)
                     {
-                        if (augChk.RememberedCauldronCount > 0)
-                            hasUnfinishedRememberedNow = true;
-                        if (augChk.HasUncollectedAreaCauldrons)
-                            hasMissingCounterCauldrons = true;
+                        _singleTargetId = bt.Id;
+                        _singleTargetStart = btNow;
+                        _singleTargetProgressAt = btNow;
+                        _singleTargetBestHp = curHp;
                     }
-                    else if (m is HarvestMechanic harvChk &&
-                             !string.Equals(ctx.Settings.Mechanics.Harvest.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                    else
                     {
-                        if (harvChk.RememberedChestCount > 0)
-                            hasUnfinishedRememberedNow = true;
-                    }
-                }
-                float requiredCovForBossInvoke = hasMissingCounterCauldrons
-                    ? MathF.Max(configuredMinCov, 0.94f)
-                    : configuredMinCov;
-                bool allowBossInvokeNow = _inBossArena ||
-                    (!hasUnfinishedRememberedNow &&
-                     (currentCoverage >= requiredCovForBossInvoke || (_clearPlan.IsInitialized && _clearPlan.IsComplete)) &&
-                     !AuguryMechanic.HasNearbyUnfinishedCauldron(ctx, 180f));
-                foreach (var m in ctx.Mechanics.AllMechanics)
-                    if (m is AuguryMechanic augSync)
-                        augSync.AllowBossInvocation = allowBossInvokeNow;
-
-                // ── 1c. Urgent Boss Invoke (AuguryBossObject) check BEFORE combat lock ──
-                if (allowBossInvokeNow &&
-                    ctx.Mechanics.ActiveMechanic == null &&
-                    (_inBossArena || _sawUniqueBoss || ctx.Combat.BestTarget?.Rarity == ExileCore.Shared.Enums.MonsterRarity.Unique) &&
-                    (DateTime.Now - _lastUrgentBossAuguryScan).TotalMilliseconds >= 250)
-                {
-                    _lastUrgentBossAuguryScan = DateTime.Now;
-                    var urgentBossAugury = ctx.Mechanics.DetectUrgentBossAugury(ctx);
-                    if (urgentBossAugury != null)
-                    {
-                        if (ctx.Interaction.IsBusy)
-                            ctx.Interaction.Cancel(gc);
-                        if (ctx.Navigation.IsNavigating)
-                            ctx.Navigation.Stop(gc);
-                        if (ctx.Combat.IsChanneling)
-                            BotInput.ReleaseAllKeys();
-                        ctx.Mechanics.SetActive(urgentBossAugury);
-                        var mechResult = ctx.Mechanics.TickActive(ctx);
-                        if (mechResult == MechanicResult.InProgress)
+                        if (curHp < _singleTargetBestHp - 0.05f)
                         {
-                            _clearPlan.TouchProgress();
-                            Status = $"Mechanic: {urgentBossAugury.Name} — {urgentBossAugury.Status}";
-                            Decision = "Mechanic: BossInvoke";
-                            return false;
+                            _singleTargetBestHp = curHp;
+                            _singleTargetProgressAt = btNow;
+                        }
+                        double elapsedSec = (btNow - _singleTargetStart).TotalSeconds;
+                        double stalledSec = (btNow - _singleTargetProgressAt).TotalSeconds;
+                        if (elapsedSec >= 45.0 || stalledSec >= 22.0)
+                        {
+                            ctx.Log($"[Wave] Unkillable boss/target '{bt.RenderName}' (id={bt.Id}, elapsed={elapsedSec:F0}s, stalled={stalledSec:F0}s, hp={curHp:P0}) — exiting map cleanly");
+                            _singleTargetId = 0;
+                            _singleTargetStart = DateTime.MinValue;
+                            _singleTargetProgressAt = DateTime.MinValue;
+                            Status = $"Unkillable boss ({elapsedSec:F0}s, {curHp:P0} HP) — exiting map";
+                            return true;
                         }
                     }
+                }
+                else
+                {
+                    _singleTargetId = 0;
+                }
+            }
+            else if (_singleTargetId != 0 && (DateTime.Now - _singleTargetProgressAt).TotalSeconds > 6.0)
+            {
+                _singleTargetId = 0;
+            }
+
+            return result == WaveTaskResult.ExitMap;
+        }
+
+        public void ResetMapTelemetry(BotContext ctx)
+        {
+            _phaseSeconds.Clear();
+            _lastPhaseTickAt = DateTime.MinValue;
+            _lastTelemetryLogAt = DateTime.Now;
+            ctx.Navigation.ResetTelemetry();
+            ctx.Combat.ResetAttackTelemetry();
+            BotInput.ResetUserMouseTelemetry();
+            ctx.Perf.Reset();
+        }
+
+        public void LogMapTelemetry(BotContext ctx, string tag)
+        {
+            double Sec(string prefix)
+            {
+                double sum = 0;
+                foreach (var kv in _phaseSeconds)
+                {
+                    if (kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        sum += kv.Value;
+                }
+                return sum;
+            }
+
+            double pSurv = Sec("P0:");
+            double pModal = Sec("P1:");
+            double pMech = Sec("P2:");
+            double pComb = Sec("P3:");
+            double pWorld = Sec("P4:");
+            double pLoot = Sec("P5:");
+            double pExpl = Sec("P6:");
+            var tickStats = ctx.Perf.GetStats("bot.tickMs");
+            var frameStats = ctx.Perf.GetStats("game.deltaMs");
+            double estFps = frameStats.AvgMs > 0.1 ? 1000.0 / frameStats.AvgMs : 0.0;
+
+            ctx.Log($"[Telemetry][{tag}] Phases(s): Surv={pSurv:F1} Modal={pModal:F1} Mech={pMech:F1} Combat={pComb:F1} World={pWorld:F1} Loot={pLoot:F1} Explore={pExpl:F1} | " +
+                    $"Attacks={ctx.Combat.PrimaryAttackCastCount} Escape={ctx.Navigation.EscapeProbeCount} Repath={ctx.Navigation.RepathCount} | " +
+                    $"MouseYield={BotInput.UserMouseYieldCount}x({BotInput.UserMouseYieldTotalSec:F1}s)");
+            var topPerf = string.Join(", ", ctx.Perf.TopSections(3)
+                .Where(s => s.Name != "bot.tickMs" && s.Name != "game.deltaMs")
+                .Select(s => $"{s.Name}:{s.Stats.AvgMs:F1}/{s.Stats.P95Ms:F0}ms"));
+            ctx.Log($"[Telemetry][{tag}] Move: walk={ctx.Navigation.WalkTickCount} wb={ctx.Navigation.WhirlingBladesCastCount} fd={ctx.Navigation.FlameDashCastCount} other={ctx.Navigation.OtherDashCastCount} | " +
+                    $"DashRejectTop3=[{ctx.Navigation.FormatTopDashRejects(3)}] | MaxPath={ctx.Navigation.MaxPathfindMs}ms | " +
+                    $"Tick={tickStats.AvgMs:F1}ms(p95={tickStats.P95Ms:F1}ms) Frame={frameStats.AvgMs:F1}ms(p95={frameStats.P95Ms:F1}ms,~{estFps:F0}fps) Top=[{topPerf}]");
+        }
+
+        // ── P0: Survival (TryDodge + urgent Strongbox escape always preempt combat, looting, and mechanics) ──
+        private WaveTaskResult TickSurvivalTask(WaveTickFrame f)
+        {
+            if (TryDodge(f.Ctx, f.PlayerPos))
+            {
+                // P0 short-circuits P3:Combat — MUST still tick life/mana/utility flasks so the
+                // character heals and refreshes defensive flasks during dodge walks & Strongbox retreat!
+                f.Ctx.Combat.TickFlasks(f.Ctx.Game, f.Ctx.Settings.Build);
+                return WaveTaskResult.Handled;
+            }
+            if (_worldActivation.CheckUrgentStrongboxEscape(f))
+            {
+                f.Ctx.Combat.TickFlasks(f.Ctx.Game, f.Ctx.Settings.Build, forceUtility: true);
+                return WaveTaskResult.Handled;
+            }
+            return WaveTaskResult.Continue;
+        }
+
+        // ── P1: Modal Mechanic UI (Augury Fates panel / Harvest craft UI while HP is safe) ──
+        private WaveTaskResult TickModalMechanicTask(WaveTickFrame f)
+        {
+            var active = f.Ctx.Mechanics.ActiveMechanic;
+            if (active == null) return WaveTaskResult.Continue;
+
+            bool isModal = (active is AuguryMechanic aug && aug.IsPanelOpenPhase) ||
+                           (active is HarvestMechanic harv && harv.IsModalCraftPhase);
+            if (!isModal) return WaveTaskResult.Continue;
+
+            // Even a modal UI panel yields to combat if HP drops sharply!
+            if (f.Ctx.Combat.EffectiveHpPercent < 0.68f)
+                return WaveTaskResult.Continue;
+
+            return RunActiveMechanicTick(f.Ctx);
+        }
+
+        // ── P2: Active Mechanic execution (with safe cooperative en-route activation/loot on distant walks) ──
+        private WaveTaskResult TickActiveMechanicTask(WaveTickFrame f)
+        {
+            var ctx = f.Ctx;
+            var active = ctx.Mechanics.ActiveMechanic;
+            if (active == null)
+            {
+                _lastActiveMechanic = null;
+                return WaveTaskResult.Continue;
+            }
+
+            // While walking to a distant Augury Cauldron or Harvest Chest, opportunistically grab safe
+            // Altars, Shrines, or valuable loot (>= 2c) using the dedicated modules and shared SafetyGuard.
+            if (!f.AtlasBossRush)
+            {
+                var augWalk = active as AuguryMechanic;
+                var harvWalk = active as HarvestMechanic;
+                bool isWalkingToObj = (augWalk != null && augWalk.IsWalkingToCauldron) ||
+                                      (harvWalk != null && harvWalk.IsWalkingToChest);
+                if (isWalkingToObj)
+                {
+                    float distToFarObj = augWalk != null
+                        ? augWalk.CurrentTargetDistance(f.PlayerPos)
+                        : harvWalk!.CurrentTargetDistance(f.PlayerPos);
+
+                    void TouchObjTimer()
+                    {
+                        augWalk?.TouchPhaseTimer();
+                        _clearPlan.TouchProgress();
+                    }
+
+                    void YieldFarWalk()
+                    {
+                        augWalk?.RememberCurrentCauldron();
+                        ctx.Mechanics.YieldActive();
+                        _lastActiveMechanic = null;
+                        _forceReEval = true;
+                    }
+
+                    var routeWorld = _worldActivation.TryCooperativeActivation(
+                        f, _lootPickup.HasPending, distToFarObj, active.Name, TouchObjTimer, YieldFarWalk);
+                    if (routeWorld != WaveTaskResult.Continue)
+                        return routeWorld;
+
+                    var routeLoot = _lootPickup.TryCooperativeRouteLoot(f, active.Name, TouchObjTimer);
+                    if (routeLoot != WaveTaskResult.Continue)
+                        return routeLoot;
+
+                    // Do not blindly sprint through melee/close packs while walking to a distant Cauldron/Chest:
+                    // yield this tick to Combat/CloseHostileKite while keeping the mechanic active and timer fresh.
+                    if (distToFarObj > 24f &&
+                        !ctx.Interaction.IsBusy &&
+                        (f.Safety.HasMeleeAmbush || (f.Safety.LiveHostileCount > 0 && f.Safety.NearestLiveMobDist <= 32f)))
+                    {
+                        TouchObjTimer();
+                        return WaveTaskResult.Continue;
+                    }
+                }
+
+                // Also never stand still trying to click a Cauldron, loot a Legion, or walk through melee mobs
+                // while hostiles are hitting us at <= 19g — yield to P3 Combat + CloseHostileBlink (Q)!
+                var legActive = active as LegionMechanic;
+                if ((augWalk != null && !augWalk.IsPanelOpenPhase ||
+                     (f.IsRanged && legActive != null && legActive.IsPostCombatPhase) ||
+                     (f.IsRanged && active.Name == "Harvest" &&
+                      !string.Equals(ctx.Game.Area?.CurrentArea?.Name, "The Sacred Grove", StringComparison.OrdinalIgnoreCase))) &&
+                    !ctx.Interaction.IsBusy && f.Safety.HasMeleeAmbush)
+                {
+                    augWalk?.TouchPhaseTimer();
+                    _clearPlan.TouchProgress();
+                    return WaveTaskResult.Continue;
+                }
+            }
+
+            return RunActiveMechanicTick(ctx);
+        }
+
+        private WaveTaskResult RunActiveMechanicTick(BotContext ctx)
+        {
+            var gc = ctx.Game;
+            _clearPlan.TouchProgress();
+            if (!ReferenceEquals(_lastActiveMechanic, ctx.Mechanics.ActiveMechanic))
+            {
+                _lastActiveMechanic = ctx.Mechanics.ActiveMechanic;
+                if (ctx.Interaction.IsBusy)
+                {
+                    ctx.Interaction.Cancel(gc);
+                    _lootPickup.ClearPendingState();
+                    _worldActivation.ClearPendingId();
+                }
+                ctx.Combat.SuppressTargetedSkills = false;
+                ctx.Combat.SuppressPositioning = false;
+            }
+
+            using var _s = ctx.Perf.SectionScope("mechanic.tickActive");
+            var mechResult = ctx.Mechanics.TickActive(ctx);
+            if (mechResult == MechanicResult.InProgress)
+            {
+                Status = $"Mechanic: {ctx.Mechanics.ActiveMechanic!.Name} — {ctx.Mechanics.ActiveMechanic.Status}";
+                Decision = "Mechanic";
+                return WaveTaskResult.Handled;
+            }
+            _lastActiveMechanic = null;
+            // Mechanic just ended/yielded — force immediate fresh combat scan & brake walk before Explore
+            ctx.Combat.InvalidateThreatScan();
+            if (ctx.Navigation.IsNavigating)
+                ctx.Navigation.Stop(gc);
+            return WaveTaskResult.Continue;
+        }
+
+        // ── P3: Unified Combat, Density Engagement & Ranged Kiting (ALWAYS BEFORE WorldActivation & LootPickup!) ──
+        private WaveTaskResult TickCombatTask(WaveTickFrame f)
+        {
+            var ctx = f.Ctx;
+            var gc = ctx.Game;
+            var playerPos = f.PlayerPos;
+            var config = f.Config;
+            var safety = f.Safety;
+            bool isRangedBuild = f.IsRanged;
+
+            // Unified pre-combat safety abort: immediately cancel any in-progress Loot, Gold, OR Shrine/Strongbox
+            // interaction using the shared InteractionSafetyGuard so CombatSystem fires Frostblink (Q) & attacks
+            // on THIS VERY TICK instead of dying mid-click!
+            if (ctx.Interaction.IsBusy)
+            {
+                if (_lootPickup.HasPending && safety.ShouldAbortLootOrGold)
+                {
+                    string mobDistStr = safety.NearestLiveMobDist < 10000f ? $"{safety.NearestLiveMobDist:F0}g" : "none";
+                    _lootPickup.CancelPending(ctx,
+                        $"[Combat] Aborted pending loot/gold (mobDist={mobDistStr}, groundUnsafe={safety.IsGroundUnsafe}, hp={safety.EffectiveHpPercent:P0})");
+                }
+                else if (_worldActivation.HasPending &&
+                         (_worldActivation.PendingIsStrongbox ? safety.ShouldAbortWorldClick : safety.ShouldAbortQuickClick))
+                {
+                    string mobDistStr = safety.NearestLiveMobDist < 10000f ? $"{safety.NearestLiveMobDist:F0}g" : "none";
+                    bool retreatedFromBox = _worldActivation.CancelPending(ctx);
+                    ctx.Log($"[Combat] Aborted pending world activation (mobDist={mobDistStr}, hp={safety.EffectiveHpPercent:P0})");
+                    if (retreatedFromBox)
+                        return WaveTaskResult.Handled;
                 }
             }
 
@@ -488,7 +925,7 @@ namespace AutoExile.Modes.WaveFarm
                 ? config.PauseDensity
                 : ctx.Settings.Farming.MinPackDensity.Value;
             if (AtlasBossRush && !_inBossArena)
-                pauseDensity = ctx.Combat.HpPercent < 0.80f ? Math.Min(Math.Max(pauseDensity, 5), 6) : Math.Max(pauseDensity, 10);
+                pauseDensity = ctx.Combat.EffectiveHpPercent < 0.80f ? Math.Min(Math.Max(pauseDensity, 5), 6) : Math.Max(pauseDensity, 10);
             else if (ctx.Settings.Farming.PrioritizeBossCompletion.Value && pauseDensity > 0 && !_inBossArena)
                 pauseDensity = Math.Max(pauseDensity, 10);
 
@@ -529,7 +966,7 @@ namespace AutoExile.Modes.WaveFarm
                         var r = m.Rarity;
                         if (AtlasBossRush)
                         {
-                            if (r != ExileCore.Shared.Enums.MonsterRarity.Unique) continue;
+                            if (!IsMapBossCandidate(m)) continue;
                         }
                         else if (r != ExileCore.Shared.Enums.MonsterRarity.Rare &&
                                  r != ExileCore.Shared.Enums.MonsterRarity.Unique)
@@ -578,23 +1015,44 @@ namespace AutoExile.Modes.WaveFarm
             // In AtlasBossRush, keep 100% Fortify + Overleech uptime against Rares, packs >= 4 mobs,
             // or any HP dip (< 90%), while skipping 1-3 scattered white stragglers at full HP!
             bool closeThreat;
-            if (AtlasBossRush && !_inBossArena && !rareDetour && !bossNearPlayer)
+
+            if (isRangedBuild && !AtlasBossRush)
+            {
+                // True long-range bow clearing: STOP walking forward the moment ANY hostile pack
+                // enters bow range (<= 66g) so Elemental Hit deletes screens from 45-66g away
+                // instead of running into 1-3 mob packs and pulling melee trains onto ourselves!
+                float nearestDist = ctx.Combat.NearestMonsterPos.HasValue
+                    ? Vector2.Distance(playerPos, ctx.Combat.NearestMonsterPos.Value)
+                    : float.MaxValue;
+                bool importantTarget = ctx.Combat.BestTarget != null &&
+                    (ctx.Combat.BestTarget.Rarity == ExileCore.Shared.Enums.MonsterRarity.Rare ||
+                     ctx.Combat.BestTarget.Rarity == ExileCore.Shared.Enums.MonsterRarity.Unique) &&
+                    Vector2.Distance(playerPos, ctx.Combat.BestTarget.GridPosNum) <= 75f;
+                bool realPack = ctx.Combat.NearbyMonsterCount >= 3 ||
+                    (pauseDensity > 0 && ctx.Combat.WeightedDensity >= pauseDensity);
+                closeThreat = ctx.Combat.InCombat && (
+                    importantTarget ||
+                    realPack ||
+                    nearestDist <= 66f ||
+                    ctx.Combat.EffectiveHpPercent < 0.88f);
+            }
+            else if (AtlasBossRush && !_inBossArena && !rareDetour && !bossNearPlayer)
             {
                 float nearestDist = ctx.Combat.NearestMonsterPos.HasValue
                     ? Vector2.Distance(playerPos, ctx.Combat.NearestMonsterPos.Value)
                     : float.MaxValue;
                 bool nearbyRare = ctx.Combat.BestTarget?.Rarity == ExileCore.Shared.Enums.MonsterRarity.Rare &&
-                    Vector2.Distance(playerPos, ctx.Combat.BestTarget.GridPosNum) <= 32f;
+                    Vector2.Distance(playerPos, ctx.Combat.BestTarget.GridPosNum) <= (isRangedBuild ? 58f : 32f);
                 closeThreat = ctx.Combat.InCombat && (
                     nearbyRare ||
-                    (ctx.Combat.HpPercent < 0.90f && nearestDist <= 46f) ||
-                    ((ctx.Combat.NearbyMonsterCount >= 4 || ctx.Combat.WeightedDensity >= 5) && nearestDist <= 28f));
+                    (ctx.Combat.EffectiveHpPercent < 0.90f && nearestDist <= (isRangedBuild ? 66f : 46f)) ||
+                    ((ctx.Combat.NearbyMonsterCount >= 4 || ctx.Combat.WeightedDensity >= 5) && nearestDist <= (isRangedBuild ? 54f : 28f)));
             }
             else
             {
                 closeThreat = ctx.Combat.InCombat &&
                     ctx.Combat.NearestMonsterPos.HasValue &&
-                    Vector2.Distance(playerPos, ctx.Combat.NearestMonsterPos.Value) <= 34f;
+                    Vector2.Distance(playerPos, ctx.Combat.NearestMonsterPos.Value) <= (isRangedBuild ? 64f : 34f);
             }
 
             bool denseEnough = closeThreat || (pauseDensity > 0 && ctx.Combat.InCombat &&
@@ -609,75 +1067,105 @@ namespace AutoExile.Modes.WaveFarm
             if (_engagedInCombat && !ctx.Combat.InCombat)
                 _engagedInCombat = false; // Pack cleared — release
 
-            double maxEngageSec = (AtlasBossRush && !_inBossArena && !rareDetour && ctx.Combat.HpPercent >= 0.88f) ? 3.5 : 15.0;
+            // For Ranged run-and-gun: once the real pack/rare is gone (!closeThreat), release _engagedInCombat
+            // after 0.7s instead of stalling chasing 1 stray white skeleton at 95g!
+            double maxEngageSec = (AtlasBossRush && !_inBossArena && !rareDetour && ctx.Combat.EffectiveHpPercent >= 0.88f)
+                ? 3.5
+                : (isRangedBuild && !rareDetour ? 0.7 : 15.0);
             if (_engagedInCombat && !closeThreat && (DateTime.Now - _engageStartTime).TotalSeconds > maxEngageSec)
                 _engagedInCombat = false;
 
             // ── 2b-portal. Drop a safety portal once per map right before Boss / Boss Arena ──
             if (TryDropSafetyPortalBeforeBoss(ctx, playerPos))
-                return false;
+                return WaveTaskResult.Handled;
 
             // Awareness-range detour: rare/unique visible but we're NOT yet InCombat.
-            // Walk toward the cluster anchor until combat triggers; the InCombat
-            // branch below then takes over with pack targeting. Runs BEFORE the
-            // engagedInCombat block so the detour target wins over exploration.
             if (rareDetour && !ctx.Combat.InCombat && rareDetourTarget.HasValue && !ctx.Interaction.IsBusy)
             {
-                ctx.Navigation.MoveToward(gc, rareDetourTarget.Value);
-                Status = $"Approaching rare/unique cluster ({Vector2.Distance(playerPos, rareDetourTarget.Value):F0}g)";
-                Decision = $"RareDetour @ ({rareDetourTarget.Value.X:F0},{rareDetourTarget.Value.Y:F0})";
-                return false;
+                float distToRare = Vector2.Distance(playerPos, rareDetourTarget.Value);
+                float nearestMobForRare = ctx.Combat.NearestMonsterPos.HasValue
+                    ? Vector2.Distance(playerPos, ctx.Combat.NearestMonsterPos.Value)
+                    : float.MaxValue;
+                if (!isRangedBuild || (distToRare > 62f && nearestMobForRare > 62f))
+                {
+                    ctx.Combat.ForceReleaseChannel();
+                    ctx.Navigation.MoveToward(gc, rareDetourTarget.Value);
+                    Status = $"Approaching rare/unique cluster ({distToRare:F0}g)";
+                    Decision = $"RareDetour @ ({rareDetourTarget.Value.X:F0},{rareDetourTarget.Value.Y:F0})";
+                    return WaveTaskResult.Handled;
+                }
             }
 
-            // If CombatSystem is actively channeling a movement skill (e.g. Cyclone of Tumult)
-            // against a WALKABLE threat, let Cyclone own movement cleanly — stop any stale exploration
-            // path so Move-Only (T) cannot fight the channel, and stay engaged until the local pack is cleared.
-            if (ctx.Combat.IsChanneling && ctx.Combat.InCombat && ctx.Combat.HasWalkableThreat && !ctx.Interaction.IsBusy)
+            if (!isRangedBuild && ctx.Combat.IsChanneling && ctx.Combat.InCombat && ctx.Combat.HasWalkableThreat && !ctx.Interaction.IsBusy)
             {
+                var combatTarget = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
+                if (Vector2.Distance(playerPos, _channelOrbitLastPos) > 1.5f)
+                {
+                    _channelOrbitLastPos = playerPos;
+                    _channelOrbitStuckSince = DateTime.Now;
+                }
+                else if (_channelOrbitStuckSince == DateTime.MinValue)
+                {
+                    _channelOrbitStuckSince = DateTime.Now;
+                }
+                else if ((DateTime.Now - _channelOrbitStuckSince).TotalSeconds >= 2.5 &&
+                         Vector2.Distance(playerPos, combatTarget) > 12f)
+                {
+                    ctx.Combat.ForceReleaseChannel();
+                    _channelOrbitStuckSince = DateTime.Now;
+                    ctx.Navigation.NavigateTo(gc, combatTarget);
+                    Status = "Channel stuck at wall — repathing around obstacle";
+                    Decision = $"ChannelUnstick @ ({combatTarget.X:F0},{combatTarget.Y:F0})";
+                    return WaveTaskResult.Handled;
+                }
+
                 if (ctx.Navigation.IsNavigating)
                     ctx.Navigation.Stop(gc);
-                var combatTarget = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
                 Status = $"Engaging [ChannelOrbit]: ({ctx.Combat.NearbyMonsterCount} monsters)";
                 Decision = $"ChannelOrbit @ ({combatTarget.X:F0},{combatTarget.Y:F0})";
-                return false;
+                return WaveTaskResult.Handled;
             }
+            _channelOrbitStuckSince = DateTime.MinValue;
+
+            // Instant on-sight Shrine (<= 36g) & visible Eldritch Altar (<= 48g) grab even during ranged combat
+            // (only when no melee ambush < 19g, ground is safe, and HP >= 72%).
+            if (!ctx.Interaction.IsBusy && _worldActivation.TryInstantQuickActivationDuringCombat(f) == WaveTaskResult.Handled)
+                return WaveTaskResult.Handled;
 
             if (_engagedInCombat && ctx.Combat.InCombat)
             {
-                // If we were picking up loot and monsters surround or hurt us, abort loot
-                // immediately so combat skills (especially channeled attacks like Cyclone)
-                // stay active instead of standing still taking lethal hits.
-                if (ctx.Interaction.IsBusy &&
-                    (ctx.Combat.HpPercent < 0.75f || ctx.Combat.NearbyMonsterCount >= 2))
+                if (ctx.Interaction.IsBusy)
                 {
-                    ctx.Interaction.Cancel(gc);
-                    _lootTracker.Reset();
-                }
-
-                // Scan loot periodically, but only attempt mid-pack pickup when completely safe
-                // (high HP, <= 1 monster, not actively channeling) — otherwise finish the pack
-                // first and let P1 forward loot grab drops right after.
-                if ((DateTime.Now - _lastLootScan).TotalMilliseconds >= LootScanIntervalMs)
-                {
-                    ctx.Loot.Scan(gc);
-                    _lastLootScan = DateTime.Now;
-                    _forceReEval = true;
-                }
-                bool safeToLootInCombat = ctx.Combat.HpPercent >= 0.85f
-                    && ctx.Combat.NearbyMonsterCount <= 1
-                    && !ctx.Combat.IsChanneling;
-                if (safeToLootInCombat && !ctx.Interaction.IsBusy && ctx.Loot.HasLootNearby)
-                {
-                    var (_, candidate) = ctx.Loot.PickupNext(ctx.Interaction, ctx.Navigation);
-                    if (candidate != null && ctx.Interaction.IsBusy)
+                    if (_lootPickup.HasPending && safety.ShouldAbortLootOrGold)
+                        _lootPickup.CancelPending(ctx);
+                    else if (_worldActivation.HasPending &&
+                             (_worldActivation.PendingIsStrongbox ? safety.ShouldAbortWorldClick : safety.ShouldAbortQuickClick))
                     {
-                        _lootTracker.SetPending(candidate.Entity.Id, candidate.ItemName, candidate.ChaosValue);
-                        Status = $"Pack loot: {candidate.ItemName}";
+                        if (_worldActivation.CancelPending(ctx))
+                            return WaveTaskResult.Handled;
                     }
                 }
 
-                // Approach the closest active threat (don't run blindly past nearby monsters
-                // toward a distant cluster). Once within Cyclone range, ChannelOrbit above takes over.
+                // Melee-only opportunistic pack loot while fighting a lone trash mob (skipped completely for Ranged
+                // to save CPU on loot scans during combat!)
+                if (!isRangedBuild &&
+                    ctx.Combat.EffectiveHpPercent >= 0.85f &&
+                    ctx.Combat.NearbyMonsterCount <= 1 &&
+                    !ctx.Combat.IsChanneling &&
+                    !ctx.Interaction.IsBusy)
+                {
+                    _lootPickup.ScanIfDue(ctx);
+                    if (ctx.Loot.HasLootNearby)
+                    {
+                        var (_, candidate) = ctx.Loot.PickupNext(ctx.Interaction, ctx.Navigation);
+                        if (candidate != null && ctx.Interaction.IsBusy)
+                        {
+                            _lootPickup.LootTracker.SetPending(candidate.Entity.Id, candidate.ItemName, candidate.ChaosValue);
+                            Status = $"Pack loot: {candidate.ItemName}";
+                        }
+                    }
+                }
+
                 if (!ctx.Interaction.IsBusy)
                 {
                     var combatTarget = ctx.Combat.DenseClusterCenter;
@@ -686,40 +1174,311 @@ namespace AutoExile.Modes.WaveFarm
                     {
                         combatTarget = ctx.Combat.BestTarget.GridPosNum;
                     }
-                    if (!ctx.Combat.IsChanneling)
+
+                    if (isRangedBuild)
                     {
-                        var pfGrid = gc.IngameState?.Data?.RawFramePathfindingData;
-                        bool clearWalk = pfGrid == null || Pathfinding.HasLineOfSight(pfGrid, playerPos, combatTarget);
-                        if (clearWalk)
+                        // CRITICAL (3.30 Glass-Cannon Dunes Guide): balanced kite/blink breakout so bow keeps
+                        // shooting & leeching at mid-range (30-68g) instead of panic-blinking at 38g with 0 DPS!
+                        bool rangedMeleeDanger = !AtlasBossRush &&
+                            (safety.HasMeleeAmbush ||
+                             safety.NearestLiveMobDist <= 28f ||
+                             (safety.LiveHostileCount >= 3 && safety.NearestLiveMobDist <= 34f) ||
+                             (_trackedBossPositions.Count > 0 && safety.NearestLiveMobDist <= 44f) ||
+                             (safety.HasCloseHostile && safety.EffectiveHpPercent < 0.78f));
+                        if (!rangedMeleeDanger)
                         {
-                            ctx.Navigation.MoveToward(gc, combatTarget);
-                        }
-                        else if (!ctx.Navigation.IsNavigating ||
-                                 (DateTime.Now - _lastExplorePath).TotalMilliseconds >= 700)
-                        {
-                            ctx.Navigation.NavigateTo(gc, combatTarget);
-                            _lastExplorePath = DateTime.Now;
+                            float maxShootRange = Math.Max(45f, ctx.Settings.Build.FightRange.Value * 1.15f);
+                            float distToBest = ctx.Combat.BestTarget != null
+                                ? Vector2.Distance(playerPos, ctx.Combat.BestTarget.GridPosNum)
+                                : float.MaxValue;
+                            bool canShootFromHere = ctx.Combat.BestTarget != null &&
+                                ctx.Combat.BestTargetHasLOS && distToBest <= maxShootRange;
+
+                            if (canShootFromHere)
+                            {
+                                if (ctx.Navigation.IsNavigating)
+                                {
+                                    if (ctx.Combat.WantsToMove)
+                                        ctx.Navigation.ClearPath();
+                                    else
+                                        ctx.Navigation.Stop(gc);
+                                }
+                            }
+                            else if (ctx.Combat.WantsToMove && ctx.Combat.BestTargetHasLOS)
+                            {
+                                if (ctx.Navigation.IsNavigating)
+                                    ctx.Navigation.ClearPath();
+                            }
+                            else
+                            {
+                                ctx.Combat.ForceReleaseChannel();
+                                float nearestMobDistNow = ctx.Combat.NearestMonsterPos.HasValue
+                                    ? Vector2.Distance(playerPos, ctx.Combat.NearestMonsterPos.Value)
+                                    : float.MaxValue;
+                                bool moveIsRetreatOrStrafe = ctx.Combat.WantsToMove;
+                                // Never force Stop() when mobs are approaching inside 54g unless we actively have a shot
+                                // and the nearest mob is still outside safe kite range (> 38g).
+                                if (!moveIsRetreatOrStrafe && nearestMobDistNow > 38f && nearestMobDistNow <= 54f && canShootFromHere)
+                                {
+                                    if (ctx.Navigation.IsNavigating)
+                                        ctx.Navigation.Stop(gc);
+                                }
+                                else
+                                {
+                                    var moveTarget = moveIsRetreatOrStrafe ? ctx.Combat.MoveTargetGrid : combatTarget;
+                                    var pfGrid = gc.IngameState?.Data?.RawFramePathfindingData;
+                                    bool clearWalk = pfGrid == null || Pathfinding.HasLineOfSight(pfGrid, playerPos, moveTarget);
+                                    if (clearWalk && ctx.Combat.BestTargetHasLOS && Vector2.Distance(playerPos, moveTarget) > maxShootRange * 0.88f)
+                                    {
+                                        if (ctx.Navigation.IsNavigating)
+                                            ctx.Navigation.Stop(gc);
+                                        ctx.Navigation.MoveToward(gc, moveTarget);
+                                    }
+                                    else if (!ctx.Navigation.IsNavigating ||
+                                             (DateTime.Now - _lastExplorePath).TotalMilliseconds >= 600)
+                                    {
+                                        ctx.Navigation.NavigateTo(gc, moveTarget);
+                                        _lastExplorePath = DateTime.Now;
+                                    }
+                                }
+                            }
+
+                            var reason = rareDetour ? "rare/unique detour" : $"pack (w={ctx.Combat.WeightedDensity})";
+                            Status = $"Engaging [RangedKite]: {reason} ({ctx.Combat.NearbyMonsterCount} monsters)";
+                            Decision = $"RangedKite @ ({combatTarget.X:F0},{combatTarget.Y:F0})";
+                            return WaveTaskResult.Handled;
                         }
                     }
+                    else
+                    {
+                        if (!ctx.Combat.IsChanneling)
+                        {
+                            var pfGrid = gc.IngameState?.Data?.RawFramePathfindingData;
+                            bool clearWalk = pfGrid == null || Pathfinding.HasLineOfSight(pfGrid, playerPos, combatTarget);
+                            if (clearWalk)
+                            {
+                                ctx.Navigation.MoveToward(gc, combatTarget);
+                            }
+                            else if (!ctx.Navigation.IsNavigating ||
+                                     (DateTime.Now - _lastExplorePath).TotalMilliseconds >= 700)
+                            {
+                                ctx.Navigation.NavigateTo(gc, combatTarget);
+                                _lastExplorePath = DateTime.Now;
+                            }
+                        }
 
-                    var reason = rareDetour ? "rare/unique detour" : $"pack (w={ctx.Combat.WeightedDensity})";
-                    var modeTag = ctx.Combat.IsChanneling ? " [ChannelOrbit]" : "";
-                    Status = $"Engaging{modeTag}: {reason} ({ctx.Combat.NearbyMonsterCount} monsters)";
-                    Decision = $"PackEngage{modeTag} @ ({combatTarget.X:F0},{combatTarget.Y:F0})";
+                        var reason = rareDetour ? "rare/unique detour" : $"pack (w={ctx.Combat.WeightedDensity})";
+                        var modeTag = ctx.Combat.IsChanneling ? " [ChannelOrbit]" : "";
+                        Status = $"Engaging{modeTag}: {reason} ({ctx.Combat.NearbyMonsterCount} monsters)";
+                        Decision = $"PackEngage{modeTag} @ ({combatTarget.X:F0},{combatTarget.Y:F0})";
+                        return WaveTaskResult.Handled;
+                    }
                 }
                 else
                 {
                     Status = $"In pack, looting ({ctx.Combat.NearbyMonsterCount} monsters)";
                     Decision = "InPack+Loot";
                 }
-                return false;
             }
+
+            // Ranged Close-Hostile Emergency Guard: since Explore now stops at 66g to shoot from afar,
+            // only break out of shooting to blink/retreat when fast mobs actually breach close range
+            // (<= 20g, 4+ mobs <= 24g, or HP < 76% with close hostile). Always honor a 750ms shot window
+            // after blinking (when > 15g and HP >= 74%) so Elemental Hit deletes & leeches chasers instead
+            // of looping CloseHostileBlink with 0 attacks!
+            // Ranged Close-Hostile Emergency Guard (3.30 Stutter-Stepping):
+            // NEVER lock out shooting when mobs are <= 20g or HP dips — walking silently without
+            // firing loses 100% of Life Leech & Freeze/Shatter and dies even to 1 chaser!
+            // Instead: instant Frostblink -> 550ms guaranteed shot window; when blink is on CD,
+            // strictly alternate 220ms kite step <-> 380ms Elemental Hit volley!
+            var nowKite = DateTime.Now;
+            // Verify whether the previous instant Frostblink (Q) actually displaced the player.
+            // If Q failed (wall/stun/input drop), cancel the 550ms post-blink shot window immediately and log it.
+            if (_pendingCloseBlinkAt != DateTime.MinValue &&
+                (nowKite - _pendingCloseBlinkAt).TotalMilliseconds >= 90)
+            {
+                float displaced = Vector2.Distance(playerPos, _pendingCloseBlinkStartPos);
+                bool blinkOk = displaced >= 8f;
+                if (!blinkOk)
+                    _closeKiteShootUntil = DateTime.MinValue;
+                ctx.Log($"[CloseBlink] displaced={displaced:F1}g (ok={blinkOk}) from=({_pendingCloseBlinkStartPos.X:F0},{_pendingCloseBlinkStartPos.Y:F0}) now=({playerPos.X:F0},{playerPos.Y:F0}) mobDist={safety.NearestLiveMobDist:F0}g hp={safety.EffectiveHpPercent:P0}");
+                _pendingCloseBlinkAt = DateTime.MinValue;
+            }
+
+            // Only cut short the post-blink shot window when an instant blink (Q) IS ACTUALLY READY
+            // and danger is lethal (<= 20g or HP < 72% with mob <= 32g) — never interrupt DPS/Leech
+            // just to walk blindly while blink is on cooldown!
+            bool instantBlinkReadyNow = ctx.Navigation.MovementSkills.Any(ms =>
+                SafeSkillHelper.IsInstant(ms.ActorSkill) &&
+                SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false) &&
+                !SafeSkillHelper.IsOnCooldown(ms.ActorSkill));
+            bool lethalShotInterrupt = instantBlinkReadyNow &&
+                (safety.NearestLiveMobDist <= 20f ||
+                 (safety.EffectiveHpPercent < 0.72f && safety.NearestLiveMobDist <= 32f));
+            bool inPostBlinkShotWindow = nowKite < _closeKiteShootUntil && !lethalShotInterrupt;
+            if (isRangedBuild && !AtlasBossRush && !ctx.Interaction.IsBusy && !inPostBlinkShotWindow &&
+                (safety.NearestLiveMobDist <= 32f ||
+                 (safety.LiveHostileCount >= 3 && safety.NearestLiveMobDist <= 40f) ||
+                 (safety.HasCloseHostile && safety.EffectiveHpPercent < 0.82f)))
+            {
+                // Always pop flasks early when mobs breach close range or HP dips
+                if (safety.EffectiveHpPercent < 0.88f || safety.NearestLiveMobDist <= 40f)
+                    ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
+
+                // First priority when mobs close in: STRICTLY instant Frostblink (Q) only!
+                // NEVER use slow non-instant Blink Arrow (W) in emergency close-hostile evade —
+                // standing still for 0.5-0.7s during W cast animation kills ranged builds.
+                bool needInstantBlink = safety.NearestLiveMobDist <= 32f ||
+                    (safety.LiveHostileCount >= 3 && safety.NearestLiveMobDist <= 40f) ||
+                    safety.EffectiveHpPercent < 0.82f;
+                MovementSkillInfo? kiteBlink = null;
+                if (needInstantBlink)
+                {
+                    foreach (var ms in ctx.Navigation.MovementSkills)
+                    {
+                        if (!SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false)) continue;
+                        if (SafeSkillHelper.IsOnCooldown(ms.ActorSkill)) continue;
+                        if (SafeSkillHelper.IsInstant(ms.ActorSkill)) { kiteBlink = ms; break; }
+                    }
+                }
+
+                // SINGLE MOTION OWNER FIX: when instant blink (Q) is on cooldown, ONLY stop to fire
+                // if the nearest mob is STILL beyond 22g (never stand still at 5-7g getting melee-shot!).
+                if (kiteBlink == null && ctx.Combat.InCombat && safety.NearestLiveMobDist > 22f)
+                {
+                    if (!ctx.Combat.WantsToMove && ctx.Navigation.IsNavigating)
+                        ctx.Navigation.Stop(gc);
+                    _lastCloseKiteStepAt = nowKite;
+                    _closeKiteShootUntil = nowKite.AddMilliseconds(380);
+                    Status = $"Ranged stutter-step volley ({safety.NearestLiveMobDist:F0}g, {safety.LiveHostileCount} mobs)";
+                    Decision = "CloseHostileFight";
+                    return WaveTaskResult.Handled;
+                }
+
+                ctx.Combat.InvalidateThreatScan();
+                // Flee away from the CENTROID of all nearby hostiles (<= 42g), not just the single
+                // closest mob — prevents blinking straight into the rest of a 20+ mob Harvest/Dunes swarm!
+                var mobCentroid = safety.NearestLiveMobPos;
+                var sumPos = Vector2.Zero;
+                int sumCount = 0;
+                foreach (var mp in ctx.Threat.NearbyMobPositions)
+                {
+                    if (Vector2.DistanceSquared(playerPos, mp) <= 42f * 42f)
+                    {
+                        sumPos += mp;
+                        sumCount++;
+                    }
+                }
+                if (sumCount > 0)
+                    mobCentroid = sumPos / sumCount;
+
+                var awayVec = playerPos - mobCentroid;
+                var awayDir = awayVec.LengthSquared() > 0.5f ? Vector2.Normalize(awayVec) : new Vector2(1f, 0f);
+                var retreatSpot = playerPos + awayDir * 36f;
+                var pfGuard = gc.IngameState?.Data?.RawFramePathfindingData;
+                if (pfGuard != null && pfGuard.Length > 0 && pfGuard[0].Length > 0)
+                {
+                    var opt = new TacticalSafety.EvalOptions
+                    {
+                        PlayerPos = playerPos,
+                        PreferredDir = awayDir,
+                        HazardCenter = mobCentroid,
+                        MobAvoidanceWeight = 2.6f,
+                        HazardWeight = 3.0f,
+                        RequireWalkLos = kiteBlink == null,
+                        MinWalkCell = 2,
+                        ExtraPenalty = spot => EvaluateRangedLandingPenalty(ctx, spot),
+                    };
+                    var safeSpot = TacticalSafety.FindSafestSpot(
+                        pfGuard, ctx.Threat, ctx.Threat.NearbyMobPositions, 36f, in opt);
+                    if (safeSpot.HasValue)
+                        retreatSpot = safeSpot.Value;
+                }
+
+                bool blinkedOut = false;
+                if (kiteBlink != null)
+                {
+                    ctx.Combat.ForceReleaseChannel();
+                    var winRect = gc.Window.GetWindowRectangle();
+                    var scr = NavigationSystem.ClampWalkScreenPoint(
+                        Pathfinding.GridToScreen(gc, retreatSpot), winRect.Width, winRect.Height);
+                    var absPos = new Vector2(winRect.X + scr.X, winRect.Y + scr.Y);
+                    bool isInst = SafeSkillHelper.IsInstant(kiteBlink.ActorSkill);
+                    if (BotInput.ForceCursorPressKey(absPos, kiteBlink.Key, instantSkill: isInst))
+                    {
+                        kiteBlink.LastUsedAt = nowKite;
+                        _lastCloseKiteStepAt = nowKite;
+                        _closeKiteShootUntil = nowKite.AddMilliseconds(550);
+                        _pendingCloseBlinkStartPos = playerPos;
+                        _pendingCloseBlinkAt = nowKite;
+                        blinkedOut = true;
+                    }
+                }
+                if (!blinkedOut && !BotInput.IsCursorLocked)
+                {
+                    if (safety.HasMeleeAmbush && BotInput.NextActionAt > nowKite)
+                        BotInput.NextActionAt = DateTime.MinValue;
+                    if (BotInput.CanAct)
+                    {
+                        if (ctx.Navigation.IsNavigating)
+                            ctx.Navigation.Stop(gc);
+                        ctx.Navigation.MoveToward(gc, retreatSpot);
+                        _lastCloseKiteStepAt = nowKite;
+                    }
+                }
+                Status = $"Ranged close-hostile evade ({safety.NearestLiveMobDist:F0}g, {safety.LiveHostileCount} mobs)";
+                Decision = blinkedOut ? "CloseHostileBlink" : "CloseHostileKite";
+                return WaveTaskResult.Handled;
+            }
+            if (inPostBlinkShotWindow && isRangedBuild && !AtlasBossRush && ctx.Combat.InCombat)
+            {
+                // Keep pipeline ownership inside Combat during the post-blink shot window
+                // so LootPickup / Explore never hijack the bow mid-volley!
+                return WaveTaskResult.Handled;
+            }
+            if (!inPostBlinkShotWindow)
+            {
+                _lastCloseKiteStepAt = DateTime.MinValue;
+                _closeKiteShootUntil = DateTime.MinValue;
+            }
+
+            return WaveTaskResult.Continue;
+        }
+
+        // ── P6: Dormant Waking, Boss Transition Clicks, Mechanic Detection & Exploration/Boss ──
+        private WaveTaskResult TickExploreAndBossTask(WaveTickFrame f)
+        {
+            var ctx = f.Ctx;
+            var gc = ctx.Game;
+            var playerPos = f.PlayerPos;
+            bool isRangedBuild = f.IsRanged;
 
             // ── 2c. Approach dormant monsters (alive but not yet targetable) ──
             // Skipped during AtlasBossRush (we never waste 12s waking white dormant Rhoas/skeletons —
             // burrowed Map Bosses like Tunneltrap are woken directly by the AtlasBossRush fast path!).
-            if (!AtlasBossRush && !ctx.Combat.InCombat && !_engagedInCombat &&
+            // Also skip when the dormant monster is right next to an uninvoked Augury Boss Altar
+            // (it's a stasis-frozen map boss that CANNOT wake from walking next to it!).
+            bool dormantIsStasisBoss = false;
+            if (ctx.Combat.NearestDormantPos.HasValue)
+            {
+                var dPos = ctx.Combat.NearestDormantPos.Value;
+                foreach (var m in ctx.Mechanics.AllMechanics)
+                {
+                    if (m is AuguryMechanic aug && aug.RememberedBossInvokePos.HasValue &&
+                        Vector2.Distance(dPos, aug.RememberedBossInvokePos.Value) <= 55f)
+                    {
+                        dormantIsStasisBoss = true;
+                        break;
+                    }
+                }
+            }
+            var dormantCandidatePath = ctx.Combat.NearestDormantPath;
+            bool dormantIsPlayerApparition = !string.IsNullOrEmpty(dormantCandidatePath) &&
+                (dormantCandidatePath.Contains("AtlasExiles/Player/", StringComparison.OrdinalIgnoreCase) ||
+                 dormantCandidatePath.Contains("Apparition", StringComparison.OrdinalIgnoreCase));
+            if (!AtlasBossRush && !dormantIsStasisBoss && !dormantIsPlayerApparition && !ctx.Combat.InCombat && !_engagedInCombat &&
                 ctx.Combat.NearestDormantPos.HasValue &&
+                ctx.Combat.NearestDormantRarity == ExileCore.Shared.Enums.MonsterRarity.Unique &&
                 ctx.Combat.NearestDormantDistance < 60f &&
                 !ctx.Interaction.IsBusy)
             {
@@ -783,21 +1542,42 @@ namespace AutoExile.Modes.WaveFarm
                     }
                     else
                     {
-                        // Still within timeout — keep approaching
-                        ctx.Navigation.MoveToward(gc, ctx.Combat.NearestDormantPos.Value);
-                        Status = $"Approaching dormant monster ({ctx.Combat.NearestDormantDistance:F0}g, {elapsed:F0}s/{DormantTimeoutSeconds:F0}s)";
+                        // Still within timeout — Ranged holds safe 35g stand-off distance while boss phases
+                        // (e.g. Dunes Hillock ZombieBossExtract) instead of walking into melee range.
+                        if (isRangedBuild && ctx.Combat.NearestDormantDistance <= 35f)
+                        {
+                            if (ctx.Navigation.IsNavigating)
+                                ctx.Navigation.Stop(gc);
+                            Status = $"Waiting for dormant boss ({ctx.Combat.NearestDormantDistance:F0}g, {elapsed:F0}s/{DormantTimeoutSeconds:F0}s)";
+                        }
+                        else
+                        {
+                            ctx.Navigation.MoveToward(gc, ctx.Combat.NearestDormantPos.Value);
+                            Status = $"Approaching dormant monster ({ctx.Combat.NearestDormantDistance:F0}g, {elapsed:F0}s/{DormantTimeoutSeconds:F0}s)";
+                        }
                         Decision = "ApproachDormant";
-                        return false;
+                        return WaveTaskResult.Handled;
                     }
                 }
                 else
                 {
-                    // Not close yet — walk toward it, keep total approach timer running
-                    _dormantApproachStart = DateTime.MinValue;
-                    ctx.Navigation.MoveToward(gc, ctx.Combat.NearestDormantPos.Value);
-                    Status = $"Approaching dormant monster ({ctx.Combat.NearestDormantDistance:F0}g)";
+                    // Not close yet — Ranged stops at 35g stand-off; melee walks closer
+                    if (isRangedBuild && ctx.Combat.NearestDormantDistance <= 35f)
+                    {
+                        if (_dormantApproachStart == DateTime.MinValue)
+                            _dormantApproachStart = DateTime.Now;
+                        if (ctx.Navigation.IsNavigating)
+                            ctx.Navigation.Stop(gc);
+                        Status = $"Waiting for dormant boss ({ctx.Combat.NearestDormantDistance:F0}g)";
+                    }
+                    else
+                    {
+                        _dormantApproachStart = DateTime.MinValue;
+                        ctx.Navigation.MoveToward(gc, ctx.Combat.NearestDormantPos.Value);
+                        Status = $"Approaching dormant monster ({ctx.Combat.NearestDormantDistance:F0}g)";
+                    }
                     Decision = "ApproachDormant";
-                    return false;
+                    return WaveTaskResult.Handled;
                 }
             }
             else
@@ -808,77 +1588,21 @@ namespace AutoExile.Modes.WaveFarm
                 _dormantApproachPath = null;
             }
 
-            // ── 3. Interaction system (pending click) ──
+            // ── 3. Pending Boss Arena transition click (WorldActivation & LootPickup own their own interactions) ──
             if (ctx.Interaction.IsBusy)
             {
+                ctx.Combat.ForceReleaseChannel();
                 InteractionResult result;
+                bool combatPaused = ctx.Combat.InCombat && (ctx.Combat.IsChanneling || ctx.Combat.WantsToMove);
                 using (ctx.Perf.SectionScope("interaction.tick"))
-                    result = ctx.Interaction.Tick(gc);
-                var hadPending = _lootTracker.HasPending;
-                _lootTracker.HandleResult(result, ctx);
+                    result = ctx.Interaction.Tick(gc, combatPaused);
 
                 if (result == InteractionResult.Failed)
                 {
                     var reason = ctx.Interaction.LastFailReason;
-                    var category = hadPending ? "loot" : "interact";
-                    ctx.Perf.RecordFailure(category, string.IsNullOrEmpty(reason) ? "(unknown)" : reason);
+                    ctx.Perf.RecordFailure("interact", string.IsNullOrEmpty(reason) ? "(unknown)" : reason);
                 }
 
-                if (hadPending && result == InteractionResult.Succeeded)
-                {
-                    _lootFilter.RecordSuccess();
-                    // Remove from missed loot if we went back for it
-                    var pickedId = _lootTracker.PendingEntityId;
-                    _missedLoot.RemoveAll(e => e.EntityId == pickedId);
-                    ctx.Loot.Scan(gc);
-                    _lastLootScan = DateTime.Now;
-                }
-                else if (hadPending && result == InteractionResult.Failed)
-                {
-                    _lootFilter.RecordFailure();
-                    // Remember valuable failed pickups so we can come back
-                    if (_lootTracker.PendingChaosValue >= MissedLootMinValue)
-                    {
-                        var pendingId = _lootTracker.PendingEntityId;
-                        var entity = FindEntity(ctx, pendingId);
-                        if (entity != null)
-                        {
-                            _missedLoot.Add(new MissedLootEntry
-                            {
-                                GridPos = entity.GridPosNum,
-                                EntityId = pendingId,
-                                ItemName = _lootTracker.PendingItemName ?? "?",
-                                ChaosValue = _lootTracker.PendingChaosValue,
-                                FirstSeen = DateTime.Now,
-                            });
-                            ctx.Log($"[Wave] Remembering missed loot: {_lootTracker.PendingItemName} ({_lootTracker.PendingChaosValue:F0}c) at ({entity.GridPosNum.X:F0},{entity.GridPosNum.Y:F0})");
-                        }
-                    }
-                }
-
-                // Handle Gold walk-over completion separately so it doesn't pollute loot stats
-                if (_pendingGoldEntityId != 0 && result != InteractionResult.InProgress && result != InteractionResult.None)
-                {
-                    if (result == InteractionResult.Failed)
-                        ctx.Loot.MarkFailed(_pendingGoldEntityId, ctx.Interaction.LastFailReason ?? "gold failed");
-                    else if (result == InteractionResult.Succeeded)
-                    {
-                        ctx.Loot.Scan(gc);
-                        _lastLootScan = DateTime.Now;
-                    }
-                    _pendingGoldEntityId = 0;
-                }
-
-                // Handle interactable results
-                if (result != InteractionResult.InProgress && result != InteractionResult.None
-                    && _pendingInteractableId != 0)
-                {
-                    if (result == InteractionResult.Failed)
-                        _failedInteractables.Add(_pendingInteractableId);
-                    _pendingInteractableId = 0;
-                }
-
-                // Handle Boss Arena transition click attempt tracking
                 if (result != InteractionResult.InProgress && result != InteractionResult.None
                     && _pendingBossTransitionId != 0)
                 {
@@ -897,79 +1621,82 @@ namespace AutoExile.Modes.WaveFarm
 
                 if (ctx.Interaction.IsBusy)
                 {
-                    if (_lootTracker.HasPending)
-                        Status = $"Looting: {_lootTracker.PendingItemName}";
-                    else if (_pendingGoldEntityId != 0)
-                        Status = "Collecting gold";
-                    return false;
+                    Status = _pendingBossTransitionId != 0 ? "Entering Boss Arena" : "Interacting";
+                    return WaveTaskResult.Handled;
                 }
 
-                // Interaction just completed — state changed materially, force re-eval
                 _forceReEval = true;
             }
 
-            // ── 4. Periodic scans ──
-            if ((DateTime.Now - _lastLootScan).TotalMilliseconds >= LootScanIntervalMs)
-            {
-                using (ctx.Perf.SectionScope("loot.scan"))
-                    ctx.Loot.Scan(gc);
-                _lastLootScan = DateTime.Now;
-                _forceReEval = true;
-            }
-
-            // Label toggle unstick
-            if (ctx.Loot.TogglePhase != LootSystem.LabelTogglePhase.Idle)
-            {
-                if (ctx.Loot.TickLabelToggle(gc))
-                {
-                    Status = $"Label toggle: {ctx.Loot.ToggleStatus}";
-                    return false;
-                }
-                ctx.Loot.Scan(gc);
-                _lastLootScan = DateTime.Now;
-                _forceReEval = true;
-            }
-
-            // Mechanic detection scan — skipped completely during AtlasBossRush (ignore all league mechanics!)
+            // ── 4. Periodic mechanic detection (strict priority: Shrines -> Altars -> Legion -> Augury -> Boss) ──
             if (!AtlasBossRush && (DateTime.Now - _lastMechanicScan).TotalMilliseconds >= MechanicScanIntervalMs)
             {
                 using var _s = ctx.Perf.SectionScope("mechanic.detect");
-                foreach (var m in ctx.Mechanics.AllMechanics)
+                bool hasNearbyAltar = ctx.AltarHandler.HasNearbyAltar(ctx, playerPos, 110f);
+                bool hasRememberedShrineNearby = _worldActivation.TryGetRememberedShrineTarget(ctx, playerPos, out float remShrD) != null && remShrD <= 140f;
+                bool hasImmediatePriorityLoot = _lootPickup.HasImmediatePriorityLoot(ctx);
+
+                bool unsafeToEngageMechanic = f.Safety.HasMeleeAmbush ||
+                    (f.IsRanged && f.Safety.LiveHostileCount > 0 && f.Safety.NearestLiveMobDist <= 38f);
+                if (!unsafeToEngageMechanic &&
+                    !hasImmediatePriorityLoot &&
+                    !_worldActivation.HasGuardedShrineNearby &&
+                    !_worldActivation.HasGuardedStrongboxNearby &&
+                    !hasRememberedShrineNearby &&
+                    !hasNearbyAltar)
                 {
-                    if (m is AuguryMechanic augMem) augMem.ScanAndRememberCauldrons(ctx);
-                    else if (m is HarvestMechanic harvMem) harvMem.ScanAndRememberChests(ctx);
-                }
-                var detected = ctx.Mechanics.DetectAndPrioritize(ctx);
-                if (detected != null && detected.AnchorGridPos.HasValue)
-                {
-                    // Never defer Harvest chests or Augury Cauldrons/Boss Invokes — engage them immediately
-                    // on sight (also avoids defer-spam loops on repeatable mechanics).
-                    bool engageImmediately = detected is HarvestMechanic || detected is AuguryMechanic;
-                    var coverage = ctx.Exploration.ActiveBlobCoverage;
-                    if (!engageImmediately && _deferred.ShouldDefer(detected, detected.AnchorGridPos.Value,
-                            playerPos, _direction, _plan, coverage))
+                    var detected = ctx.Mechanics.DetectAndPrioritize(ctx);
+                    // Strict priority: 1. Shrines -> 2. Altars -> 3. Legion -> 4. Augury Cauldrons -> 5. Boss.
+                    // Never start a Cauldron while ANY remembered Shrine, Altar, or Legion monolith is waiting!
+                    bool deferCauldronForHigherPriority = false;
+                    if (detected is AuguryMechanic)
                     {
-                        // Deferred — suppress it
-                        ctx.Mechanics.ForceCompleteActive();
-                        _forceReEval = true;
-                        ctx.Log($"[Wave] Deferred {detected.Name} at {detected.AnchorGridPos.Value}");
+                        if (_worldActivation.TryGetRememberedShrineTarget(ctx, playerPos, out _) != null ||
+                            ctx.AltarHandler.GetNextRememberedAltar(ctx, playerPos, 450f).HasValue)
+                        {
+                            deferCauldronForHigherPriority = true;
+                        }
+                        else if (!string.Equals(ctx.Settings.Mechanics.Legion.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                        {
+                            foreach (var m in ctx.Mechanics.AllMechanics)
+                            {
+                                if (m is LegionMechanic legM && legM.GetNextRememberedMonolith(ctx, playerPos).HasValue)
+                                {
+                                    deferCauldronForHigherPriority = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    else
+
+                    if (detected != null && deferCauldronForHigherPriority)
                     {
-                        // Engage immediately
-                        ctx.Mechanics.SetActive(detected);
-                        Status = $"Engaging {detected.Name}";
-                        Decision = $"Mechanic: {detected.Name}";
-                        return false;
+                        ctx.Mechanics.DismissDetected(detected);
                     }
+                    else if (detected != null && detected.AnchorGridPos.HasValue)
+                    {
+                        bool engageImmediately = detected is HarvestMechanic || detected is AuguryMechanic || detected is LegionMechanic;
+                        var coverage = ctx.Exploration.ActiveBlobCoverage;
+                        if (!engageImmediately && _deferred.ShouldDefer(detected, detected.AnchorGridPos.Value,
+                                playerPos, _direction, _plan, coverage))
+                        {
+                            ctx.Mechanics.ForceCompleteActive();
+                            _forceReEval = true;
+                            ctx.Log($"[Wave] Deferred {detected.Name} at {detected.AnchorGridPos.Value}");
+                        }
+                        else
+                        {
+                            ctx.Mechanics.SetActive(detected);
+                            Status = $"Engaging {detected.Name}";
+                            Decision = $"Mechanic: {detected.Name}";
+                            return WaveTaskResult.Handled;
+                        }
+                    }
+                    _lastMechanicScan = DateTime.Now;
                 }
-                _lastMechanicScan = DateTime.Now;
             }
 
-            // ── 5. Evaluate best action ──
-            // Throttle priority-list evaluation — the decision rarely changes at
-            // 60hz, but rescanning all loot candidates and ThreatMap chunks does.
-            // Execute() still runs every tick so navigation keeps moving.
+            // ── 5. Evaluate best navigation/boss/explore action ──
             var evalIntervalMs = ctx.Settings.ActionCooldownMs.Value;
             var sinceEval = (DateTime.Now - _lastEvalTime).TotalMilliseconds;
             if (_forceReEval || sinceEval >= evalIntervalMs)
@@ -981,7 +1708,7 @@ namespace AutoExile.Modes.WaveFarm
                 Decision = _cachedAction.Type.ToString();
             }
             using (ctx.Perf.SectionScope("execute"))
-                return Execute(_cachedAction, ctx, gc, playerPos);
+                return Execute(_cachedAction, ctx, gc, playerPos) ? WaveTaskResult.ExitMap : WaveTaskResult.Handled;
         }
 
         private WaveAction EvaluateBestAction(BotContext ctx, Vector2 playerPos)
@@ -1009,7 +1736,7 @@ namespace AutoExile.Modes.WaveFarm
                     {
                         foreach (var c in ctx.Loot.Candidates)
                         {
-                            if (!c.IsGold && (c.AlwaysBacktrack || c.ChaosValue >= 2.0) && c.Distance <= 65f)
+                            if (!c.IsGold && (c.AlwaysBacktrack || c.ChaosValue >= LootSystem.UniversalMinChaosValue) && c.Distance <= 75f)
                             {
                                 Status = $"[AtlasRush] Boss drop: {c.ItemName} ({c.ChaosValue:F1}c)";
                                 return WaveAction.PickupLoot(c.Entity.Id, c.Entity.GridPosNum);
@@ -1020,7 +1747,7 @@ namespace AutoExile.Modes.WaveFarm
                     if (_bossClearSettleStart == DateTime.MinValue)
                     {
                         _bossClearSettleStart = DateTime.Now;
-                        _lastLootScan = DateTime.MinValue;
+                        _lootPickup.ForceRescan();
                     }
                     if ((DateTime.Now - _bossClearSettleStart).TotalSeconds < 0.8)
                     {
@@ -1054,13 +1781,14 @@ namespace AutoExile.Modes.WaveFarm
 
                         double invulnSec = (DateTime.Now - _invulnBossSince).TotalSeconds;
 
-                        // 2) If boss stays invulnerable for >= 3s and an AuguryBossObject altar is present, activate it!
+                        // 2) If boss stays invulnerable for >= 3s and an AuguryBossObject altar is present, activate it
+                        //    even if normal Augury Cauldrons are set to Skip (required to unfreeze PoE 3.30 stasis bosses)!
                         if (invulnSec >= 3.0)
                         {
                             foreach (var m in ctx.Mechanics.AllMechanics)
                                 if (m is AuguryMechanic augSync)
                                     augSync.AllowBossInvocation = true;
-                            var urgentBossAltar = ctx.Mechanics.DetectUrgentBossAugury(ctx);
+                            var urgentBossAltar = ctx.Mechanics.DetectUrgentBossAugury(ctx, bypassSkip: true);
                             if (urgentBossAltar != null)
                             {
                                 if (ctx.Navigation.IsNavigating)
@@ -1096,6 +1824,21 @@ namespace AutoExile.Modes.WaveFarm
                     else
                     {
                         _invulnBossSince = DateTime.MinValue;
+                        if (ctx.Combat.Profile.Positioning == CombatPositioning.Ranged)
+                        {
+                            float dBoss = Vector2.Distance(playerPos, rushBoss.GridPosNum);
+                            float maxShootRange = Math.Max(45f, ctx.Settings.Build.FightRange.Value * 1.15f);
+                            var tgtBoss = ctx.Game.IngameState?.Data?.RawTerrainTargetingData;
+                            bool bossHasLos = tgtBoss == null || Pathfinding.HasTargetingLOS(
+                                tgtBoss, (int)playerPos.X, (int)playerPos.Y, (int)rushBoss.GridPosNum.X, (int)rushBoss.GridPosNum.Y);
+                            if (dBoss <= maxShootRange && bossHasLos)
+                            {
+                                if (ctx.Navigation.IsNavigating)
+                                    ctx.Navigation.Stop(ctx.Game);
+                                Status = $"[AtlasRush] Shooting map boss at range ({dBoss:F0}g): {rushBoss.RenderName}";
+                                return WaveAction.None;
+                            }
+                        }
                         if (!IsFailedExploreTarget(rushBoss.GridPosNum))
                         {
                             Status = $"[AtlasRush] Killing map boss: {rushBoss.RenderName}";
@@ -1174,7 +1917,7 @@ namespace AutoExile.Modes.WaveFarm
                                 foreach (var m in ctx.Mechanics.AllMechanics)
                                     if (m is AuguryMechanic augSync)
                                         augSync.AllowBossInvocation = true;
-                                var urgentBossAltar = ctx.Mechanics.DetectUrgentBossAugury(ctx);
+                                var urgentBossAltar = ctx.Mechanics.DetectUrgentBossAugury(ctx, bypassSkip: true);
                                 if (urgentBossAltar != null)
                                 {
                                     if (ctx.Navigation.IsNavigating)
@@ -1207,6 +1950,21 @@ namespace AutoExile.Modes.WaveFarm
                         var arenaMob = FindNearestArenaMonster(ctx, playerPos);
                         if (arenaMob != null && !IsFailedExploreTarget(arenaMob.GridPosNum))
                         {
+                            if (ctx.Combat.Profile.Positioning == CombatPositioning.Ranged)
+                            {
+                                float dMob = Vector2.Distance(playerPos, arenaMob.GridPosNum);
+                                float maxShootRange = Math.Max(45f, ctx.Settings.Build.FightRange.Value * 1.15f);
+                                var tgtMob = ctx.Game.IngameState?.Data?.RawTerrainTargetingData;
+                                bool mobHasLos = tgtMob == null || Pathfinding.HasTargetingLOS(
+                                    tgtMob, (int)playerPos.X, (int)playerPos.Y, (int)arenaMob.GridPosNum.X, (int)arenaMob.GridPosNum.Y);
+                                if (dMob <= maxShootRange && mobHasLos)
+                                {
+                                    if (ctx.Navigation.IsNavigating)
+                                        ctx.Navigation.Stop(ctx.Game);
+                                    Status = $"[AtlasRush] Shooting arena wave at range: {arenaMob.RenderName}";
+                                    return WaveAction.None;
+                                }
+                            }
                             Status = $"[AtlasRush] Clearing arena wave: {arenaMob.RenderName}";
                             return WaveAction.Explore(arenaMob.GridPosNum);
                         }
@@ -1244,7 +2002,7 @@ namespace AutoExile.Modes.WaveFarm
                     }
                     if (bestRushLoot != null)
                     {
-                        LootDebug = $"AtlasRush Loot: {bestRushLoot.ItemName} ({bestRushLoot.ChaosValue:F1}c, {bestRushLoot.Distance:F0}g)";
+                        _lootPickup.SetLootDebug($"AtlasRush Loot: {bestRushLoot.ItemName} ({bestRushLoot.ChaosValue:F1}c, {bestRushLoot.Distance:F0}g)");
                         return WaveAction.PickupLoot(bestRushLoot.Entity.Id, bestRushLoot.Entity.GridPosNum);
                     }
                 }
@@ -1295,106 +2053,121 @@ namespace AutoExile.Modes.WaveFarm
                 return WaveAction.None;
             }
 
-            // P1: Forward loot
-            var forwardLoot = _lootFilter.GetForwardLoot(ctx.Loot, playerPos,
-                _direction, config.ForwardAngle);
-            if (forwardLoot != null)
+            // P1 (STRICT TIERED PRIORITY ROUTING):
+            // 1. Shrines -> 2. Eldritch Altars -> 3. Legion -> 4. Augury Cauldrons / Strongboxes / Harvest -> 5. Boss
+            // Within the same priority tier, always pick the nearest remembered target.
+            Vector2? bestRememberedPos = null;
+            string bestRememberedLabel = "";
+            int bestRememberedTier = int.MaxValue;
+            float bestRememberedDist = float.MaxValue;
+            bool hasRememberedMechanic = false;
+
+            void ConsiderObjective(int tier, float dist, Vector2 pos, string label, bool isMechanic = false)
             {
-                LootDebug = $"P1: {forwardLoot.ItemName} ({forwardLoot.ChaosValue:F0}c, {forwardLoot.Distance:F0}g)";
-                return WaveAction.PickupLoot(forwardLoot.Entity.Id, forwardLoot.Entity.GridPosNum);
+                if (isMechanic) hasRememberedMechanic = true;
+                if (tier < bestRememberedTier || (tier == bestRememberedTier && dist < bestRememberedDist))
+                {
+                    bestRememberedTier = tier;
+                    bestRememberedDist = dist;
+                    bestRememberedPos = pos;
+                    bestRememberedLabel = label;
+                }
             }
 
-            // P2: Deferred mechanic ready
+            // Tier 1: Shrines (highest priority — grab buffs first!)
+            var rememberedShrinePos = _worldActivation.TryGetRememberedShrineTarget(ctx, playerPos, out float remShrineDist);
+            if (rememberedShrinePos.HasValue)
+            {
+                ConsiderObjective(1, remShrineDist, rememberedShrinePos.Value,
+                    $"Priority #1 Shrine ({remShrineDist:F0}g)");
+            }
+
+            bool tempoBossPush = (ForceBossCompletion || ctx.Settings.Farming.PrioritizeBossCompletion.Value) &&
+                !_bossKilled && _mapStartTime != DateTime.MinValue &&
+                (DateTime.Now - _mapStartTime).TotalSeconds >= 70.0;
+
+            // Tier 2: Eldritch Altars (right after Shrines)
+            if (!AtlasBossRush)
+            {
+                float altarRadius = tempoBossPush ? 90f : 180f;
+                var rememberedAltarPos = ctx.AltarHandler.GetNextRememberedAltar(ctx, playerPos, altarRadius);
+                if (rememberedAltarPos.HasValue && !IsFailedExploreTarget(rememberedAltarPos.Value))
+                {
+                    float dAltar = Vector2.Distance(playerPos, rememberedAltarPos.Value);
+                    ConsiderObjective(2, dAltar, rememberedAltarPos.Value,
+                        $"Priority #2 Eldritch Altar ({dAltar:F0}g)");
+                }
+            }
+
+            float maxRemMechDist = tempoBossPush
+                ? 75f
+                : ((ForceBossCompletion || ctx.Settings.Farming.PrioritizeBossCompletion.Value) && coverage >= 0.42f
+                    ? 160f
+                    : float.MaxValue);
+
+            if (!_inBossArena)
+            {
+                foreach (var m in ctx.Mechanics.AllMechanics)
+                {
+                    // Tier 3: Legion Monoliths (after Shrines & Altars, before Cauldrons & Boss)
+                    if (m is LegionMechanic legM &&
+                        !string.Equals(ctx.Settings.Mechanics.Legion.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var pos = legM.GetNextRememberedMonolith(ctx, playerPos);
+                        if (pos.HasValue && !IsFailedExploreTarget(pos.Value))
+                        {
+                            float d = Vector2.Distance(playerPos, pos.Value);
+                            if (d <= maxRemMechDist)
+                                ConsiderObjective(3, d, pos.Value, $"Priority #3 Legion ({d:F0}g)", isMechanic: true);
+                        }
+                    }
+                    // Tier 4: Augury Cauldrons (after Legion, before Boss)
+                    else if (m is AuguryMechanic augM &&
+                             !string.Equals(ctx.Settings.Mechanics.Augury.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var pos = augM.GetNextRememberedCauldron(ctx, playerPos);
+                        if (pos.HasValue && !IsFailedExploreTarget(pos.Value))
+                        {
+                            float d = Vector2.Distance(playerPos, pos.Value);
+                            if (d <= maxRemMechDist)
+                                ConsiderObjective(4, d, pos.Value, $"Priority #4 Augury Cauldron ({d:F0}g)", isMechanic: true);
+                        }
+                    }
+                    else if (m is HarvestMechanic harvM &&
+                             !string.Equals(ctx.Settings.Mechanics.Harvest.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var pos = harvM.GetNextRememberedChest(ctx, playerPos);
+                        if (pos.HasValue && !IsFailedExploreTarget(pos.Value))
+                        {
+                            float d = Vector2.Distance(playerPos, pos.Value);
+                            if (d <= maxRemMechDist)
+                                ConsiderObjective(4, d, pos.Value, $"Returning to remembered Harvest ({d:F0}g)", isMechanic: true);
+                        }
+                    }
+                }
+            }
+
+            // Tier 4: Strongboxes (alongside Cauldrons, after Shrines/Altars/Legion)
+            var rememberedStrongboxPos = _worldActivation.TryGetRememberedStrongboxTarget(
+                ctx, playerPos, out float remBoxDist, out bool boxOpeningWait);
+            if (rememberedStrongboxPos.HasValue)
+            {
+                ConsiderObjective(4, remBoxDist - (boxOpeningWait ? 15f : 0f), rememberedStrongboxPos.Value,
+                    boxOpeningWait
+                        ? $"Returning to opening Strongbox ({remBoxDist:F0}g)"
+                        : $"Returning to remembered Strongbox ({remBoxDist:F0}g)");
+            }
+
+            if (bestRememberedPos.HasValue)
+            {
+                Status = bestRememberedLabel;
+                return WaveAction.Explore(bestRememberedPos.Value);
+            }
+
+            // P2: Deferred mechanic ready (live loot & gold are owned by P5:LootPickup)
             var deferredReady = _deferred.GetReadyMechanic(ctx, playerPos, _plan);
             if (deferredReady.HasValue)
                 return WaveAction.EngageMechanic(deferredReady.Value);
-
-            // P3: High-value backtrack loot
-            var backtrackLoot = _lootFilter.GetBacktrackLoot(ctx.Loot, playerPos,
-                _direction, config.ForwardAngle, config.BacktrackLootThreshold);
-            if (backtrackLoot != null)
-            {
-                LootDebug = $"P3: {backtrackLoot.ItemName} ({backtrackLoot.ChaosValue:F0}c backtrack)";
-                return WaveAction.PickupLoot(backtrackLoot.Entity.Id, backtrackLoot.Entity.GridPosNum);
-            }
-
-            // Log why loot wasn't chosen when there ARE candidates available
-            if (ctx.Loot.HasLootNearby)
-            {
-                var nearest = ctx.Loot.Candidates[0];
-                var dist = Vector2.Distance(playerPos, nearest.Entity.GridPosNum);
-                var isAhead = _direction.IsAhead(playerPos, nearest.Entity.GridPosNum, config.ForwardAngle);
-                LootDebug = $"SKIP: {ctx.Loot.Candidates.Count} items, nearest={nearest.ItemName} ({nearest.ChaosValue:F0}c, {dist:F0}g, ahead={isAhead}, btThresh={config.BacktrackLootThreshold})";
-            }
-            else
-            {
-                LootDebug = $"No candidates (failed={ctx.Loot.FailedCount}, scan={ctx.Loot.LootableCount})";
-            }
-
-            // P3b: Missed valuable loot — items we tried to pick up but failed.
-            // Navigate back to their last known position so they re-enter scan range.
-            //
-            // Three kill conditions, in order:
-            //   1. Entity no longer valid in cache → drop (original behavior).
-            //   2. We've dispatched PickupLoot for this entry >= MissedLootMaxAttempts times
-            //      → drop + blacklist via LootSystem.MarkFailed. Stops the
-            //      wait-leave-comeback loop when the entity reference is stale.
-            //   3. We're within the network bubble of the last-known pos for >= 1s AND
-            //      no loot candidate currently exists for that EntityId → the item is
-            //      gone from the world even though the cached Entity may still claim
-            //      IsValid. Drop + blacklist.
-            PruneMissedLoot();
-            if (_missedLoot.Count > 0)
-            {
-                var best = _missedLoot[0]; // highest value first (sorted on insert)
-                var entity = FindEntity(ctx, best.EntityId);
-                if (entity == null || !entity.IsValid)
-                {
-                    _missedLoot.RemoveAt(0);
-                }
-                else if (best.Attempts >= MissedLootMaxAttempts)
-                {
-                    ctx.Log($"[Wave] Dropping missed loot {best.ItemName} (id={best.EntityId}) after {best.Attempts} failed attempts");
-                    ctx.Loot.MarkFailed(best.EntityId, "phantom — max retries");
-                    _missedLoot.RemoveAt(0);
-                }
-                else
-                {
-                    float distToMissed = Vector2.Distance(playerPos, best.GridPos);
-                    bool inBubble = distToMissed <= Pathfinding.NetworkBubbleRadius;
-
-                    if (inBubble && best.InBubbleSince == DateTime.MinValue)
-                    {
-                        best.InBubbleSince = DateTime.Now;
-                        _missedLoot[0] = best;
-                    }
-                    else if (!inBubble)
-                    {
-                        best.InBubbleSince = DateTime.MinValue;
-                        _missedLoot[0] = best;
-                    }
-
-                    bool inBubbleLongEnough = best.InBubbleSince != DateTime.MinValue &&
-                        (DateTime.Now - best.InBubbleSince).TotalSeconds >= MissedLootBubbleConfirmSeconds;
-
-                    if (inBubbleLongEnough && !LootCandidateExists(ctx, best.EntityId))
-                    {
-                        ctx.Log($"[Wave] Dropping missed loot {best.ItemName} (id={best.EntityId}) — in bubble {MissedLootBubbleConfirmSeconds:F1}s with no label, item gone");
-                        ctx.Loot.MarkFailed(best.EntityId, "phantom — in bubble, no label");
-                        _missedLoot.RemoveAt(0);
-                    }
-                    else
-                    {
-                        // Count this tick's dispatch as an attempt. Actual pickup
-                        // may fail/succeed; the outer interaction-result handler
-                        // will clear this entry on success or let us loop to the
-                        // retry cap on continued failure.
-                        best.Attempts++;
-                        _missedLoot[0] = best;
-                        return WaveAction.PickupLoot(best.EntityId, best.GridPos);
-                    }
-                }
-            }
 
             // Periodic ThreatMap cleanup — local Reconcile() only sweeps within 200g of the
             // player, so distant LeftRange entities can accumulate. A periodic global pass
@@ -1404,7 +2177,7 @@ namespace AutoExile.Modes.WaveFarm
             {
                 int beforeAlive = ctx.ThreatMap.TotalAlive;
                 using (ctx.Perf.SectionScope("threatmap.reconcileAll"))
-                    ctx.ThreatMap.ReconcileAll(ctx.Entities);
+                    ctx.ThreatMap.ReconcileAll(ctx.Entities, playerPos);
                 int afterAlive = ctx.ThreatMap.TotalAlive;
                 if (beforeAlive != afterAlive)
                     ctx.Log($"[Wave] Background reconcile: alive {beforeAlive} -> {afterAlive}");
@@ -1416,68 +2189,7 @@ namespace AutoExile.Modes.WaveFarm
                 ? config.MinCoverage
                 : ctx.Settings.Farming.MinCoverage.Value;
 
-            // Check if we collected Augury Fates that should still be invoked at the Map Boss
-            bool hasUninvokedFates = false;
-            if (ctx.Settings.Mechanics.Augury.InvokeFatesAtBoss.Value &&
-                !string.Equals(ctx.Settings.Mechanics.Augury.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (var m in ctx.Mechanics.AllMechanics)
-                {
-                    if (m is AuguryMechanic aug && aug.FatesChosenThisMap > 0 && aug.FatesInvokedThisMap == 0)
-                    {
-                        hasUninvokedFates = true;
-                        break;
-                    }
-                }
-            }
-
-            // Check remembered out-of-bubble Augury Cauldrons and Harvest chests across the entire map.
-            // Never allow early Boss Arena entry or ExitMap while any spotted Cauldron or Harvest remains!
-            Vector2? rememberedMechanicPos = null;
-            string rememberedMechanicLabel = "";
-            float bestRememberedDist = float.MaxValue;
-            if (!_inBossArena)
-            {
-                foreach (var m in ctx.Mechanics.AllMechanics)
-                {
-                    if (m is AuguryMechanic augM &&
-                        !string.Equals(ctx.Settings.Mechanics.Augury.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var pos = augM.GetNextRememberedCauldron(ctx, playerPos);
-                        if (pos.HasValue && !IsFailedExploreTarget(pos.Value))
-                        {
-                            float d = Vector2.Distance(playerPos, pos.Value);
-                            if (d < bestRememberedDist)
-                            {
-                                bestRememberedDist = d;
-                                rememberedMechanicPos = pos.Value;
-                                rememberedMechanicLabel = $"Returning to remembered Augury Cauldron ({d:F0}g)";
-                            }
-                        }
-                    }
-                    else if (m is HarvestMechanic harvM &&
-                             !string.Equals(ctx.Settings.Mechanics.Harvest.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var pos = harvM.GetNextRememberedChest(ctx, playerPos);
-                        if (pos.HasValue && !IsFailedExploreTarget(pos.Value))
-                        {
-                            float d = Vector2.Distance(playerPos, pos.Value);
-                            if (d < bestRememberedDist)
-                            {
-                                bestRememberedDist = d;
-                                rememberedMechanicPos = pos.Value;
-                                rememberedMechanicLabel = $"Returning to remembered Harvest ({d:F0}g)";
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (rememberedMechanicPos.HasValue)
-            {
-                Status = rememberedMechanicLabel;
-                return WaveAction.Explore(rememberedMechanicPos.Value);
-            }
+            Vector2? rememberedMechanicPos = hasRememberedMechanic ? bestRememberedPos : null;
 
             bool hasPendingMapObjectives = ctx.Mechanics.HasPendingMechanics();
             bool hasUncollectedAreaCauldrons = false;
@@ -1492,18 +2204,27 @@ namespace AutoExile.Modes.WaveFarm
                     }
                 }
             }
+            // At 50% coverage on open maps (270g radar), en-route Cauldrons are collected —
+            // head straight to Boss Altar + Boss instead of grinding empty corners!
             float requiredCovForBoss = hasUncollectedAreaCauldrons
-                ? MathF.Max(effectiveMinCoverage, 0.94f)
+                ? MathF.Max(effectiveMinCoverage, 0.50f)
                 : effectiveMinCoverage;
 
-            // Strict map order: explore to effectiveMinCoverage (82%, or 94% when Fate counter says
-            // Cauldrons are still uncollected) + clear ALL remembered Augury Cauldrons & Harvest chests
+            // PoE 3.30 Dunes Harvest Early Exit: once >= 3 Sacred Flora are completed on this map
+            // and no other pending/remembered mechanics remain, immediately push to the Map Boss!
+            bool harvestQuotaDone = false;
+            if (ctx.Mechanics.CompletionCounts.TryGetValue("Harvest", out int hDone) && hDone >= 3)
+                harvestQuotaDone = true;
+
+            // Strict map order: explore to effectiveMinCoverage (or 50% when Fate counter says
+            // Cauldrons are still uncollected) + clear en-route Augury Cauldrons & Harvest chests
             // BEFORE waking/fighting the Map Boss!
             bool readyForBossEncounter = _inBossArena ||
+                tempoBossPush ||
                 (!hasPendingMapObjectives &&
                  !rememberedMechanicPos.HasValue &&
-                 (coverage >= requiredCovForBoss || (_clearPlan.IsInitialized && _clearPlan.IsComplete)) &&
-                 !AuguryMechanic.HasNearbyUnfinishedCauldron(ctx, 180f));
+                 (harvestQuotaDone || coverage >= requiredCovForBoss || (_clearPlan.IsInitialized && _clearPlan.IsComplete)) &&
+                 !AuguryMechanic.HasNearbyUnfinishedCauldron(ctx, 140f));
 
             // P3b: Once ready for boss, if we spotted an un-invoked Boss Altar (AuguryBossObject)
             // earlier on an open map (e.g. Dunes), walk straight back to it to invoke all collected Fates
@@ -1519,6 +2240,25 @@ namespace AutoExile.Modes.WaveFarm
                         if (altarPos.HasValue && !IsFailedExploreTarget(altarPos.Value))
                         {
                             float dAltar = Vector2.Distance(playerPos, altarPos.Value);
+                            if (dAltar <= 42f)
+                            {
+                                augBoss.AllowBossInvocation = true;
+                                var urgentAltar = ctx.Mechanics.DetectUrgentBossAugury(ctx, bypassSkip: false);
+                                if (urgentAltar != null)
+                                {
+                                    if (ctx.Navigation.IsNavigating)
+                                        ctx.Navigation.Stop(ctx.Game);
+                                    if (ctx.Combat.IsChanneling)
+                                        BotInput.ReleaseAllKeys();
+                                    ctx.Mechanics.SetActive(urgentAltar);
+                                    Status = $"Activating Boss Altar to invoke Fates ({dAltar:F0}g)";
+                                    return WaveAction.None;
+                                }
+                                // Standing right on top of the remembered altar coordinate with no usable
+                                // AuguryBossObject detected — do NOT stall at dist=6g; fall through to boss kill!
+                                if (dAltar <= 24f)
+                                    break;
+                            }
                             Status = $"Map ready ({coverage:P0}) — going to Boss Altar to invoke Fates ({dAltar:F0}g)";
                             return WaveAction.Explore(altarPos.Value);
                         }
@@ -1535,8 +2275,71 @@ namespace AutoExile.Modes.WaveFarm
                 _bossClearSettleStart = DateTime.MinValue;
                 if (readyForBossEncounter && !IsFailedExploreTarget(aliveBoss.GridPosNum))
                 {
-                    Status = $"Engaging map boss: {aliveBoss.RenderName}";
-                    return WaveAction.Explore(aliveBoss.GridPosNum);
+                    float dAliveBoss = Vector2.Distance(playerPos, aliveBoss.GridPosNum);
+                    bool aliveBossDamageable = aliveBoss.IsTargetable && !CombatSystem.IsMonsterInvulnerable(aliveBoss);
+                    if (!aliveBossDamageable && dAliveBoss <= 45f)
+                    {
+                        // Unactivated / stasis / dormant boss right in front of us!
+                        // 1) Immediately try to activate any nearby AuguryBossObject altar first.
+                        foreach (var m in ctx.Mechanics.AllMechanics)
+                            if (m is AuguryMechanic augSync)
+                                augSync.AllowBossInvocation = true;
+                        var wakeAltar = ctx.Mechanics.DetectUrgentBossAugury(ctx, bypassSkip: false);
+                        if (wakeAltar != null)
+                        {
+                            if (ctx.Navigation.IsNavigating)
+                                ctx.Navigation.Stop(ctx.Game);
+                            if (ctx.Combat.IsChanneling)
+                                BotInput.ReleaseAllKeys();
+                            ctx.Mechanics.SetActive(wakeAltar);
+                            Status = $"Activating Boss Altar to wake {aliveBoss.RenderName}";
+                            return WaveAction.None;
+                        }
+
+                        // 2) Step directly within 8g (bypassing FinalWaypointGrid=14f so the bot doesn't
+                        //    dance at 14-15g from a proximity-triggered boss like Dunes Blacksmith/Tunneltrap!).
+                        _bossPhaseLastDamageableAt = DateTime.MinValue;
+                        if (_bossPhaseWaitStart == DateTime.MinValue)
+                            _bossPhaseWaitStart = DateTime.Now;
+                        double waitSec = (DateTime.Now - _bossPhaseWaitStart).TotalSeconds;
+                        if (waitSec < 8.0)
+                        {
+                            if (dAliveBoss > 8f)
+                            {
+                                ctx.Navigation.MoveToward(ctx.Game, aliveBoss.GridPosNum);
+                                Status = $"Waking unactivated boss: {aliveBoss.RenderName} ({dAliveBoss:F0}g, {waitSec:F0}s/8s)";
+                            }
+                            else
+                            {
+                                Status = $"Waiting for boss activation: {aliveBoss.RenderName} ({waitSec:F0}s/8s)";
+                            }
+                            return WaveAction.None;
+                        }
+                        // Stuck invulnerable for >8s — log diagnostic & blacklist coordinate so we never dance forever
+                        ctx.Log($"[Wave] Boss '{aliveBoss.RenderName}' stayed invulnerable >8s at ({aliveBoss.GridPosNum.X:F0},{aliveBoss.GridPosNum.Y:F0}) (targetable={aliveBoss.IsTargetable}, dist={dAliveBoss:F0}g) — stopping dance");
+                        AddFailedExploreTarget(aliveBoss.GridPosNum);
+                    }
+                    else
+                    {
+                        if (_bossPhaseLastDamageableAt == DateTime.MinValue)
+                            _bossPhaseLastDamageableAt = DateTime.Now;
+                        else if ((DateTime.Now - _bossPhaseLastDamageableAt).TotalSeconds >= 1.5)
+                            _bossPhaseWaitStart = DateTime.MinValue;
+                        Status = $"Engaging map boss: {aliveBoss.RenderName}";
+                        return WaveAction.Explore(aliveBoss.GridPosNum);
+                    }
+                }
+            }
+            else if (readyForBossEncounter && !_bossKilled)
+            {
+                // If we already spotted an alive Map Boss earlier (e.g. died fighting The Blacksmith
+                // and re-entered at map entrance with cov=100%), walk straight back and finish it!
+                var rememberedBossPos = TryGetRememberedBossPos(ctx, playerPos);
+                if (rememberedBossPos.HasValue && !IsFailedExploreTarget(rememberedBossPos.Value))
+                {
+                    float dRemBoss = Vector2.Distance(playerPos, rememberedBossPos.Value);
+                    Status = $"Returning to finish remembered map boss ({dRemBoss:F0}g)";
+                    return WaveAction.Explore(rememberedBossPos.Value);
                 }
             }
 
@@ -1559,15 +2362,31 @@ namespace AutoExile.Modes.WaveFarm
             //   - we are inside Boss Arena (which we only entered after coverage + all cauldrons/Harvest), OR
             //   - map coverage >= effectiveMinCoverage AND no pending/remembered mechanics remain.
             // Never exit early just because a boss died at 30% map coverage!
-            bool mapCoverageSatisfied = _inBossArena || coverage >= effectiveMinCoverage || (_clearPlan.IsInitialized && _clearPlan.IsComplete);
-            if (_bossKilled && aliveBoss == null && mapCoverageSatisfied && !hasPendingMapObjectives)
+            bool mapCoverageSatisfied = _inBossArena ||
+                coverage >= effectiveMinCoverage ||
+                (harvestQuotaDone && !rememberedMechanicPos.HasValue) ||
+                (_clearPlan.IsInitialized && _clearPlan.IsComplete);
+            if (_bossKilled && aliveBoss == null && mapCoverageSatisfied && !hasPendingMapObjectives && !rememberedMechanicPos.HasValue)
             {
-                if (!ctx.Combat.InCombat && ctx.Combat.NearbyMonsterCount == 0 && !ctx.Loot.HasLootNearby)
+                if (!ctx.Combat.InCombat && ctx.Combat.NearbyMonsterCount == 0)
                 {
+                    // Pick up any remaining close drops (e.g. boss loot behind the player) before exiting,
+                    // but never deadlock on skipped far/behind low-value items or distant gold piles.
+                    var closeBossLoot = ctx.Loot.Candidates
+                        .FirstOrDefault(c => !c.IsGold && c.Entity != null && c.Entity.IsValid && c.Distance <= 45f);
+                    if (closeBossLoot != null &&
+                        (_bossClearSettleStart == DateTime.MinValue || (DateTime.Now - _bossClearSettleStart).TotalSeconds < 8.0))
+                    {
+                        if (_bossClearSettleStart == DateTime.MinValue)
+                            _bossClearSettleStart = DateTime.Now;
+                        _lootPickup.SetLootDebug($"P3e: {closeBossLoot.ItemName} ({closeBossLoot.ChaosValue:F0}c, {closeBossLoot.Distance:F0}g)");
+                        return WaveAction.PickupLoot(closeBossLoot.Entity.Id, closeBossLoot.Entity.GridPosNum);
+                    }
+
                     if (_bossClearSettleStart == DateTime.MinValue)
                     {
                         _bossClearSettleStart = DateTime.Now;
-                        _lastLootScan = DateTime.MinValue;
+                        _lootPickup.ForceRescan();
                         _lastMechanicScan = DateTime.MinValue;
                     }
                     if ((DateTime.Now - _bossClearSettleStart).TotalSeconds < BossLootSettleSeconds)
@@ -1577,7 +2396,6 @@ namespace AutoExile.Modes.WaveFarm
                     }
                     return WaveAction.ExitMap;
                 }
-                return WaveAction.None;
             }
 
             // P3f (COVERAGE REACHED, BOSS NOT YET KILLED):
@@ -1592,13 +2410,84 @@ namespace AutoExile.Modes.WaveFarm
 
             if (coverageTargetMet)
             {
-                if (!_bossKilled && (bossPriority || hasUninvokedFates))
+                // NEVER abandon an alive or phasing Map Boss (e.g. Dunes Hillock pulling sword out
+                // during ZombieBossExtract) even in full-clear mode after Fates have been invoked!
+                bool bossPhaseTimedOut = false;
+                if (!_bossKilled && aliveBoss != null)
                 {
-                    if (aliveBoss != null && !IsFailedExploreTarget(aliveBoss.GridPosNum))
+                    float bossDist = Vector2.Distance(playerPos, aliveBoss.GridPosNum);
+                    bool bossDamageable = aliveBoss.IsTargetable && !CombatSystem.IsMonsterInvulnerable(aliveBoss);
+                    if (!bossDamageable && bossDist <= 60f)
                     {
-                        Status = $"Coverage {coverage:P0} reached — killing map boss";
+                        if (_bossPhaseWaitStart == DateTime.MinValue)
+                            _bossPhaseWaitStart = DateTime.Now;
+                        double phaseWaitSec = (DateTime.Now - _bossPhaseWaitStart).TotalSeconds;
+                        if (phaseWaitSec < 20.0)
+                        {
+                            if (bossDist > 42f && !IsFailedExploreTarget(aliveBoss.GridPosNum))
+                            {
+                                Status = $"Boss phasing ({aliveBoss.RenderName}, {bossDist:F0}g) — positioning";
+                                return WaveAction.Explore(aliveBoss.GridPosNum);
+                            }
+                            Status = $"Boss phasing ({aliveBoss.RenderName}, {phaseWaitSec:F1}s/20s) — waiting...";
+                            return WaveAction.None;
+                        }
+                        bossPhaseTimedOut = true;
+                    }
+                    else if (!IsFailedExploreTarget(aliveBoss.GridPosNum))
+                    {
+                        _bossPhaseWaitStart = DateTime.MinValue;
+                        Status = $"Coverage {coverage:P0} reached — killing map boss ({aliveBoss.RenderName})";
                         return WaveAction.Explore(aliveBoss.GridPosNum);
                     }
+                }
+                else if (!_bossKilled && _trackedBossPositions.Count > 0)
+                {
+                    Vector2? trackedBossPos = null;
+                    float bestTrackedDist = float.MaxValue;
+                    foreach (var kv in _trackedBossPositions)
+                    {
+                        if (_killedBossIds.Contains(kv.Key)) continue;
+                        if (IsFailedExploreTarget(kv.Value)) continue;
+                        float d = Vector2.Distance(playerPos, kv.Value);
+                        if (d < bestTrackedDist)
+                        {
+                            bestTrackedDist = d;
+                            trackedBossPos = kv.Value;
+                        }
+                    }
+                    if (trackedBossPos.HasValue)
+                    {
+                        if (bestTrackedDist > 42f)
+                        {
+                            _bossPhaseWaitStart = DateTime.MinValue;
+                            Status = $"Coverage {coverage:P0} reached — returning to tracked boss ({bestTrackedDist:F0}g)";
+                            return WaveAction.Explore(trackedBossPos.Value);
+                        }
+                        if (_bossPhaseWaitStart == DateTime.MinValue)
+                            _bossPhaseWaitStart = DateTime.Now;
+                        double waitSec = (DateTime.Now - _bossPhaseWaitStart).TotalSeconds;
+                        if (waitSec < 15.0)
+                        {
+                            Status = $"Waiting for tracked boss to reappear ({waitSec:F1}s/15s)...";
+                            return WaveAction.None;
+                        }
+                        bossPhaseTimedOut = true;
+                    }
+                }
+                else
+                {
+                    _bossPhaseWaitStart = DateTime.MinValue;
+                }
+
+                // Even when PrioritizeBossCompletion is false (so Shrines/Altars/Legion/Cauldrons
+                // run BEFORE the boss), ALWAYS finish the Map Boss at the end of the map instead of
+                // portaling out early at 70% coverage without a boss kill!
+                bool huntBossBeforeExit = !_bossKilled &&
+                    (_mapStartTime == DateTime.MinValue ||
+                     (DateTime.Now - _mapStartTime).TotalSeconds < MapBossHuntMaxSeconds);
+                if (huntBossBeforeExit)
+                {
                     var bossTransForCompletion = TryGetBossArenaTransitionAction(ctx, playerPos);
                     if (bossTransForCompletion.HasValue)
                     {
@@ -1606,8 +2495,22 @@ namespace AutoExile.Modes.WaveFarm
                         return bossTransForCompletion.Value;
                     }
 
-                    // Boss/Arena not found yet: keep exploring up to 95% safety cap to locate the boss!
-                    if (coverage < 0.95f)
+                    // If BossRadar already spotted the Map Boss / AuguryBossObject altar (up to 400g away!),
+                    // sprint straight to it instead of wandering ClearPlan chunks!
+                    var bossRadarPos = TryGetBossRadarTarget(ctx, playerPos, out var bossRadarLbl, out _);
+                    if (bossRadarPos.HasValue && !IsFailedExploreTarget(bossRadarPos.Value))
+                    {
+                        float dBr = Vector2.Distance(playerPos, bossRadarPos.Value);
+                        if (dBr > 28f)
+                        {
+                            Status = $"Coverage {coverage:P0} — {bossRadarLbl} ({dBr:F0}g)";
+                            return WaveAction.Explore(bossRadarPos.Value);
+                        }
+                    }
+
+                    // Boss/Arena not found yet: keep exploring up to 96% safety cap so we never abandon
+                    // the Map Boss or remaining Legion/Shrines sitting in the last corner of Dunes.
+                    if (coverage < 0.96f)
                     {
                         var bossSearchTarget = _clearPlan.IsInitialized && _clearPlan.CurrentTarget.HasValue
                             ? _clearPlan.CurrentTarget
@@ -1620,13 +2523,33 @@ namespace AutoExile.Modes.WaveFarm
                     }
                 }
 
-                // Only exit if boss was killed, OR bossPriority is off and no uninvoked fates,
-                // OR 95%+ safety cap reached with no boss/arena found anywhere on the map.
+                // Only exit if boss was killed, OR no live/tracked boss remains (or phase timed out)
+                // and boss hunt time cap or 96%+ safety cap was reached.
+                bool noLiveTrackedBoss = aliveBoss == null && _trackedBossPositions.Count == 0;
                 bool safeToExitNow = _bossKilled ||
-                                     (!bossPriority && !hasUninvokedFates) ||
-                                     coverage >= 0.95f;
-                if (safeToExitNow && !ctx.Loot.HasLootNearby)
+                                     ((noLiveTrackedBoss || bossPhaseTimedOut) &&
+                                      (!huntBossBeforeExit || coverage >= 0.96f));
+                if (safeToExitNow)
                 {
+                    // Never exit on the exact millisecond a boss dies — PoE spawns boss & Augury Fate
+                    // loot explosions over 1–2.5s after death, so always let loot settle and scan first!
+                    if (_lastBossKillAt != DateTime.MinValue &&
+                        (DateTime.Now - _lastBossKillAt).TotalSeconds < BossLootSettleSeconds)
+                    {
+                        ctx.Loot.Scan(ctx.Game);
+                        var bossLoot = ctx.Loot.Candidates
+                            .FirstOrDefault(c => c.Entity != null && c.Entity.IsValid && c.Distance <= 65f);
+                        if (bossLoot != null)
+                            return WaveAction.PickupLoot(bossLoot.Entity.Id, bossLoot.Entity.GridPosNum);
+                        Status = $"Boss killed ({KilledBossSummary}) — waiting for boss drops...";
+                        return WaveAction.None;
+                    }
+
+                    var closeLoot = ctx.Loot.Candidates
+                        .FirstOrDefault(c => c.Entity != null && c.Entity.IsValid && c.Distance <= 45f);
+                    if (closeLoot != null)
+                        return WaveAction.PickupLoot(closeLoot.Entity.Id, closeLoot.Entity.GridPosNum);
+
                     var earlyPlanAction = _plan.GetPostClearAction(ctx, _deferred);
                     if (earlyPlanAction.HasValue)
                         return earlyPlanAction.Value;
@@ -1651,8 +2574,9 @@ namespace AutoExile.Modes.WaveFarm
             }
 
             // Dormant map-boss approach. ThreatMap doesn't track non-hostile-alive entities,
-            // so the ClearPlan won't route us to a dormant boss — handle it explicitly.
+            // so the ClearPlan won't route us to a dormant boss — handle it explicitly (Unique bosses only).
             if (ctx.Combat.NearestDormantPos.HasValue &&
+                ctx.Combat.NearestDormantRarity == ExileCore.Shared.Enums.MonsterRarity.Unique &&
                 !IsFailedExploreTarget(ctx.Combat.NearestDormantPos.Value))
                 return WaveAction.Explore(ctx.Combat.NearestDormantPos.Value);
 
@@ -1703,7 +2627,7 @@ namespace AutoExile.Modes.WaveFarm
                 if (_bossClearSettleStart == DateTime.MinValue)
                 {
                     _bossClearSettleStart = DateTime.Now;
-                    _lastLootScan = DateTime.MinValue;
+                    _lootPickup.ForceRescan();
                     _lastMechanicScan = DateTime.MinValue;
                 }
                 if ((DateTime.Now - _bossClearSettleStart).TotalSeconds < BossLootSettleSeconds)
@@ -1776,7 +2700,9 @@ namespace AutoExile.Modes.WaveFarm
                 p.Contains("Ritual", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("Harvest", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("Essence", StringComparison.OrdinalIgnoreCase) ||
-                p.Contains("LeagueArchnemesis", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Archnemesis", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Allflame", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Mercenary", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("LivingCrystal", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("LeagueKalguur", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("LeagueAffliction", StringComparison.OrdinalIgnoreCase) ||
@@ -1798,7 +2724,26 @@ namespace AutoExile.Modes.WaveFarm
                 p.Contains("Minion", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("Companion", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("Spirit", StringComparison.OrdinalIgnoreCase) ||
-                p.Contains("Leagues/Augury/Monsters", StringComparison.OrdinalIgnoreCase))
+                p.Contains("Covens", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("LeagueCovens", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Augury", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("RogueExile", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("ConsumingPhantasm", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("ConsumePhantasm", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("SummonedPhantasm", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Leagues/Augury/Monsters", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Faridun", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Fardiun", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Afarud", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("MiniBoss", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Phantasm", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("LeagueWishes", StringComparison.OrdinalIgnoreCase))
+                return false;
+            var rn = m.RenderName ?? "";
+            if (rn.Equals("Daemon", StringComparison.OrdinalIgnoreCase) ||
+                rn.Contains("Phantasm", StringComparison.OrdinalIgnoreCase) ||
+                rn.Contains("Afarud", StringComparison.OrdinalIgnoreCase) ||
+                rn.Contains("Ridan", StringComparison.OrdinalIgnoreCase))
                 return false;
             return true;
         }
@@ -1813,6 +2758,7 @@ namespace AutoExile.Modes.WaveFarm
 
                 bool anyTrackedAlive = false;
                 bool anyTrackedDamageableAlive = false;
+                Vector2? killedBossPos = null;
 
                 foreach (var e in gc.EntityListWrapper.OnlyValidEntities)
                 {
@@ -1845,6 +2791,10 @@ namespace AutoExile.Modes.WaveFarm
                     }
                     else if (_killedBossIds.Add(e.Id))
                     {
+                        if (_trackedBossPositions.TryGetValue(e.Id, out var prevBossPos))
+                            killedBossPos = prevBossPos;
+                        else if (e.GridPosNum.X > 0f || e.GridPosNum.Y > 0f)
+                            killedBossPos = e.GridPosNum;
                         _trackedBossPositions.Remove(e.Id);
                         _persistedBossPositions.Remove(e.Id);
                         _killedBossNames.Add(name);
@@ -1855,24 +2805,67 @@ namespace AutoExile.Modes.WaveFarm
 
                 bool allTrackedDead = _killedBossIds.Count >= _trackedBosses.Count && !anyTrackedAlive;
                 // Multi-statue arenas (e.g. Defiled Cathedral with Corrupted Guardian of Eternity statues):
-                // once a real Map Boss dies and NO damageable boss remains for 6s, confirm Map Complete
-                // instead of waiting forever on unactivated decorative statues.
+                // once a real Map Boss dies and NO damageable boss remains for 14s, confirm Map Complete
+                // (14s avoids cutting off multi-phase boss transitions that stay invulnerable for 6-12s).
                 bool postKillOnlyDormantLeft = _killedBossIds.Count > 0 &&
                     !anyTrackedDamageableAlive &&
                     _lastBossKillAt != DateTime.MinValue &&
-                    (DateTime.Now - _lastBossKillAt).TotalSeconds >= 6.0;
+                    (DateTime.Now - _lastBossKillAt).TotalSeconds >= 14.0;
 
                 if (!_bossKilled && _trackedBosses.Count > 0 && (allTrackedDead || postKillOnlyDormantLeft))
                 {
                     _bossKilled = true;
                     _trackedBossPositions.Clear();
                     _bossClearSettleStart = DateTime.MinValue;
-                    _lastLootScan = DateTime.MinValue;
+                    _lootPickup.ForceRescan();
                     var area = gc.Area?.CurrentArea?.Name ?? "Unknown";
                     ctx.Log($"[Wave] MAP COMPLETE CONFIRMED! Boss killed: {KilledBossSummary} (area={area}, coverage={ctx.Exploration.ActiveBlobCoverage:P0})");
+
+                    // Post-boss on-death explosion safety step-back for Ranged builds:
+                    // Step 28g away from the boss corpse for 1.3s so after-death detonations whiff safely before looting!
+                    if (ctx.Combat.Profile.Positioning == CombatPositioning.Ranged &&
+                        killedBossPos.HasValue && gc.Player != null)
+                    {
+                        var pPos = gc.Player.GridPosNum;
+                        float distToCorpse = Vector2.Distance(pPos, killedBossPos.Value);
+                        if (distToCorpse < 34f)
+                        {
+                            var away = pPos - killedBossPos.Value;
+                            away = away.LengthSquared() > 1f ? Vector2.Normalize(away) : new Vector2(1f, 0f);
+                            var stepTarget = pPos + away * 28f;
+                            var pf = gc.IngameState?.Data?.RawFramePathfindingData;
+                            if (pf != null && pf.Length > 0 && pf[0].Length > 0)
+                            {
+                                var opt = new TacticalSafety.EvalOptions
+                                {
+                                    PlayerPos = pPos,
+                                    PreferredDir = away,
+                                    HazardCenter = killedBossPos.Value,
+                                    MobAvoidanceWeight = 1.4f,
+                                    HazardWeight = 2.5f,
+                                    RequireWalkLos = true,
+                                    MinWalkCell = 2,
+                                };
+                                var safe = TacticalSafety.FindSafestSpot(pf, ctx.Threat, ctx.Threat.NearbyMobPositions, 28f, in opt);
+                                if (safe.HasValue)
+                                    stepTarget = safe.Value;
+                            }
+                            _dodgeWalkTarget = stepTarget;
+                            _dodgeWalkUntil = DateTime.Now.AddMilliseconds(1300);
+                            LastDodgeAction = "Post-boss safety step-back";
+                            ctx.Log($"[Wave] Post-boss safety step-back ({distToCorpse:F0}g -> 28g away from corpse)");
+                        }
+                    }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if ((DateTime.Now - _lastBossTrackErrorLog).TotalSeconds >= 10.0)
+                {
+                    _lastBossTrackErrorLog = DateTime.Now;
+                    ctx.Log($"[Wave] UpdateBossTracking error: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
         }
 
         /// <summary>Find the nearest alive hostile Map Boss (Unique) in the current zone.
@@ -2036,7 +3029,11 @@ namespace AutoExile.Modes.WaveFarm
                 combined.Contains("Mirage", StringComparison.OrdinalIgnoreCase) ||
                 combined.Contains("Wish", StringComparison.OrdinalIgnoreCase) ||
                 combined.Contains("Hideout", StringComparison.OrdinalIgnoreCase) ||
-                combined.Contains("Labyrinth", StringComparison.OrdinalIgnoreCase))
+                combined.Contains("Labyrinth", StringComparison.OrdinalIgnoreCase) ||
+                combined.Contains("Trial of ", StringComparison.OrdinalIgnoreCase) ||
+                combined.Contains("Ascendancy", StringComparison.OrdinalIgnoreCase) ||
+                combined.Contains("Offering", StringComparison.OrdinalIgnoreCase) ||
+                combined.Contains("Plaque", StringComparison.OrdinalIgnoreCase))
                 return false;
 
             // Generic map area transition (e.g. "Metadata/MiscellaneousObjects/AreaTransition")
@@ -2189,46 +3186,42 @@ namespace AutoExile.Modes.WaveFarm
                 catch { }
             }
 
-            // 2. Data.TileEntities long-range radar (~360-400g — 2x network bubble!)
+            // 2. Data.TileEntities long-range radar (shared 2.5s snapshot cache)
             try
             {
-                var tileEntities = gc?.IngameState?.Data?.TileEntities;
-                if (tileEntities != null)
+                var tileEntities = Tasks.PassiveRadarService.GetCachedTileEntities(gc);
+                foreach (var te in tileEntities)
                 {
-                    foreach (var e in tileEntities)
+                    var pos = te.GridPosNum;
+                    var e = te.Entity;
+
+                    if (IsBossArenaTransition(te.RenderName, te.Path, currentAreaName))
                     {
-                        if (e == null || e.Id == 0 || string.IsNullOrEmpty(e.Path)) continue;
-                        var pos = new Vector2(e.GridPosNum.X, e.GridPosNum.Y);
-                        if (pos.X <= 0f && pos.Y <= 0f) continue;
-
-                        if (IsBossArenaTransition(e.RenderName, e.Path, currentAreaName))
+                        if (!IsBossTransitionVisited(pos) && !_rememberedBossDoors.ContainsKey(te.Id))
                         {
-                            if (!IsBossTransitionVisited(pos) && !_rememberedBossDoors.ContainsKey(e.Id))
-                            {
-                                _rememberedBossDoors[e.Id] = pos;
-                                _persistedBossDoors[e.Id] = pos;
-                                var doorName = string.IsNullOrWhiteSpace(e.RenderName) ? "AreaTransition" : e.RenderName;
-                                ctx.Log($"[BossRadar][TileEntity] Spotted Boss Arena door '{doorName}' id={e.Id} at ({pos.X:F0},{pos.Y:F0})");
-                            }
-                            continue;
+                            _rememberedBossDoors[te.Id] = pos;
+                            _persistedBossDoors[te.Id] = pos;
+                            var doorName = string.IsNullOrWhiteSpace(te.RenderName) ? "AreaTransition" : te.RenderName;
+                            ctx.Log($"[BossRadar][TileEntity] Spotted Boss Arena door '{doorName}' id={te.Id} at ({pos.X:F0},{pos.Y:F0})");
                         }
+                        continue;
+                    }
 
-                        if (e.Path.Contains("AuguryBossObject", StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (!_rememberedBossBeacons.ContainsKey(e.Id))
-                                ctx.Log($"[BossRadar][TileEntity] Spotted Boss Altar (AuguryBossObject) id={e.Id} at ({pos.X:F0},{pos.Y:F0})");
-                            _rememberedBossBeacons[e.Id] = pos;
-                            _persistedBossBeacons[e.Id] = pos;
-                            continue;
-                        }
+                    if (te.Path.Contains("AuguryBossObject", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!_rememberedBossBeacons.ContainsKey(te.Id))
+                            ctx.Log($"[BossRadar][TileEntity] Spotted Boss Altar (AuguryBossObject) id={te.Id} at ({pos.X:F0},{pos.Y:F0})");
+                        _rememberedBossBeacons[te.Id] = pos;
+                        _persistedBossBeacons[te.Id] = pos;
+                        continue;
+                    }
 
-                        if (IsMapBossCandidate(e) && e.IsAlive && !_killedBossIds.Contains(e.Id))
-                        {
-                            if (!_trackedBossPositions.ContainsKey(e.Id))
-                                ctx.Log($"[BossRadar][TileEntity] Spotted Map Boss '{e.RenderName}' id={e.Id} at ({pos.X:F0},{pos.Y:F0})");
-                            _trackedBossPositions[e.Id] = pos;
-                            _persistedBossPositions[e.Id] = pos;
-                        }
+                    if (e != null && IsMapBossCandidate(e) && e.IsAlive && !_killedBossIds.Contains(te.Id))
+                    {
+                        if (!_trackedBossPositions.ContainsKey(te.Id))
+                            ctx.Log($"[BossRadar][TileEntity] Spotted Map Boss '{te.RenderName}' id={te.Id} at ({pos.X:F0},{pos.Y:F0})");
+                        _trackedBossPositions[te.Id] = pos;
+                        _persistedBossPositions[te.Id] = pos;
                     }
                 }
             }
@@ -2290,7 +3283,14 @@ namespace AutoExile.Modes.WaveFarm
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if ((DateTime.Now - _lastBossRadarErrorLog).TotalSeconds >= 10.0)
+                {
+                    _lastBossRadarErrorLog = DateTime.Now;
+                    ctx.Log($"[BossRadar] ScanBossRadar error: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
         }
 
         private void MarkBossHintVisited(Vector2 pos)
@@ -2486,7 +3486,7 @@ namespace AutoExile.Modes.WaveFarm
                 return false;
 
             var gc = ctx.Game;
-            var portalKey = ctx.Settings.Run.PortalKey.Value;
+            var portalKey = ctx.Settings.Run.PortalKey.Value.Key;
             if (portalKey == System.Windows.Forms.Keys.None)
             {
                 _safetyPortalDropped = true;
@@ -2585,6 +3585,8 @@ namespace AutoExile.Modes.WaveFarm
 
             return false;
         }
+
+        // Shrines & world interactables moved to PassiveRadarService + WorldActivationTask.
 
         private WaveAction? TryGetBossArenaTransitionAction(BotContext ctx, Vector2 playerPos)
         {
@@ -2722,6 +3724,111 @@ namespace AutoExile.Modes.WaveFarm
             switch (action.Type)
             {
                 case WaveActionType.Explore:
+                    // Hold outside freshly opened Strongbox ambush radius (48g for 4.5s) so Explore
+                    // never walks back into spawning Ice Nova / Detonate Dead / Pale Blackguard packs!
+                    if (_passiveRadar.OpeningStrongboxes.Count > 0)
+                    {
+                        var nowBox = DateTime.Now;
+                        foreach (var kv in _passiveRadar.OpeningStrongboxes)
+                        {
+                            if ((nowBox - kv.Value.StartedAt).TotalSeconds < 4.5 &&
+                                Vector2.Distance(action.TargetGridPos, kv.Value.Pos) < 48f &&
+                                Vector2.Distance(playerPos, kv.Value.Pos) < 62f)
+                            {
+                                if (ctx.Navigation.IsNavigating)
+                                    ctx.Navigation.Stop(gc);
+                                BotInput.StopMovement();
+                                Status = "Holding safe range from opening Strongbox";
+                                return false;
+                            }
+                        }
+                    }
+
+                    // Ranged survival brake: hard-brake Explore when a live hostile closes inside 46g,
+                    // a real pack (4+ mobs) is within 56g, or an ambush emerges inside 30g — keeps archer
+                    // safely at bow range (especially approaching Shrine packs!) without stalling on 1 distant mob.
+                    if (ctx.Combat.Profile.Positioning == CombatPositioning.Ranged &&
+                        (_lastSafety.NearestLiveMobDist <= 66f ||
+                         (_lastSafety.LiveHostileCount >= 3 && _lastSafety.NearestLiveMobDist <= 74f) ||
+                         (ctx.Combat.NearestDormantPos.HasValue &&
+                          Vector2.Distance(playerPos, ctx.Combat.NearestDormantPos.Value) <= 36f)))
+                    {
+                        if (ctx.Navigation.IsNavigating)
+                            ctx.Navigation.Stop(gc);
+
+                        // Emergency close-range evade inside Explore: if mobs already breached <= 28g,
+                        // NEVER freeze via StopMovement() — pop flasks and blink/run straight away!
+                        if (_lastSafety.NearestLiveMobDist <= 28f && _lastSafety.NearestLiveMobPos != Vector2.Zero)
+                        {
+                            ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
+                            var away = playerPos - _lastSafety.NearestLiveMobPos;
+                            var awayDir = away.LengthSquared() > 0.5f ? Vector2.Normalize(away) : new Vector2(1f, 0f);
+                            var fleeTarget = playerPos + awayDir * 34f;
+                            var pfExplore = gc.IngameState?.Data?.RawFramePathfindingData;
+                            if (pfExplore != null && pfExplore.Length > 0 && pfExplore[0].Length > 0)
+                            {
+                                var opt = new TacticalSafety.EvalOptions
+                                {
+                                    PlayerPos = playerPos,
+                                    PreferredDir = awayDir,
+                                    HazardCenter = _lastSafety.NearestLiveMobPos,
+                                    MobAvoidanceWeight = 1.8f,
+                                    HazardWeight = 2.8f,
+                                    RequireWalkLos = true,
+                                    MinWalkCell = 2,
+                                    ExtraPenalty = spot => EvaluateRangedLandingPenalty(ctx, spot),
+                                };
+                                var safeSpot = TacticalSafety.FindSafestSpot(
+                                    pfExplore, ctx.Threat, ctx.Threat.NearbyMobPositions, 34f, in opt);
+                                if (safeSpot.HasValue)
+                                    fleeTarget = safeSpot.Value;
+                            }
+
+                            bool blinked = false;
+                            foreach (var ms in ctx.Navigation.MovementSkills)
+                            {
+                                if (!SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false)) continue;
+                                if (SafeSkillHelper.IsOnCooldown(ms.ActorSkill)) continue;
+                                if (!SafeSkillHelper.IsInstant(ms.ActorSkill)) continue;
+                                var wr = gc.Window.GetWindowRectangle();
+                                var scr = NavigationSystem.ClampWalkScreenPoint(
+                                    Pathfinding.GridToScreen(gc, fleeTarget), wr.Width, wr.Height);
+                                if (BotInput.ForceCursorPressKey(new Vector2(wr.X + scr.X, wr.Y + scr.Y), ms.Key, instantSkill: true))
+                                {
+                                    ms.LastUsedAt = DateTime.Now;
+                                    _closeKiteShootUntil = DateTime.Now.AddMilliseconds(550);
+                                    blinked = true;
+                                    break;
+                                }
+                            }
+                            if (!blinked)
+                                ctx.Navigation.MoveToward(gc, fleeTarget);
+
+                            _forceReEval = true;
+                            Status = $"Explore close-evade ({_lastSafety.NearestLiveMobDist:F0}g)";
+                            return false;
+                        }
+
+                        bool isRangedExplore = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
+                        if (!isRangedExplore || _lastSafety.NearestLiveMobDist > 54f)
+                            BotInput.StopMovement();
+                        ctx.Combat.InvalidateThreatScan();
+                        ctx.Combat.SuppressTargetedSkills = false;
+                        ctx.Combat.SuppressPositioning = false;
+                        ctx.Combat.Tick(ctx);
+                        if (ctx.Combat.WantsToMove && ctx.Combat.MoveTargetGrid != Vector2.Zero && !BotInput.IsCursorLocked)
+                            ctx.Navigation.MoveToward(gc, ctx.Combat.MoveTargetGrid);
+                        else if (isRangedExplore && _lastSafety.NearestLiveMobDist <= 54f && !BotInput.IsCursorLocked)
+                        {
+                            var awayDir = playerPos - _lastSafety.NearestLiveMobPos;
+                            if (awayDir.LengthSquared() > 0.5f)
+                                ctx.Navigation.MoveToward(gc, playerPos + Vector2.Normalize(awayDir) * 30f);
+                        }
+                        _forceReEval = true;
+                        Status = "Braking Explore — firing at spotted hostiles";
+                        return false;
+                    }
+
                     // Navigate to exploration target — only repath if target changed significantly
                     // AND enough time has passed. Frequent repaths cause movement key spam
                     // (stop+start each time) which can trigger anti-cheat disconnects.
@@ -2743,12 +3850,108 @@ namespace AutoExile.Modes.WaveFarm
                             ctx.Perf.RecordFailure("explore", "no path");
                             ctx.Log($"[Wave] Explore target unreachable ({action.TargetGridPos.X:F0},{action.TargetGridPos.Y:F0}) — {_failedExploreTargets.Count} failed targets");
 
+                            // Global non-resettable unreachable-loop guard (fixes 58-min Run 936 stall).
+                            var nowUnreach = DateTime.Now;
+                            if (_exploreGlobalUnreachableSince == DateTime.MinValue)
+                            {
+                                _exploreGlobalUnreachableSince = nowUnreach;
+                                _exploreUnreachableAnchor = playerPos;
+                            }
+                            else if (Vector2.Distance(playerPos, _exploreUnreachableAnchor) > 35f)
+                            {
+                                _exploreUnreachableAnchor = playerPos;
+                                _exploreUnreachableStreak = 0;
+                                _exploreGlobalUnreachableSince = nowUnreach;
+                            }
+                            _exploreUnreachableStreak++;
+                            double unreachSec = (nowUnreach - _exploreGlobalUnreachableSince).TotalSeconds;
+                            if (_exploreUnreachableStreak >= 20 || unreachSec >= 90.0)
+                            {
+                                ctx.Navigation.Stop(gc);
+                                ctx.Log($"[Wave] Global Explore unreachable stall (streak={_exploreUnreachableStreak}, elapsed={unreachSec:F0}s, cov={ctx.Exploration.ActiveBlobCoverage:P0}) — exiting map cleanly");
+                                _exploreUnreachableStreak = 0;
+                                _exploreGlobalUnreachableSince = DateTime.MinValue;
+                                Status = $"Explore unreachable stall ({ctx.Exploration.ActiveBlobCoverage:P0}) — exiting map";
+                                return true;
+                            }
+
                             // Immediate fallback: try standard exploration (terrain-based, always reachable)
                             var fallback = ctx.Exploration.GetNextExplorationTarget(playerPos);
                             if (fallback.HasValue)
                                 ctx.Navigation.NavigateTo(gc, fallback.Value);
                         }
+                        else if (_exploreUnreachableStreak > 0 &&
+                                 Vector2.Distance(playerPos, _exploreUnreachableAnchor) > 35f)
+                        {
+                            _exploreUnreachableStreak = 0;
+                            _exploreGlobalUnreachableSince = DateTime.MinValue;
+                        }
                     }
+                    // Safety watchdog: if we make zero progress toward the same Explore target for 22s
+                    // of ACTUAL Explore time (ignoring time spent in Combat, Looting, Mechanics, Shrines, or Dodge),
+                    // blacklist it so remembered unreachable mechanics never stall forever.
+                    var nowWatch = DateTime.Now;
+                    float distToExploreTarget = Vector2.Distance(playerPos, action.TargetGridPos);
+                    bool resumedAfterOtherTask = _exploreWatchLastTick != DateTime.MinValue &&
+                                                 (nowWatch - _exploreWatchLastTick).TotalSeconds > 1.5;
+                    bool recentlyDodged = (nowWatch - _lastDodgeTime).TotalSeconds < 3.0;
+                    _exploreWatchLastTick = nowWatch;
+
+                    if (Vector2.Distance(_exploreWatchTarget, action.TargetGridPos) > 25f || resumedAfterOtherTask)
+                    {
+                        _exploreWatchTarget = action.TargetGridPos;
+                        _exploreWatchBestDist = distToExploreTarget;
+                        _exploreWatchProgressAt = nowWatch;
+                    }
+                    else if (distToExploreTarget < _exploreWatchBestDist - 6f || ctx.Combat.InCombat || recentlyDodged)
+                    {
+                        if (distToExploreTarget < _exploreWatchBestDist)
+                            _exploreWatchBestDist = distToExploreTarget;
+                        _exploreWatchProgressAt = nowWatch;
+                    }
+                    else if ((nowWatch - _exploreWatchProgressAt).TotalSeconds > 22.0)
+                    {
+                        AddFailedExploreTarget(action.TargetGridPos);
+                        ctx.Navigation.Stop(gc);
+                        _exploreWatchTarget = Vector2.Zero;
+                        _exploreWatchBestDist = float.MaxValue;
+                        _exploreWatchProgressAt = nowWatch;
+                        _forceReEval = true;
+                        ctx.Log($"[Wave] Explore target stalled >22s ({action.TargetGridPos.X:F0},{action.TargetGridPos.Y:F0}, dist={distToExploreTarget:F0}g) — skipping target");
+                        return false;
+                    }
+
+                    // Hard player-position stationary watchdog: catches ClearPlan global stall /
+                    // oscillating zero-waypoint Explore targets where TargetGridPos shifts every tick
+                    // while the character stands completely still (e.g. 10-min stall at cov=70%).
+                    if (_explorePlayerMovedAt == DateTime.MinValue || resumedAfterOtherTask ||
+                        ctx.Combat.InCombat || recentlyDodged ||
+                        Vector2.Distance(playerPos, _exploreLastPlayerPos) > 8f)
+                    {
+                        _exploreLastPlayerPos = playerPos;
+                        _explorePlayerMovedAt = nowWatch;
+                    }
+                    else
+                    {
+                        double stationarySec = (nowWatch - _explorePlayerMovedAt).TotalSeconds;
+                        if (stationarySec > 45.0)
+                        {
+                            ctx.Navigation.Stop(gc);
+                            _explorePlayerMovedAt = nowWatch;
+                            ctx.Log($"[Wave] Explore hard-stall ({stationarySec:F0}s stationary at cov={ctx.Exploration.ActiveBlobCoverage:P0}) — exiting map cleanly");
+                            Status = $"Explore stalled ({ctx.Exploration.ActiveBlobCoverage:P0}) — exiting map";
+                            return true;
+                        }
+                        if (stationarySec > 20.0 && !ctx.Navigation.IsNavigating)
+                        {
+                            AddFailedExploreTarget(action.TargetGridPos);
+                            var fallback = ctx.Exploration.GetNextExplorationTarget(playerPos);
+                            if (fallback.HasValue)
+                                ctx.Navigation.NavigateTo(gc, fallback.Value);
+                            _forceReEval = true;
+                        }
+                    }
+
                     ctx.Navigation.Tick(gc);
                     if (!Status.StartsWith("[AtlasRush]", StringComparison.Ordinal))
                         Status = AtlasBossRush
@@ -2757,33 +3960,7 @@ namespace AutoExile.Modes.WaveFarm
                     return false;
 
                 case WaveActionType.PickupLoot:
-                    // Navigate toward item, then InteractionSystem picks it up (or walks over Gold)
-                    var candidate = FindCandidate(ctx.Loot, action.TargetEntityId);
-                    var lootEntity = FindEntity(ctx, action.TargetEntityId) ?? candidate?.Entity;
-                    if (lootEntity != null && lootEntity.IsValid)
-                    {
-                        if (candidate?.IsGold == true)
-                        {
-                            ctx.Interaction.PickupGold(lootEntity, ctx.Navigation);
-                            _pendingGoldEntityId = lootEntity.Id;
-                            Status = $"Collecting: {candidate.ItemName}";
-                        }
-                        else
-                        {
-                            _lootFilter.RecordAttempt();
-                            ctx.Interaction.PickupGroundItem(lootEntity, ctx.Navigation,
-                                requireProximity: lootEntity.DistancePlayer > ctx.Interaction.InteractRadius);
-                            if (candidate != null)
-                                _lootTracker.SetPending(candidate.Entity.Id, candidate.ItemName, candidate.ChaosValue);
-                            Status = $"Picking up: {candidate?.ItemName ?? "item"}";
-                        }
-                    }
-                    else
-                    {
-                        // Entity missing from world after zone re-entry — mark failed so PickupLoot never stalls forever
-                        ctx.Loot.MarkFailed(action.TargetEntityId, "entity missing in world");
-                        Status = "Skipping missing loot entity";
-                    }
+                    _lootPickup.TryStartPickupById(ctx, action.TargetEntityId, "PickupLoot", _lastSafety);
                     return false;
 
                 case WaveActionType.Interact:
@@ -2800,9 +3977,9 @@ namespace AutoExile.Modes.WaveFarm
                     }
                     if (interactEntity != null)
                     {
+                        if (ctx.Navigation.IsNavigating)
+                            ctx.Navigation.Stop(gc);
                         ctx.Interaction.InteractWithEntity(interactEntity, ctx.Navigation);
-                        _pendingInteractableId = action.TargetEntityId;
-                        _interactableClickAttempts = 0;
                         Status = $"Interacting: {interactEntity.RenderName}";
                     }
                     return false;
@@ -2859,14 +4036,105 @@ namespace AutoExile.Modes.WaveFarm
             var gc = ctx.Game;
             var now = DateTime.Now;
 
-            // Continue brief walk-evade burst if a movement skill was on cooldown
+            // Continue brief walk-evade burst (Strongbox escape or cooldown dodge)
             if (now < _dodgeWalkUntil && _dodgeWalkTarget != Vector2.Zero)
             {
-                ctx.Navigation.MoveToward(gc, _dodgeWalkTarget);
-                Status = $"Dodging ({LastDodgeAction})";
-                Decision = "Dodge";
-                return true;
+                // Stop Strongbox retreat early only once safely >= 68g away from the box so Ice Nova /
+                // Lightning Storm / Detonate Dead and spawn packs never catch us walking back in!
+                if (_strongboxRetreatCenter != Vector2.Zero &&
+                    Vector2.Distance(playerPos, _strongboxRetreatCenter) >= 68f)
+                {
+                    _dodgeWalkUntil = DateTime.MinValue;
+                    _dodgeWalkTarget = Vector2.Zero;
+                    _strongboxRetreatCenter = Vector2.Zero;
+                    _strongboxBlinkAt = DateTime.MinValue;
+                }
+                else
+                {
+                    // Immediately shatter Strongbox Freeze or top up flasks during retreat!
+                    if (_strongboxRetreatCenter != Vector2.Zero &&
+                        (ctx.Threat.IsFrozen || ctx.Combat.EffectiveHpPercent < 0.85f))
+                    {
+                        ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
+                    }
+
+                    // Bulletproof Strongbox escape:
+                    // NEVER stand still spamming repeated blinks! Allow at most 1 quick retry (after 220ms)
+                    // if the initial Shift+Q blink didn't displace us yet, OR 1 W chain if already displaced.
+                    // On ALL other ticks, continuously sprint away so we never stall at 7g inside Ice Nova/DD!
+                    float distFromBox = _strongboxRetreatCenter != Vector2.Zero
+                        ? Vector2.Distance(playerPos, _strongboxRetreatCenter)
+                        : float.MaxValue;
+                    bool alreadyDisplaced = Vector2.Distance(playerPos, _strongboxBlinkFromPos) >= 12f;
+                    double msSinceTry = _strongboxBlinkLastTryAt == DateTime.MinValue
+                        ? 9999.0
+                        : (now - _strongboxBlinkLastTryAt).TotalMilliseconds;
+
+                    bool wantChainOrRetry =
+                        _strongboxRetreatCenter != Vector2.Zero &&
+                        _strongboxBlinkAt != DateTime.MinValue &&
+                        _strongboxBlinkRetryCount < 1 &&
+                        !BotInput.IsCursorLocked &&
+                        ((!alreadyDisplaced && msSinceTry >= 220 && distFromBox < 26f) ||
+                         (alreadyDisplaced && msSinceTry >= 220 && distFromBox < 26f));
+
+                    bool retryBlinkFired = false;
+                    if (wantChainOrRetry)
+                    {
+                        MovementSkillInfo? retrySkill = null;
+                        foreach (var ms in ctx.Navigation.MovementSkills)
+                        {
+                            if (SafeSkillHelper.IsOnCooldown(ms.ActorSkill)) continue;
+                            bool isDifferent = _strongboxLastBlinkKey != System.Windows.Forms.Keys.None && ms.Key != _strongboxLastBlinkKey;
+                            if (alreadyDisplaced && isDifferent) { retrySkill = ms; break; }
+                            if (!alreadyDisplaced && SafeSkillHelper.IsInstant(ms.ActorSkill)) { retrySkill = ms; break; }
+                            if (!alreadyDisplaced) retrySkill ??= ms;
+                        }
+
+                        if (retrySkill != null)
+                        {
+                            _strongboxBlinkRetryCount++;
+                            _strongboxBlinkLastTryAt = now;
+                            bool retryInstant = SafeSkillHelper.IsInstant(retrySkill.ActorSkill);
+                            bool retryCanUse = SafeSkillHelper.CanBeUsed(retrySkill.ActorSkill, fallback: false);
+                            float retryCd = SafeSkillHelper.Cooldown(retrySkill.ActorSkill);
+                            var aimGrid = retryInstant ? _strongboxBlinkTarget : _dodgeWalkTarget;
+                            var retryWinRect = gc.Window.GetWindowRectangle();
+                            var rawRetryScr = Pathfinding.GridToScreen(gc, aimGrid);
+                            float rx = Math.Clamp(rawRetryScr.X, 80f, Math.Max(160f, retryWinRect.Width - 80f));
+                            float ry = Math.Clamp(rawRetryScr.Y, 80f, Math.Max(160f, retryWinRect.Height - 140f));
+                            var retryAbsPos = new Vector2(retryWinRect.X + rx, retryWinRect.Y + ry);
+                            if (BotInput.ForceCursorPressKey(retryAbsPos, retrySkill.Key, instantSkill: retryInstant, minHoldMs: 95))
+                            {
+                                retrySkill.LastUsedAt = now;
+                                _strongboxLastBlinkKey = retrySkill.Key;
+                                retryBlinkFired = true;
+                                var extendedUntil = now.AddMilliseconds(1600);
+                                if (extendedUntil > _dodgeWalkUntil)
+                                    _dodgeWalkUntil = extendedUntil;
+                                ctx.Log($"[WorldTask] Strongbox escape chain #{_strongboxBlinkRetryCount} {retrySkill.Key} (instant={retryInstant}, dist={distFromBox:F0}g, displaced={alreadyDisplaced}, pPos=({playerPos.X:F0},{playerPos.Y:F0}), frozen={ctx.Threat.IsFrozen}, canUse={retryCanUse}, cd={retryCd:F2}, scr=({rx:F0},{ry:F0}))!");
+                            }
+                        }
+                        else
+                        {
+                            // No skill off cooldown — stop retrying blinks and keep sprinting away!
+                            _strongboxBlinkRetryCount = 1;
+                        }
+                    }
+
+                    if (!retryBlinkFired && !BotInput.IsCursorLocked)
+                    {
+                        if (BotInput.NextActionAt > now)
+                            BotInput.NextActionAt = DateTime.MinValue;
+                        ctx.Navigation.MoveToward(gc, _dodgeWalkTarget);
+                    }
+                    Status = $"Dodging ({LastDodgeAction})";
+                    Decision = "Dodge";
+                    return true;
+                }
             }
+            _strongboxRetreatCenter = Vector2.Zero;
+            _strongboxBlinkAt = DateTime.MinValue;
 
             var threatSettings = ctx.Settings.Threat;
             if (!threatSettings.AutoDodge.Value || !ctx.Threat.DodgeUrgent)
@@ -2880,35 +4148,82 @@ namespace AutoExile.Modes.WaveFarm
             // stun immunity + life leech and causes avoidable deaths.
             var threatName = ctx.Threat.ThreatSkillName ?? "";
             bool isGenericProjectile = threatName.StartsWith("Projectile:", StringComparison.OrdinalIgnoreCase);
-            bool healthyHp = ctx.Combat.HpPercent >= 0.72f;
+            bool healthyHp = ctx.Combat.EffectiveHpPercent >= 0.72f;
 
-            // Pick best ready movement skill (MovementSkills is already sorted: instant Frostblink first)
+            // If Life Flask / leech keeps us healthy (ranged >= 72%, melee >= 88%) during mild HpDegen
+            // (e.g. Burning Ground maps), never interrupt combat or waste Frostblink (Q) on it.
+            float hpDegenSkipThreshold = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged ? 0.72f : 0.88f;
+            if (threatName.StartsWith("HpDegen", StringComparison.OrdinalIgnoreCase) &&
+                ctx.Combat.EffectiveHpPercent >= hpDegenSkipThreshold)
+                return false;
+
+            // Pick best ready movement skill (MovementSkills is already sorted: instant Frostblink first).
+            // Live-check CanBeUsed & IsOnCooldown (TryDodge runs in P0 BEFORE P5 Combat.RefreshSkillBar,
+            // so ms.IsReady can be stale from the previous tick!). Also if our last blink < 1.1s ago failed
+            // to displace the player (< 6g), skip blink and immediately walk-evade instead of freezing in place!
+            bool lastBlinkFailedToMove = (now - _lastBlinkDodgeAt).TotalSeconds < 1.1 &&
+                                         Vector2.Distance(playerPos, _lastBlinkDodgeFromPos) < 6f;
             MovementSkillInfo? blinkSkill = null;
-            foreach (var ms in ctx.Navigation.MovementSkills)
+            if (!lastBlinkFailedToMove)
             {
-                if (!ms.IsReady) continue;
-                if (ms.MinCastIntervalMs > 0 && (now - ms.LastUsedAt).TotalMilliseconds < ms.MinCastIntervalMs)
-                    continue;
-                blinkSkill = ms;
-                break;
+                foreach (var ms in ctx.Navigation.MovementSkills)
+                {
+                    if (!SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false)) continue;
+                    if (SafeSkillHelper.IsOnCooldown(ms.ActorSkill)) continue;
+                    double minGapMs = Math.Max(ms.MinCastIntervalMs, SafeSkillHelper.Cooldown(ms.ActorSkill) > 0.2f ? 350.0 : 0.0);
+                    if (minGapMs > 0 && (now - ms.LastUsedAt).TotalMilliseconds < minGapMs)
+                        continue;
+                    blinkSkill = ms;
+                    break;
+                }
             }
 
-            bool blinkIsInstant = blinkSkill?.ActorSkill?.IsInstant ?? false;
-            if (isGenericProjectile && healthyHp)
+            bool isRangedDodge = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
+            bool blinkIsInstant = SafeSkillHelper.IsInstant(blinkSkill?.ActorSkill);
+            float preThreatDist = ctx.Threat.ThreatDestination != Vector2.Zero
+                ? Vector2.Distance(playerPos, ctx.Threat.ThreatDestination)
+                : 0f;
+            bool isMinorVolleyOrCharge =
+                threatName.StartsWith("Volley:1x", StringComparison.OrdinalIgnoreCase) ||
+                threatName.StartsWith("Volley:2x", StringComparison.OrdinalIgnoreCase) ||
+                threatName.StartsWith("Charge:1x", StringComparison.OrdinalIgnoreCase);
+
+            // Don't waste Frostblink (Q) or stop shooting at high HP for stray projectiles or 1-2 mob volleys/charges —
+            // melt them in 1 bow shot and keep Q 100% READY for lethal Slams, Volatiles, Strongboxes, and HP spikes!
+            if (isRangedDodge && ctx.Combat.EffectiveHpPercent >= 0.88f &&
+                (isGenericProjectile || (isMinorVolleyOrCharge && (preThreatDist == 0f || preThreatDist >= 22f))))
+                return false;
+            if (isGenericProjectile && healthyHp && !isRangedDodge)
             {
-                // While channeling Cyclone at healthy HP, ignore trash projectiles completely (keep leeching)
+                // While channeling Cyclone (melee) at healthy HP, ignore trash projectiles completely (keep leeching)
                 if (ctx.Combat.IsChanneling)
                     return false;
                 // Even out of channel, never freeze in mid-air with slow non-instant Leap Slam for a trash projectile at >=72% HP
                 if (!blinkIsInstant)
                     return false;
             }
+            // Tanky melee/aggressive builds (e.g. Mamba Pathfinder with Petrified Blood + Master Surgeon):
+            // at high HP (>=85%), don't cancel DPS / flask-charge generation to W/Q-spam away from basic
+            // Boss:Melee, non-heavy Mob: trash casts (Taunt, Spark, WarlordsMark, BurningArrow), or 1x minor
+            // charge/volley. Still ALWAYS dodge Boss/Rare/MobHeavy Slams, Volatiles (HarvestRedStationaryVolatileDaemon),
+            // ManaDonutDaemon, HpSpike, HpDegen, multi-mob charge swarms, and anything while below 85% HP!
+            if (!isRangedDodge && ctx.Combat.EffectiveHpPercent >= 0.85f &&
+                (threatName.Equals("Boss:Melee", StringComparison.OrdinalIgnoreCase) ||
+                 threatName.StartsWith("Mob:", StringComparison.OrdinalIgnoreCase) ||
+                 threatName.Contains("MonsterBurningArrow", StringComparison.OrdinalIgnoreCase) ||
+                 threatName.Contains("Taunt", StringComparison.OrdinalIgnoreCase) ||
+                 threatName.Contains("WarlordsMark", StringComparison.OrdinalIgnoreCase) ||
+                 threatName.Contains("MonsterSpark", StringComparison.OrdinalIgnoreCase) ||
+                 isMinorVolleyOrCharge))
+            {
+                return false;
+            }
 
             // Immediately interrupt looting or world interaction so we never stand in an explosion clicking loot
             if (ctx.Interaction.IsBusy)
                 ctx.Interaction.Cancel(gc);
-            _pendingGoldEntityId = 0;
-            _pendingInteractableId = 0;
+            _lootPickup.ClearPendingState();
+            _worldActivation.ClearPendingId();
             ctx.Navigation.Stop(gc);
 
             var dodgeDir = ctx.Threat.DodgeDirection;
@@ -2919,6 +4234,33 @@ namespace AutoExile.Modes.WaveFarm
 
             float dodgeDist = Math.Max(18f, threatSettings.DodgeDistance.Value);
             var dodgeTarget = playerPos + dodgeDir * dodgeDist;
+
+            // Unified TacticalSafety evaluation: checks walkability, ground hazard zones, incoming attack
+            // perpendicularity (for Volley/Charge), AND ALL alive hostile mobs within 85g so emergency
+            // Frostblink (Q) NEVER jumps straight into a melee pack (e.g. Grotesque Maw @ 4g)!
+            var pfDodge = gc.IngameState?.Data?.RawFramePathfindingData;
+            if (pfDodge != null && pfDodge.Length > 0 && pfDodge[0].Length > 0)
+            {
+                bool isLinearThreat = threatName.StartsWith("Volley:", StringComparison.OrdinalIgnoreCase) ||
+                                      threatName.StartsWith("Charge:", StringComparison.OrdinalIgnoreCase);
+                var dodgeOpt = new TacticalSafety.EvalOptions
+                {
+                    PlayerPos = playerPos,
+                    PreferredDir = dodgeDir,
+                    HazardCenter = ctx.Threat.ThreatDestination != Vector2.Zero ? ctx.Threat.ThreatDestination : playerPos,
+                    PreferPerpendicular = isLinearThreat,
+                    MobAvoidanceWeight = isRangedDodge ? 1.65f : 0.75f,
+                    HazardWeight = 2.8f,
+                    RequireWalkLos = true,
+                    MinWalkCell = 2,
+                    ExtraPenalty = isRangedDodge ? (spot => EvaluateRangedLandingPenalty(ctx, spot)) : null,
+                };
+                var safeDodge = TacticalSafety.FindSafestSpot(
+                    pfDodge, ctx.Threat, ctx.Threat.NearbyMobPositions, dodgeDist, in dodgeOpt);
+                if (safeDodge.HasValue)
+                    dodgeTarget = safeDodge.Value;
+            }
+
             var windowRect = gc.Window.GetWindowRectangle();
             var screenPos = Pathfinding.GridToScreen(gc, dodgeTarget);
 
@@ -2927,34 +4269,85 @@ namespace AutoExile.Modes.WaveFarm
             float clampedY = Math.Clamp(screenPos.Y, 80f, Math.Max(160f, windowRect.Height - 140f));
             var absPos = new Vector2(windowRect.X + clampedX, windowRect.Y + clampedY);
 
-            int hpPct = (int)(ctx.Combat.HpPercent * 100f);
+            int hpPct = (int)(ctx.Combat.EffectiveHpPercent * 100f);
             float threatDist = ctx.Threat.ThreatDestination != Vector2.Zero
                 ? Vector2.Distance(playerPos, ctx.Threat.ThreatDestination)
                 : 0f;
 
-            if (blinkSkill != null)
+            // Smart Frostblink (Q) budget for Ranged builds:
+            // - NEVER use slow non-instant BlinkArrow (W) in emergency TryDodge.
+            // - For Burning Ground (GroundDebuff) while HP is healthy (>= 78%), step out via fast walk
+            //   so instant Frostblink (Q) stays 100% READY for lethal Volleys, Charges, Volatiles, and HpSpikes!
+            bool isGroundHazard = threatName.StartsWith("Hazard:", StringComparison.OrdinalIgnoreCase);
+            bool isLethalBurstHazard = isGroundHazard && (
+                threatName.Contains("Volatile", StringComparison.OrdinalIgnoreCase) ||
+                threatName.Contains("Bearer", StringComparison.OrdinalIgnoreCase) ||
+                threatName.Contains("Meteor", StringComparison.OrdinalIgnoreCase) ||
+                threatName.Contains("DetonateDead", StringComparison.OrdinalIgnoreCase) ||
+                threatName.Contains("ChestDaemon", StringComparison.OrdinalIgnoreCase));
+            bool isGroundDebuffHighHp = threatName.StartsWith("GroundDebuff:", StringComparison.OrdinalIgnoreCase) &&
+                                        ctx.Combat.EffectiveHpPercent >= 0.88f;
+            bool allowBlinkSkill = blinkSkill != null &&
+                                   !isGroundDebuffHighHp &&
+                                   (blinkIsInstant || (!isRangedDodge && (isLethalBurstHazard || !isGroundHazard || !healthyHp || threatDist < 10f)));
+
+            if (allowBlinkSkill && blinkSkill != null)
             {
                 bool isInstant = blinkIsInstant;
-                if (!isInstant)
+                // Always release held ranged attack (R) before blinking so PoE never leaves it in a
+                // phantom-held state after teleporting; only Cyclone (melee) preserves channel across instant blink.
+                if (!isInstant || isRangedDodge)
                     ctx.Combat.ForceReleaseChannel();
+
+                if (threatName.StartsWith("HpSpike", StringComparison.OrdinalIgnoreCase) ||
+                    threatName.StartsWith("HpDegen", StringComparison.OrdinalIgnoreCase) ||
+                    ctx.Combat.EffectiveHpPercent < 0.72f)
+                {
+                    ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
+                }
 
                 if (BotInput.ForceCursorPressKey(absPos, blinkSkill.Key, instantSkill: isInstant))
                 {
+                    ctx.Threat.ConsumeDodge();
                     _lastDodgeTime = now;
+                    _lastBlinkDodgeAt = now;
+                    _lastBlinkDodgeFromPos = playerPos;
                     blinkSkill.LastUsedAt = now;
+                    if (SafeSkillHelper.Cooldown(blinkSkill.ActorSkill) > 0.2f)
+                        blinkSkill.IsReady = false;
                     LastDodgeAction = $"{blinkSkill.Key} vs {ctx.Threat.ThreatSkillName}";
                     Status = $"DODGE! {LastDodgeAction}";
                     Decision = "Dodge";
-                    ctx.Log($"[Wave] DODGE! {ctx.Threat.ThreatSkillName} via {blinkSkill.Key} (instant={isInstant}, hp={hpPct}%, dist={threatDist:F0}g)");
+                    var daemonPath = (ctx.Threat.ThreatSkillName ?? "").Contains("Daemon", StringComparison.OrdinalIgnoreCase)
+                    ? $" path={ctx.Threat.ThreatSource?.Path ?? "?"}"
+                    : "";
+                ctx.Log($"[Wave] DODGE! {ctx.Threat.ThreatSkillName} via {blinkSkill.Key} (instant={isInstant}, hp={hpPct}%, dist={threatDist:F0}g){daemonPath}");
                     return true;
                 }
             }
 
-            // Fallback: movement skill on cooldown — immediately sprint out of danger zone
+            // For Ranged bow builds when instant Q is on cooldown:
+            // NEVER freeze the archer in a zero-DPS/zero-leech walk-dodge for HpSpike, HpDegen,
+            // Volley, Charge, Projectiles, or generic unknown 'Hazard:Daemon' while melee mobs are on us!
+            bool isGenericUnknownDaemon = threatName.Equals("Hazard:Daemon", StringComparison.OrdinalIgnoreCase);
+            bool isAreaGroundSlamOrHazard =
+                (isGroundHazard && (!isGenericUnknownDaemon || !_lastSafety.HasMeleeAmbush)) ||
+                threatName.StartsWith("Boss:", StringComparison.OrdinalIgnoreCase);
+            if (isRangedDodge && !isAreaGroundSlamOrHazard)
+            {
+                ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
+                ctx.Threat.ConsumeDodge();
+                _lastDodgeTime = now;
+                return false;
+            }
+
+            // Fallback: movement skill on cooldown — brief sprint out of ground hazard / boss slam
+            ctx.Threat.ConsumeDodge();
+            ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
             ctx.Combat.ForceReleaseChannel();
             ctx.Navigation.MoveToward(gc, dodgeTarget);
             _dodgeWalkTarget = dodgeTarget;
-            _dodgeWalkUntil = now.AddMilliseconds(380);
+            _dodgeWalkUntil = now.AddMilliseconds(isRangedDodge ? 240 : 450);
             _lastDodgeTime = now;
             LastDodgeAction = $"walk vs {ctx.Threat.ThreatSkillName}";
             Status = $"DODGE! {LastDodgeAction}";
@@ -2963,38 +4356,165 @@ namespace AutoExile.Modes.WaveFarm
             return true;
         }
 
+        /// <summary>
+        /// Penalizes ranged blink/kite landings in unrevealed fog-of-war or inside unclaimed Shrine guard packs
+        /// so emergency Frostblink (Q) and kite steps always stay on already-cleared terrain.
+        /// </summary>
+        private float EvaluateRangedLandingPenalty(BotContext ctx, Vector2 spot)
+        {
+            float penalty = 0f;
+            if (!ctx.Exploration.IsRevealed(spot))
+                penalty += 180f;
+            foreach (var shr in _passiveRadar.RememberedShrines.Values)
+            {
+                if (Vector2.DistanceSquared(spot, shr) < 55f * 55f)
+                {
+                    penalty += 85f;
+                    break;
+                }
+            }
+            return penalty;
+        }
+
+        /// <summary>
+        /// Immediately blinks and sprints away from a freshly clicked Strongbox so Ice Nova,
+        /// Detonate Dead, Corpse Explosion, and spawn ambushes never kill the character on open.
+        /// </summary>
+        private void TriggerStrongboxRetreat(BotContext ctx, Vector2 boxPos)
+        {
+            var gc = ctx.Game;
+            if (gc?.Player == null) return;
+
+            var now = DateTime.Now;
+            var playerPos = gc.Player.GridPosNum;
+            var away = playerPos - boxPos;
+            var retreatDir = away.LengthSquared() > 1f
+                ? Vector2.Normalize(away)
+                : new Vector2(1f, 0f);
+
+            const float blinkDist = 24f; // Strictly inside Frostblink's range AND safely centered on-screen!
+            const float retreatDist = 64f;
+            var blinkTarget = playerPos + retreatDir * blinkDist;
+            var retreatTarget = boxPos + retreatDir * retreatDist;
+
+            // Keep a 5.5s hazard zone around the opened Strongbox so Augury, RangedKite, and Loot
+            // never walk back into Ice Nova / Detonate Dead / ChestDaemon while it's still armed!
+            ctx.Threat.AddExternalHazardZone(boxPos, 52f, 5.5);
+
+            var pf = gc.IngameState?.Data?.RawFramePathfindingData;
+            if (pf != null && pf.Length > 0 && pf[0].Length > 0)
+            {
+                var opt = new TacticalSafety.EvalOptions
+                {
+                    PlayerPos = playerPos,
+                    PreferredDir = retreatDir,
+                    HazardCenter = boxPos,
+                    PreferPerpendicular = false,
+                    MobAvoidanceWeight = 1.6f,
+                    HazardWeight = 3.2f,
+                    RequireWalkLos = true,
+                    MinWalkCell = 2,
+                };
+                var safeBlink = TacticalSafety.FindSafestSpot(
+                    pf, ctx.Threat, ctx.Threat.NearbyMobPositions, blinkDist, in opt);
+                if (safeBlink.HasValue)
+                    blinkTarget = safeBlink.Value;
+                var safeSpot = TacticalSafety.FindSafestSpot(
+                    pf, ctx.Threat, ctx.Threat.NearbyMobPositions, retreatDist, in opt);
+                if (safeSpot.HasValue)
+                    retreatTarget = safeSpot.Value;
+            }
+            // Snap blink & retreat targets to verified walkable blob terrain so Q never fires into a wall/rock
+            blinkTarget = ctx.Exploration.SnapToActiveBlob(blinkTarget, 14f) ?? blinkTarget;
+            retreatTarget = ctx.Exploration.SnapToActiveBlob(retreatTarget, 18f) ?? retreatTarget;
+
+            ctx.Combat.ForceReleaseChannel();
+            if (ctx.Navigation.IsNavigating)
+                ctx.Navigation.Stop(gc);
+
+            // Only cancel pending inputs if cursor lock is still held by an unfinished click;
+            // avoids spawning an async SendLeftUp race when the chest click already finished.
+            if (BotInput.IsCursorLocked)
+                BotInput.CancelPendingInputs();
+            if (BotInput.NextActionAt > now)
+                BotInput.NextActionAt = DateTime.MinValue;
+
+            bool blinked = false;
+            MovementSkillInfo? chosenEscapeSkill = null;
+            MovementSkillInfo? fallbackEscapeSkill = null;
+            foreach (var ms in ctx.Navigation.MovementSkills)
+            {
+                if (SafeSkillHelper.IsOnCooldown(ms.ActorSkill)) continue;
+                if (SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false))
+                {
+                    if (SafeSkillHelper.IsInstant(ms.ActorSkill)) { chosenEscapeSkill = ms; break; }
+                    chosenEscapeSkill ??= ms;
+                }
+                else
+                {
+                    if (SafeSkillHelper.IsInstant(ms.ActorSkill)) fallbackEscapeSkill ??= ms;
+                    else fallbackEscapeSkill ??= ms;
+                }
+            }
+            // During PoE's Strongbox click stutter frame, CanBeUsed can transiently read false —
+            // still press our non-cooldown escape skill so we never leave Q/W unused on open!
+            chosenEscapeSkill ??= fallbackEscapeSkill;
+
+            // Tick flasks BEFORE blink (freeze cure + defensive utility + life) so Strongbox
+            // "Freezes you when activated" is shattered before Q fires!
+            ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
+
+            bool diagCanUse = false;
+            float diagCd = -1f;
+            float diagCx = 0f, diagCy = 0f;
+            if (chosenEscapeSkill != null)
+            {
+                bool escapeInstant = SafeSkillHelper.IsInstant(chosenEscapeSkill.ActorSkill);
+                diagCanUse = SafeSkillHelper.CanBeUsed(chosenEscapeSkill.ActorSkill, fallback: false);
+                diagCd = SafeSkillHelper.Cooldown(chosenEscapeSkill.ActorSkill);
+                var aimGrid = escapeInstant ? blinkTarget : retreatTarget;
+                var winRect = gc.Window.GetWindowRectangle();
+                var rawScreenPos = Pathfinding.GridToScreen(gc, aimGrid);
+                diagCx = Math.Clamp(rawScreenPos.X, 80f, Math.Max(160f, winRect.Width - 80f));
+                diagCy = Math.Clamp(rawScreenPos.Y, 80f, Math.Max(160f, winRect.Height - 140f));
+                var absPos = new Vector2(winRect.X + diagCx, winRect.Y + diagCy);
+
+                if (BotInput.ForceCursorPressKey(absPos, chosenEscapeSkill.Key, instantSkill: escapeInstant, minHoldMs: 115))
+                {
+                    chosenEscapeSkill.LastUsedAt = now;
+                    if (diagCd > 0.2f)
+                        chosenEscapeSkill.IsReady = false;
+                    blinked = true;
+                }
+            }
+
+            // ONLY start walk-retreat immediately if blink did NOT fire; when blink fired, let the async
+            // settle + keydown complete untouched, and TryDodge will immediately chain Q/sprint!
+            if (!blinked)
+                ctx.Navigation.MoveToward(gc, retreatTarget);
+
+            _strongboxRetreatCenter = boxPos;
+            _strongboxBlinkFromPos = playerPos;
+            _strongboxBlinkTarget = blinkTarget;
+            // ALWAYS arm _strongboxBlinkAt so TryDodge retries/chains Q even if initial blink=False!
+            _strongboxBlinkAt = now;
+            _strongboxBlinkLastTryAt = blinked ? now : DateTime.MinValue;
+            _strongboxBlinkRetryCount = 0;
+            _strongboxLastBlinkKey = blinked && chosenEscapeSkill != null ? chosenEscapeSkill.Key : System.Windows.Forms.Keys.None;
+            _dodgeWalkTarget = retreatTarget;
+            _dodgeWalkUntil = now.AddMilliseconds(blinked ? 2500 : 2800);
+            _lastDodgeTime = now;
+            LastDodgeAction = blinked ? "Strongbox blink+retreat" : "Strongbox sprint retreat";
+            Status = $"Strongbox opened — retreating!";
+            Decision = "StrongboxRetreat";
+            ctx.Log($"[WorldTask] Strongbox opened — instant retreat from ({boxPos.X:F0},{boxPos.Y:F0}) pPos=({playerPos.X:F0},{playerPos.Y:F0}) -> blink({blinkTarget.X:F0},{blinkTarget.Y:F0}) / walk({retreatTarget.X:F0},{retreatTarget.Y:F0}) (blink={blinked}, key={_strongboxLastBlinkKey}, frozen={ctx.Threat.IsFrozen}, canUse={diagCanUse}, cd={diagCd:F2}, scr=({diagCx:F0},{diagCy:F0}))");
+        }
+
         private static ExileCore.PoEMemory.MemoryObjects.Entity? FindEntity(
             BotContext ctx, long entityId)
         {
             // O(1) lookup via entity cache
             return ctx.Entities.Get(entityId);
-        }
-
-        /// <summary>True if LootSystem currently reports a visible candidate for the
-        /// given entity id. Used by the missed-loot pass to drop phantom entries
-        /// when the entity is supposedly cached-live but no label exists anywhere.</summary>
-        private static bool LootCandidateExists(BotContext ctx, long entityId)
-        {
-            foreach (var c in ctx.Loot.Candidates)
-                if (c.Entity.Id == entityId) return true;
-            return false;
-        }
-
-        private static LootCandidate? FindCandidate(LootSystem loot, long entityId)
-        {
-            foreach (var c in loot.Candidates)
-            {
-                if (c.Entity.Id == entityId) return c;
-            }
-            return null;
-        }
-
-        /// <summary>Remove expired or picked-up entries from missed loot memory.</summary>
-        private void PruneMissedLoot()
-        {
-            var now = DateTime.Now;
-            _missedLoot.RemoveAll(e =>
-                (now - e.FirstSeen).TotalSeconds > MissedLootMaxAge);
         }
 
         /// <summary>Check if a position is near any recently failed explore target.</summary>
@@ -3008,18 +4528,26 @@ namespace AutoExile.Modes.WaveFarm
             return false;
         }
 
-        /// <summary>Add a position to the failed explore targets list.</summary>
+        /// <summary>Add a position to the failed explore targets list, escalating expiry on repeated stalls.</summary>
         private void AddFailedExploreTarget(Vector2 pos)
         {
-            // Don't add duplicates
-            if (!IsFailedExploreTarget(pos))
+            for (int i = 0; i < _failedExploreTargets.Count; i++)
             {
-                _failedExploreTargets.Add(new FailedExploreTarget
+                if (Vector2.Distance(pos, _failedExploreTargets[i].GridPos) < FailedTargetRadius)
                 {
-                    GridPos = pos,
-                    FailedAt = DateTime.Now,
-                });
+                    var existing = _failedExploreTargets[i];
+                    existing.FailCount++;
+                    existing.FailedAt = DateTime.Now;
+                    _failedExploreTargets[i] = existing;
+                    return;
+                }
             }
+            _failedExploreTargets.Add(new FailedExploreTarget
+            {
+                GridPos = pos,
+                FailedAt = DateTime.Now,
+                FailCount = 1,
+            });
         }
 
         /// <summary>Remove expired failed explore targets.</summary>
@@ -3027,7 +4555,10 @@ namespace AutoExile.Modes.WaveFarm
         {
             var now = DateTime.Now;
             _failedExploreTargets.RemoveAll(f =>
-                (now - f.FailedAt).TotalSeconds > FailedTargetExpirySeconds);
+            {
+                float ttl = f.FailCount >= 2 ? 180f : FailedTargetExpirySeconds;
+                return (now - f.FailedAt).TotalSeconds > ttl;
+            });
         }
     }
 
@@ -3035,6 +4566,7 @@ namespace AutoExile.Modes.WaveFarm
     {
         public Vector2 GridPos;
         public DateTime FailedAt;
+        public int FailCount;
     }
 
     internal struct MissedLootEntry

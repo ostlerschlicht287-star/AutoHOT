@@ -122,7 +122,6 @@ namespace AutoExile.Modes
         // Door click tracking — blacklist doors that don't open after several attempts
         private readonly HashSet<long> _failedDoorIds = new();
         private readonly Dictionary<long, int> _doorClickAttempts = new();
-        private long _pendingDoorId;
         private DateTime _pendingDoorClickTime;
         private const int MaxDoorClickAttempts = 4;
         private const float DoorRetryDelayMs = 1500f; // wait between door click attempts
@@ -146,10 +145,6 @@ namespace AutoExile.Modes
         // Waypoint click tracking
         private bool _waypointClicked;
         private DateTime _waypointClickTime;
-
-        // Plaza portal click tracking (prevent re-clicking)
-        private bool _portalClicked;
-        private DateTime _portalClickTime;
 
         // Difficulty UI constants
         private const int DifficultyPanelIndex = 72;
@@ -202,7 +197,6 @@ namespace AutoExile.Modes
             _stuckCount = 0;
             _lastStuckRecoveries = 0;
             _fontClickAttempts = 0;
-            _portalClicked = false;
             _rejectedExitIds.Clear();
             _scoutTargetId = 0;
             _exitTakenFromZone = "";
@@ -394,14 +388,12 @@ namespace AutoExile.Modes
             _skippedClusters.Clear();
             _failedDoorIds.Clear();
             _doorClickAttempts.Clear();
-            _pendingDoorId = 0;
             _switchToDoorMap.Clear();
             _doorToSwitchMap.Clear();
             _triedSwitchesForDoor.Clear();
             _pendingSwitchClickId = 0;
             _pendingBlockingDoorId = 0;
             _doorStatesBeforeSwitch = null;
-            _entryPosition = null;
             _entryTransitionIds.Clear();
             _izaroRetreated = false;
             _izaroExitClicked = false;
@@ -426,6 +418,8 @@ namespace AutoExile.Modes
                 _exitTakenPosition = null;
                 _exitTakenExitCount = 0;
             }
+
+            _entryPosition = null;
 
             // Save exit memory if dirty
             SaveExitMemory();

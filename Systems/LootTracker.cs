@@ -27,7 +27,7 @@ namespace AutoExile.Systems
         public Action<string, double, int>? OnItemRecorded { get; set; }
 
         /// <summary>Optional callback fired when a map run is completed.</summary>
-        public Action? OnMapCompleted { get; set; }
+        public Action<int>? OnMapCompleted { get; set; }
 
         // Recent loot log (capped to prevent unbounded growth)
         private readonly List<LootRecord> _recentLoot = new();
@@ -36,6 +36,9 @@ namespace AutoExile.Systems
         // Entity ID dedup — prevents multi-counting when stale scan results
         // cause the same ground item to be "picked up" multiple times
         private readonly HashSet<long> _recordedEntityIds = new();
+        private readonly Dictionary<uint, HashSet<long>> _recordedByAreaHash = new();
+        private readonly Queue<uint> _recentAreaOrder = new();
+        private uint _currentAreaHash;
 
         public double TotalChaosValue => _totalChaosValue;
         public int TotalItemsLooted => _totalItemsLooted;
@@ -100,26 +103,66 @@ namespace AutoExile.Systems
             _mapsCompleted = 0;
             _recentLoot.Clear();
             _recordedEntityIds.Clear();
+            _recordedByAreaHash.Clear();
+            _recentAreaOrder.Clear();
+            _currentAreaHash = 0;
         }
 
         /// <summary>
-        /// Clear entity dedup set. Call on area change so new-zone entities aren't
-        /// blocked by stale IDs from a previous zone (entity IDs can be reused).
+        /// Track entity dedup set per AreaHash so dying and re-entering the same map instance
+        /// (Dunes -> Hideout -> Dunes) NEVER double-records items that were already picked up!
         /// </summary>
-        public void OnAreaChanged()
+        public void OnAreaChanged(uint areaHash = 0)
         {
+            if (areaHash == 0)
+            {
+                _recordedEntityIds.Clear();
+                _currentAreaHash = 0;
+                return;
+            }
+
+            if (_currentAreaHash != 0 && _currentAreaHash != areaHash)
+            {
+                if (!_recordedByAreaHash.TryGetValue(_currentAreaHash, out var saved))
+                {
+                    saved = new HashSet<long>();
+                    _recordedByAreaHash[_currentAreaHash] = saved;
+                    _recentAreaOrder.Enqueue(_currentAreaHash);
+                }
+                saved.UnionWith(_recordedEntityIds);
+                while (_recentAreaOrder.Count > 4)
+                    _recordedByAreaHash.Remove(_recentAreaOrder.Dequeue());
+            }
+
             _recordedEntityIds.Clear();
+            _currentAreaHash = areaHash;
+            if (_recordedByAreaHash.TryGetValue(areaHash, out var existing))
+                _recordedEntityIds.UnionWith(existing);
         }
 
         public bool IsActive => _sessionActive;
 
         /// <summary>
+        /// Fired when a map is abandoned (e.g. max deaths reached) so DataStore closes the run cleanly.
+        /// </summary>
+        public Action<int>? OnMapAbandoned { get; set; }
+
+        /// <summary>
         /// Record that a map was completed.
         /// </summary>
-        public void RecordMapComplete()
+        public void RecordMapComplete(int deaths = 0)
         {
+            if (_sessionStart == default) StartSession();
             _mapsCompleted++;
-            OnMapCompleted?.Invoke();
+            OnMapCompleted?.Invoke(deaths);
+        }
+
+        /// <summary>
+        /// Record that a map run was abandoned before completion.
+        /// </summary>
+        public void RecordMapAbandoned(int deaths)
+        {
+            OnMapAbandoned?.Invoke(deaths);
         }
 
         /// <summary>
@@ -131,6 +174,7 @@ namespace AutoExile.Systems
             // Deduplicate by entity ID
             if (itemEntity != null && !_recordedEntityIds.Add(itemEntity.Id))
                 return;
+            if (_sessionStart == default) StartSession();
 
             var chaosValue = 0.0;
             if (PriceService != null && PriceService.IsLoaded && itemEntity != null)
@@ -166,6 +210,7 @@ namespace AutoExile.Systems
             // ground item to go through the pickup→succeed→record cycle multiple times
             if (entityId != 0 && !_recordedEntityIds.Add(entityId))
                 return;
+            if (_sessionStart == default) StartSession();
 
             _totalChaosValue += chaosValue;
             _totalItemsLooted++;
@@ -190,68 +235,15 @@ namespace AutoExile.Systems
         {
             if (_sessionStart == default) return; // never started
 
-            var duration = SessionDuration;
-            var timeStr = duration.TotalHours >= 1
-                ? $"{(int)duration.TotalHours}h {duration.Minutes:D2}m"
-                : $"{duration.Minutes}m {duration.Seconds:D2}s";
-
             var lineH = 18f;
-            var y = position.Y;
             var x = position.X;
-
-            var headerColor = SharpDX.Color.Gold;
-            var textColor = SharpDX.Color.White;
-            var valueColor = SharpDX.Color.LimeGreen;
-
-            graphics.DrawText("Loot Tracker", new Vector2(x, y), headerColor);
-            y += lineH;
-
-            graphics.DrawText($"Session: {timeStr}", new Vector2(x, y), textColor);
-            y += lineH;
-
-            graphics.DrawText($"Maps: {_mapsCompleted}", new Vector2(x, y), textColor);
-            y += lineH;
-
-            graphics.DrawText($"Items: {_totalItemsLooted}", new Vector2(x, y), textColor);
-            y += lineH;
-
+            var y = position.Y;
             var chaosPerDiv = PriceService?.ChaosPerDivine ?? 0;
-            if (chaosPerDiv > 0)
-            {
-                var totalDiv = _totalChaosValue / chaosPerDiv;
-                var divPerHour = ChaosPerHour / chaosPerDiv;
-                graphics.DrawText($"Total: {totalDiv:F2} div", new Vector2(x, y), valueColor);
-                y += lineH;
-                graphics.DrawText($"Per Hour: {divPerHour:F2} div/h", new Vector2(x, y), valueColor);
-                y += lineH;
-            }
-            else
-            {
-                graphics.DrawText($"Total: {_totalChaosValue:F1}c", new Vector2(x, y), valueColor);
-                y += lineH;
-                graphics.DrawText($"Per Hour: {ChaosPerHour:F1}c/h", new Vector2(x, y), valueColor);
-                y += lineH;
-            }
+            var divPerHour = chaosPerDiv > 0 ? ChaosPerHour / chaosPerDiv : 0;
 
-            // Show last few pickups
-            if (_recentLoot.Count > 0)
-            {
-                y += 4f;
-                graphics.DrawText("Recent:", new Vector2(x, y), headerColor);
-                y += lineH;
-
-                var startIdx = Math.Max(0, _recentLoot.Count - 5);
-                for (int i = _recentLoot.Count - 1; i >= startIdx; i--)
-                {
-                    var record = _recentLoot[i];
-                    var valStr = record.ChaosValue > 0 ? $" ({record.ChaosValue:F1}c)" : "";
-                    var name = record.ItemName.Length > 30
-                        ? record.ItemName[..30] + "..."
-                        : record.ItemName;
-                    graphics.DrawText($"  {name}{valStr}", new Vector2(x, y), textColor);
-                    y += lineH;
-                }
-            }
+            graphics.DrawText($"{divPerHour:F2} div/h", new Vector2(x, y), SharpDX.Color.LimeGreen);
+            y += lineH;
+            graphics.DrawText($"{ChaosPerHour:F0} c/h", new Vector2(x, y), SharpDX.Color.Gold);
         }
     }
 

@@ -20,6 +20,7 @@ namespace AutoExile
         public required StashSystem Stash { get; init; }
         public required StashIndexer StashIndex { get; init; }
         public required FaustusSystem Faustus { get; init; }
+        public required AsyncMapTradeSystem MapTrade { get; init; }
         public required ExplorationMap Exploration { get; init; }
         public required LootTracker LootTracker { get; init; }
         public required MapMechanicManager Mechanics { get; init; }

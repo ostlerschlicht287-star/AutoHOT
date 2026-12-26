@@ -34,10 +34,28 @@ namespace AutoExile.Systems
         // Walk only — suppress dash-for-speed and blink gap crossing. Move Only key only.
         public bool WalkOnly { get; set; }
 
-        // Dash tracking — prevent spamming movement skills mid-animation
+        // Suppress dash-for-speed only (keeps gap-crossing blinks enabled). Used by Ranged builds near monsters
+        // so Frostblink / Blink Arrow never dashes blindly forward into enemy packs.
+        public bool SuppressDashForSpeed { get; set; }
+
+        // When true (Ranged builds), dash-for-speed never burns instant cooldown blinks (e.g. Frostblink Q) —
+        // keeping Q 100% ready for emergency melee escape, Strongbox retreat, and ThreatSystem dodge while
+        // still using non-instant dashes (e.g. Blink Arrow W) on clear open ground!
+        public bool ReserveInstantBlinkForCombat { get; set; }
+
+        // Optional landing-point safety predicate for speed dashes (e.g. Ranged builds only dash onto
+        // already-revealed clear terrain so they never teleport blindly into fog-of-war monster packs!).
+        public Func<Vector2, bool>? DashLandingValidator { get; set; }
+
+        // Dash tracking — prevent spamming movement skills mid-animation.
+        // Uses live Actor.CurrentAction / AnimationController completion when available so Whirling Blades
+        // (~300-450ms real attack time) finishes smoothly without zigzags or cancelled animations.
         private bool _dashActive;
         private DateTime _dashStartTime = DateTime.MinValue;
-        private const int DashAnimationMs = 220; // snappy dash animation window for continuous LeapSlam/Frostblink
+        private ushort _lastDashSkillId;
+        private const int DashAnimationMinMs = 95;   // grace window for PoE to register CurrentAction
+        private const int DashAnimationMs = 320;     // safe fallback if Actor animation is unavailable
+        private const int DashAnimationMaxMs = 440;  // hard ceiling so a stale animation never locks nav
 
         // Dash-for-speed: use movement skills on straight/gently-curved path segments
         public int DashMinDistance { get; set; } = 22;       // min straight grid distance ahead (0 = disabled)
@@ -49,7 +67,54 @@ namespace AutoExile.Systems
         public int CurrentWaypointIndex { get; private set; }
         public Vector2? Destination { get; private set; } // grid coordinates
         public long LastPathfindMs { get; private set; }
+        public long MaxPathfindMs { get; private set; }
         public int BlinkCount { get; private set; }
+
+        // Compact per-map movement & stuck telemetry (read-only counters, zero behavior impact)
+        public int WalkTickCount { get; private set; }
+        public int WhirlingBladesCastCount { get; private set; }
+        public int FlameDashCastCount { get; private set; }
+        public int OtherDashCastCount { get; private set; }
+        public int EscapeProbeCount { get; private set; }
+        public int RepathCount { get; private set; }
+        private readonly Dictionary<string, int> _dashRejectReasons = new();
+
+        public void ResetTelemetry()
+        {
+            WalkTickCount = 0;
+            WhirlingBladesCastCount = 0;
+            FlameDashCastCount = 0;
+            OtherDashCastCount = 0;
+            EscapeProbeCount = 0;
+            RepathCount = 0;
+            MaxPathfindMs = 0;
+            _dashRejectReasons.Clear();
+        }
+
+        public string FormatTopDashRejects(int topN = 3)
+        {
+            if (_dashRejectReasons.Count == 0) return "none";
+            var list = _dashRejectReasons.ToList();
+            list.Sort((a, b) => b.Value.CompareTo(a.Value));
+            return string.Join(", ", list.Take(topN).Select(kv => $"{kv.Key}:{kv.Value}"));
+        }
+
+        private void RecordDashReject(string reason)
+        {
+            _dashRejectReasons[reason] = _dashRejectReasons.TryGetValue(reason, out var c) ? c + 1 : 1;
+        }
+
+        private void RecordDashCast(MovementSkillInfo ms)
+        {
+            var name = ms.ActorSkill?.InternalName ?? ms.ActorSkill?.Name ?? "";
+            if (name.Contains("whirling", StringComparison.OrdinalIgnoreCase))
+                WhirlingBladesCastCount++;
+            else if (name.Contains("flame_dash", StringComparison.OrdinalIgnoreCase) ||
+                     name.Contains("flamedash", StringComparison.OrdinalIgnoreCase))
+                FlameDashCastCount++;
+            else
+                OtherDashCastCount++;
+        }
 
         // For rendering compatibility — returns grid positions
         public List<Vector2> CurrentPath => CurrentNavPath.Select(w => w.Position).ToList();
@@ -67,8 +132,12 @@ namespace AutoExile.Systems
         // Stuck detection and recovery (all in grid units)
         private Vector2 _lastPosition; // grid coordinates
         private float _stuckTimer;
+        private int _stalledTickCount;
+        private DateTime _navStartedAt = DateTime.MinValue;
         private const float StuckThreshold = 0.3f;   // grid units — ~3 world units
         private const float StuckTimeLimit = 0.65f;
+        private const float MaxStuckDtSec = 0.15f;   // cap single-frame delta so 500-1000ms lag spikes never trigger false stuck
+        private const double NavStartGraceSec = 0.35; // brief grace window after NavigateTo so movement can start
         // Waypoint reach thresholds in grid units
         private const float WaypointReachedGrid = 10f;   // intermediate waypoints
         private const float FinalWaypointGrid = 14f;     // final destination
@@ -149,6 +218,18 @@ namespace AutoExile.Systems
 
         /// <summary>Current blocked positions for debug rendering.</summary>
         public IReadOnlyList<Vector2> BlockedPositions => _blockedPositions;
+
+        // Dynamic soft-cost ground hazard zones & live monster ThreatMap (synced from BotCore each tick)
+        private IReadOnlyList<ThreatSystem.HazardZone>? _hazardZones;
+        private ThreatMap? _threatMap;
+        public void SetHazardZones(IReadOnlyList<ThreatSystem.HazardZone>? zones) => _hazardZones = zones;
+        public void SetThreatMap(ThreatMap? map) => _threatMap = map;
+
+        // Lightweight stuck-avoidance state for direct MoveToward calls
+        private Vector2 _moveTowardLastPos;
+        private DateTime _moveTowardProgressAt = DateTime.MinValue;
+        private DateTime _moveTowardSidestepUntil = DateTime.MinValue;
+        private float _moveTowardSidestepSign = 1f;
 
         // Position history — ring buffer of recent positions for backtrack recovery
         private const int PositionHistorySize = 20;      // ~10 seconds at 0.5s intervals
@@ -284,8 +365,8 @@ namespace AutoExile.Systems
                 return;
             _lastTickAt = tickNow;
 
-            // Clear dash state after animation time
-            if (_dashActive && (DateTime.Now - _dashStartTime).TotalMilliseconds > DashAnimationMs)
+            // Clear dash state using live Actor animation progress (fallback to DashAnimationMs)
+            if (_dashActive && !IsPlayerInDashAnimation(gc, (DateTime.Now - _dashStartTime).TotalMilliseconds))
                 _dashActive = false;
 
             var playerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
@@ -351,6 +432,7 @@ namespace AutoExile.Systems
                 }
                 CurrentWaypointIndex++;
                 _stuckTimer = 0;
+                _stalledTickCount = 0;
                 _bestDistToWaypoint = float.MaxValue;
                 _noProgressTimer = 0;
                 _lastRepathTime = DateTime.Now;
@@ -359,7 +441,9 @@ namespace AutoExile.Systems
             else if (!isLastWaypoint)
             {
                 // Pass-through detection: if a dash/blink overshot the current waypoint,
-                // skip ahead to the furthest waypoint the player has passed beyond.
+                // skip ahead ONLY when player is genuinely near the skipped waypoint AND has clear
+                // terrain line-of-sight to the next waypoint (never skip around U-shaped walls!).
+                var pfSkip = gc.IngameState?.Data?.RawFramePathfindingData;
                 var advanced = false;
                 for (var i = CurrentWaypointIndex; i < CurrentNavPath.Count - 1; i++)
                 {
@@ -372,8 +456,12 @@ namespace AutoExile.Systems
 
                     var toNext = nextWp.Position - wp.Position;
                     var toPlayer = playerGrid - wp.Position;
+                    float distFromWp = toPlayer.Length();
+                    float segLen = toNext.Length();
 
-                    if (Vector2.Dot(toNext, toPlayer) > 0)
+                    if (Vector2.Dot(toNext, toPlayer) > 0 &&
+                        distFromWp <= MathF.Max(22f, segLen + 10f) &&
+                        (pfSkip == null || Pathfinding.HasLineOfSight(pfSkip, playerGrid, nextWp.Position)))
                     {
                         CurrentWaypointIndex = i + 1;
                         advanced = true;
@@ -404,11 +492,13 @@ namespace AutoExile.Systems
                     {
                         _stuckAtSameSpotCount = Math.Max(_stuckAtSameSpotCount, _totalStuckRecoveries - NoProgressEscapeThreshold + 1);
                         LastRecoveryAction = $"Periodic repath failed (×{_totalStuckRecoveries}), escape probe";
+                        EscapeProbeCount++;
                         EscapeProbe(gc, playerGrid);
                     }
                     else
                     {
                         LastRecoveryAction = $"Periodic repath (no waypoint advance in {PeriodicRepathIntervalSec:F0}s)";
+                        RepathCount++;
                         NavigateTo(gc, Destination.Value);
                     }
                     return;
@@ -417,14 +507,28 @@ namespace AutoExile.Systems
                 _lastRepathWaypointIndex = CurrentWaypointIndex;
             }
 
+            // Clamp single-frame delta so 500-1000ms FPS stutters never overflow stuck timers in 1 tick
+            float dtSec = MathF.Min(MathF.Max((float)gc.DeltaTime / 1000f, 0.005f), MaxStuckDtSec);
+            bool inNavGrace = _navStartedAt != DateTime.MinValue &&
+                              (DateTime.Now - _navStartedAt).TotalSeconds < NavStartGraceSec;
+
             // Stuck detection (grid distance)
             var moved = Vector2.Distance(playerGrid, _lastPosition);
             if (moved < StuckThreshold)
             {
-                _stuckTimer += (float)gc.DeltaTime / 1000f;
-                if (_stuckTimer > StuckTimeLimit)
+                if (!inNavGrace)
+                {
+                    _stalledTickCount++;
+                    _stuckTimer += dtSec;
+                }
+                // If PoE silently dropped the held move key (e.g. after UI close or Frostblink)
+                // while BotInput still thinks movement is active, bounce KeyUp+KeyDown early.
+                if (_stuckTimer > 0.45f && BotInput.IsMovementActive && !BotInput.IsMovementSuspended)
+                    BotInput.RefreshMovementKey();
+                if (_stuckTimer > StuckTimeLimit && _stalledTickCount >= 3)
                 {
                     _stuckTimer = 0;
+                    _stalledTickCount = 0;
                     _stuckRecoveryCount++;
                     _totalStuckRecoveries++;
 
@@ -437,11 +541,13 @@ namespace AutoExile.Systems
                         if (_totalStuckRecoveries >= NoProgressEscapeThreshold * MaxRecoveriesBeforeRepath)
                         {
                             LastRecoveryAction = $"Stuck repath failed (×{_totalStuckRecoveries}), escape probe";
+                            EscapeProbeCount++;
                             EscapeProbe(gc, playerGrid);
                         }
                         else
                         {
                             LastRecoveryAction = "Repath";
+                            RepathCount++;
                             NavigateTo(gc, Destination.Value);
                         }
                         return;
@@ -463,12 +569,14 @@ namespace AutoExile.Systems
                         return;
 
                     // Fallback: escape probing with escalating distances
+                    EscapeProbeCount++;
                     EscapeProbe(gc, playerGrid);
                 }
             }
             else
             {
                 _stuckTimer = 0;
+                _stalledTickCount = 0;
                 if (moved > StuckThreshold * 5)
                     _stuckRecoveryCount = 0;
             }
@@ -484,9 +592,9 @@ namespace AutoExile.Systems
                     _bestDistToWaypoint = distToWp;
                     _noProgressTimer = 0;
                 }
-                else
+                else if (!inNavGrace)
                 {
-                    _noProgressTimer += (float)gc.DeltaTime / 1000f;
+                    _noProgressTimer += dtSec;
                     if (_noProgressTimer > NoProgressTimeLimit && Destination.HasValue)
                     {
                         _noProgressTimer = 0;
@@ -505,11 +613,13 @@ namespace AutoExile.Systems
                         {
                             _stuckAtSameSpotCount = Math.Max(_stuckAtSameSpotCount, _totalStuckRecoveries - NoProgressEscapeThreshold + 1);
                             LastRecoveryAction = $"No progress (×{_totalStuckRecoveries}), escape probe";
+                            EscapeProbeCount++;
                             EscapeProbe(gc, playerGrid);
                         }
                         else
                         {
                             LastRecoveryAction = "No waypoint progress, repath";
+                            RepathCount++;
                             NavigateTo(gc, Destination.Value);
                         }
                         return;
@@ -584,7 +694,7 @@ namespace AutoExile.Systems
                 }
 
                 // Try dash-for-speed on long straight segments (not in town — skills don't work there)
-                if (inTown || WalkOnly || !TryDashForSpeed(gc, playerGrid, windowRect))
+                if (inTown || WalkOnly || SuppressDashForSpeed || !TryDashForSpeed(gc, playerGrid, windowRect))
                     ExecuteWalk(screenPos, windowRect);
             }
         }
@@ -660,6 +770,7 @@ namespace AutoExile.Systems
             // Continuous movement: hold the move key and update cursor position each tick.
             // First call starts movement (KeyDown), subsequent calls just reposition cursor.
             // This replaces the old pulse model: CursorPressKey → wait → CursorPressKey.
+            WalkTickCount++;
             if (BotInput.IsMovementActive && !BotInput.IsMovementSuspended)
                 BotInput.UpdateMovementCursor(absPos);
             else
@@ -669,10 +780,13 @@ namespace AutoExile.Systems
         private void ExecuteBlink(Vector2 screenPos, SharpDX.RectangleF windowRect,
             Vector2 playerGrid, Vector2 boundary, Vector2 landing, Vector2 crossDirNorm)
         {
-            if ((DateTime.Now - _lastBlinkTime).TotalMilliseconds < BlinkCooldownMs)
+            var now = DateTime.Now;
+            if ((now - _lastBlinkTime).TotalMilliseconds < BlinkCooldownMs)
                 return;
 
-            var gapCrosser = MovementSkills.FirstOrDefault(m => m.CanCrossTerrain && m.IsReady);
+            var gapCrosser = MovementSkills.FirstOrDefault(m =>
+                m.CanCrossTerrain && m.IsReady &&
+                (m.MinCastIntervalMs <= 0 || (now - m.LastUsedAt).TotalMilliseconds >= m.MinCastIntervalMs));
             if (gapCrosser == null)
                 return;
 
@@ -683,9 +797,10 @@ namespace AutoExile.Systems
                 if (!BotInput.CursorPressKey(absPos, gapCrosser.Key))
                     return; // gate closed
 
-                _lastBlinkTime = DateTime.Now;
+                gapCrosser.LastUsedAt = now;
+                _lastBlinkTime = now;
                 _dashActive = true;
-                _dashStartTime = DateTime.Now;
+                _dashStartTime = now;
 
                 // Store wall geometry for side detection (grid coords)
                 _blinkPending = true;
@@ -710,7 +825,18 @@ namespace AutoExile.Systems
             SharpDX.RectangleF windowRect)
         {
             if (DashMinDistance <= 0)
+            {
+                RecordDashReject("disabled");
                 return false;
+            }
+
+            // Never spam speed-dash while recovering from a stuck obstacle (e.g. Augury Wicker / Cauldron);
+            // let ExecuteWalk + EscapeProbe cleanly walk around it instead of suspending movement every 2s.
+            if (_stuckRecoveryCount > 0 || _stuckAtSameSpotCount > 0)
+            {
+                RecordDashReject("stuck");
+                return false;
+            }
 
             var idx = CurrentWaypointIndex;
             if (idx >= CurrentNavPath.Count)
@@ -720,12 +846,18 @@ namespace AutoExile.Systems
 
             // If the next waypoint is a blink, don't dash — let blink logic handle it
             if (CurrentNavPath[idx].Action == WaypointAction.Blink)
+            {
+                RecordDashReject("blinkNext");
                 return false;
+            }
 
             // Travel direction: player → current waypoint
             var travelDir = startWp - playerGrid;
             if (travelDir.Length() < 1f)
+            {
+                RecordDashReject("nearWp");
                 return false;
+            }
             travelDir = Vector2.Normalize(travelDir);
 
             // Start with distance from player to current waypoint
@@ -781,57 +913,170 @@ namespace AutoExile.Systems
 
             // Not enough straight distance ahead (grid units)
             if (straightDist < DashMinDistance)
+            {
+                RecordDashReject("straightDist");
                 return false;
+            }
 
-            // Find the fastest ready movement skill:
-            // Prefer instant blinks (Frostblink) when no close Blink gap needs them,
-            // and NEVER block zero-cooldown skills (Leap Slam) for an upcoming Blink!
+            // Find the best ready movement skill for speed travel:
+            // ALWAYS prefer zero-cooldown skills (Whirling Blades W, Leap Slam) over cooldown gap-crossers
+            // (Flame Dash Q), reserving Q for terrain gaps (ExecuteBlink) and emergency dodges (TryDodge).
+            bool hasZeroCooldownSpeedSkill = MovementSkills.Any(m =>
+                !m.CanCrossTerrain && SafeSkillHelper.Cooldown(m.ActorSkill) <= 0.05f);
+
             MovementSkillInfo? dashSkill = null;
+            bool sawReadyButCooling = false;
             foreach (var ms in MovementSkills)
             {
                 if (!ms.IsReady)
                     continue;
-                if (ms.MinCastIntervalMs > 0 &&
-                    (DateTime.Now - ms.LastUsedAt).TotalMilliseconds < ms.MinCastIntervalMs)
+                bool hasCooldown = SafeSkillHelper.Cooldown(ms.ActorSkill) > 0.05f;
+                if (hasZeroCooldownSpeedSkill && ms.CanCrossTerrain && hasCooldown)
                     continue;
 
-                bool hasCooldown = (ms.ActorSkill?.Cooldown ?? 0) > 0;
+                // Respect profile MinCastIntervalMs with a safe floor (240ms for zero-CD WB, 900ms for CD skills);
+                // combined with live Actor animation tracking in _dashActive so WB never cancels mid-swing.
+                int minRetryMs = Math.Max(ms.MinCastIntervalMs, hasCooldown ? 900 : 240);
+                if ((DateTime.Now - ms.LastUsedAt).TotalMilliseconds < minRetryMs)
+                {
+                    sawReadyButCooling = true;
+                    continue;
+                }
+
                 if (ms.CanCrossTerrain && hasUpcomingBlink && hasCooldown)
                     continue;
 
-                bool msInstant = ms.ActorSkill?.IsInstant ?? false;
+                bool msInstant = SafeSkillHelper.IsInstant(ms.ActorSkill);
+                if (ReserveInstantBlinkForCombat && msInstant && hasCooldown)
+                    continue;
+
                 if (dashSkill == null)
                 {
                     dashSkill = ms;
                 }
                 else
                 {
-                    bool curInstant = dashSkill.ActorSkill?.IsInstant ?? false;
-                    if (msInstant && !curInstant)
+                    bool curHasCd = SafeSkillHelper.Cooldown(dashSkill.ActorSkill) > 0.05f;
+                    if (!hasCooldown && curHasCd)
+                    {
                         dashSkill = ms;
+                    }
+                    else if (hasCooldown == curHasCd)
+                    {
+                        bool curInstant = SafeSkillHelper.IsInstant(dashSkill.ActorSkill);
+                        if (msInstant && !curInstant)
+                            dashSkill = ms;
+                    }
                 }
             }
             if (dashSkill == null)
+            {
+                RecordDashReject(sawReadyButCooling ? "cooldown" : "noReadySkill");
                 return false;
+            }
 
-            // Aim far enough ahead along the travel direction for full-distance LeapSlam/Frostblink jumps,
-            // clamped inside safe playable viewport margins so dashes work reliably on 800x600 windows!
+            // Stepped distance fallback (46g -> 34g -> 24g -> 16g) so a single rock/ridge on Dunes
+            // at 46g shortens the dash smoothly instead of falling all the way back to walking.
             if (windowRect.Width < 100f || windowRect.Height < 100f)
+            {
+                RecordDashReject("window");
                 return false;
-            float aimDist = MathF.Min(straightDist, MathF.Max(DashMinDistance, 38f));
-            var aimTarget = playerGrid + travelDir * aimDist;
-            var rawAimScreen = GridToScreen(gc, aimTarget);
+            }
+            ReadOnlySpan<float> stepDists = stackalloc float[] { 46f, 34f, 24f, 16f };
+            Vector2? chosenAim = null;
+            bool failedValidator = false;
+            float maxAim = MathF.Min(straightDist, MathF.Max(DashMinDistance, 46f));
+            float lastTried = -1f;
+            for (int si = 0; si < stepDists.Length; si++)
+            {
+                float d = MathF.Min(maxAim, stepDists[si]);
+                if (d < DashMinDistance && si > 0)
+                    continue;
+                if (MathF.Abs(d - lastTried) < 1f)
+                    continue;
+                lastTried = d;
+
+                var candidate = playerGrid + travelDir * d;
+                if (!IsWalkable(gc, (int)candidate.X, (int)candidate.Y))
+                    continue;
+                if (DashLandingValidator != null && !DashLandingValidator(candidate))
+                {
+                    failedValidator = true;
+                    continue;
+                }
+                chosenAim = candidate;
+                break;
+            }
+            if (!chosenAim.HasValue)
+            {
+                RecordDashReject(failedValidator ? "validator" : "notWalkable");
+                return false;
+            }
+
+            var rawAimScreen = GridToScreen(gc, chosenAim.Value);
             var safeAimScreen = ClampWalkScreenPoint(rawAimScreen, windowRect.Width, windowRect.Height);
 
             var absPos = new Vector2(windowRect.X + safeAimScreen.X, windowRect.Y + safeAimScreen.Y);
-            bool isInstantDash = dashSkill.ActorSkill?.IsInstant ?? false;
+            bool isInstantDash = SafeSkillHelper.IsInstant(dashSkill.ActorSkill);
             if (!BotInput.DashPressKey(absPos, dashSkill.Key, instantSkill: isInstantDash))
+            {
+                RecordDashReject("inputGate");
                 return false;
+            }
 
+            RecordDashCast(dashSkill);
             dashSkill.LastUsedAt = DateTime.Now;
+            _lastDashSkillId = dashSkill.ActorSkill?.Id ?? 0;
             _dashActive = !isInstantDash;
             _dashStartTime = DateTime.Now;
             return true;
+        }
+
+        /// <summary>
+        /// Checks ExileCore's live Player Actor.CurrentAction &amp; AnimationController to determine
+        /// whether the active non-instant dash (e.g. Whirling Blades) is still mid-swing.
+        /// Falls back to DashAnimationMs if Actor telemetry is unavailable.
+        /// </summary>
+        private bool IsPlayerInDashAnimation(GameController gc, double elapsedMs)
+        {
+            if (elapsedMs < DashAnimationMinMs)
+                return true;
+            if (elapsedMs >= DashAnimationMaxMs)
+                return false;
+
+            try
+            {
+                var pActor = gc.Player?.GetComponent<ExileCore.PoEMemory.Components.Actor>();
+                if (pActor != null)
+                {
+                    var curSkillId = pActor.CurrentAction?.Skill?.Id ?? 0;
+                    if (_lastDashSkillId != 0 && curSkillId == _lastDashSkillId)
+                    {
+                        var ctrl = pActor.AnimationController;
+                        if (ctrl != null)
+                        {
+                            float prog = ctrl.AnimationProgress;
+                            double remMs = ctrl.AnimationCompletesIn.TotalMilliseconds;
+                            if (prog >= 0.82f || (remMs > 0.0 && remMs <= 55.0))
+                                return false;
+                            return true;
+                        }
+                        return elapsedMs < DashAnimationMs;
+                    }
+
+                    var animStr = pActor.Animation.ToString();
+                    if (pActor.CurrentAction == null ||
+                        animStr.Equals("Idle", StringComparison.OrdinalIgnoreCase) ||
+                        animStr.Equals("Run", StringComparison.OrdinalIgnoreCase) ||
+                        animStr.Equals("None", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch { }
+
+            return elapsedMs < DashAnimationMs;
         }
 
         /// <summary>
@@ -851,7 +1096,6 @@ namespace AutoExile.Systems
             if (_blockedPositions.Count > 0)
             {
                 int rows = pfGrid.Length;
-                int cols = rows > 0 ? pfGrid[0].Length : 0;
                 var gridCopy = new int[rows][];
                 Array.Copy(pfGrid, gridCopy, rows); // shallow — same row references
                 var patchedRows = new HashSet<int>();
@@ -861,13 +1105,14 @@ namespace AutoExile.Systems
                     for (int dy = -BlockedRadius; dy <= BlockedRadius; dy++)
                     {
                         int ry = cy + dy;
-                        if (ry < 0 || ry >= rows) continue;
+                        if (ry < 0 || ry >= rows || pfGrid[ry] == null) continue;
                         if (patchedRows.Add(ry))
                             gridCopy[ry] = (int[])pfGrid[ry].Clone(); // deep-copy this row only
+                        int rowCols = gridCopy[ry].Length;
                         for (int dx = -BlockedRadius; dx <= BlockedRadius; dx++)
                         {
                             int rx = cx + dx;
-                            if (rx < 0 || rx >= cols) continue;
+                            if (rx < 0 || rx >= rowCols) continue;
                             gridCopy[ry][rx] = 0;
                         }
                     }
@@ -875,17 +1120,50 @@ namespace AutoExile.Systems
                 pfGrid = gridCopy; // A* runs on our patched copy
             }
 
-            // Auto-scale node budget based on grid size.
-            if (maxNodes <= 0)
-            {
-                var gridArea = (long)pfGrid.Length * pfGrid[0].Length;
-                maxNodes = gridArea > 2_000_000 ? 500_000 : 200_000;
-            }
-
             var sw = System.Diagnostics.Stopwatch.StartNew();
 
             var relaxed = RelaxedPathing;
             var minWalkable = relaxed ? 1 : 4;
+
+            // Fast-path: if direct terrain line-of-sight is completely clear (common on open maps like Dunes)
+            // and no active hazard zones sit between player and target, skip expensive A* completely (< 0.1ms).
+            bool directLosClear = (_hazardZones == null || _hazardZones.Count == 0) &&
+                Pathfinding.HasLineOfSight(pfGrid, playerGrid, gridTarget);
+            if (directLosClear)
+            {
+                sw.Stop();
+                LastPathfindMs = sw.ElapsedMilliseconds;
+                if (LastPathfindMs > MaxPathfindMs) MaxPathfindMs = LastPathfindMs;
+                CurrentNavPath = new List<NavWaypoint>
+                {
+                    new NavWaypoint(gridTarget, WaypointAction.Walk)
+                };
+                CurrentWaypointIndex = 0;
+                Destination = gridTarget;
+                BlinkCount = 0;
+                IsNavigating = true;
+                IsPaused = false;
+                _blinkPending = false;
+                _lastPosition = playerGrid;
+                _stuckTimer = 0;
+                _stalledTickCount = 0;
+                _navStartedAt = DateTime.Now;
+                _bestDistToWaypoint = Vector2.Distance(playerGrid, gridTarget);
+                _noProgressTimer = 0;
+                _lastRepathTime = DateTime.Now;
+                _lastRepathWaypointIndex = 0;
+                return true;
+            }
+
+            // Cap A* node budgets so an unreachable cliff/corner NEVER freezes the main thread for 1.5-2.0s!
+            // Previously 500k x 3 fallbacks = 1.5M nodes (~1,900ms freeze -> 3 FPS -> deaths).
+            if (maxNodes <= 0)
+            {
+                var gridArea = (long)pfGrid.Length * pfGrid[0].Length;
+                maxNodes = gridArea > 2_000_000 ? 80_000 : 60_000;
+            }
+            int blinkMaxNodes = Math.Min(maxNodes, 45_000);
+            int fallbackMaxNodes = Math.Min(maxNodes, 65_000);
 
             List<NavWaypoint> rawPath;
             if (BlinkEnabled && !relaxed)
@@ -893,34 +1171,34 @@ namespace AutoExile.Systems
                 var tgtGrid = gc.IngameState.Data.RawTerrainTargetingData;
                 rawPath = Pathfinding.FindPathWithBlinks(
                     pfGrid, tgtGrid, playerGrid, gridTarget,
-                    BlinkRange, BlinkCostPenalty, maxNodes);
+                    BlinkRange, BlinkCostPenalty, blinkMaxNodes, _hazardZones, _threatMap);
 
-                // Fallback 1: blink scanning is expensive on large grids and may exhaust
-                // the node budget. Retry without blinks.
-                if (rawPath.Count == 0)
+                // Fallback 1: blink scanning may hit node cap on open maps — retry plain A* if time budget allows.
+                if (rawPath.Count == 0 && sw.ElapsedMilliseconds < 90)
                 {
-                    var simplePath = Pathfinding.FindPath(pfGrid, playerGrid, gridTarget, maxNodes);
+                    var simplePath = Pathfinding.FindPath(pfGrid, playerGrid, gridTarget, fallbackMaxNodes, false, _hazardZones, _threatMap);
                     rawPath = simplePath.Select(p => new NavWaypoint(p, WaypointAction.Walk)).ToList();
                 }
             }
             else
             {
                 var simplePath = Pathfinding.FindPath(pfGrid, playerGrid, gridTarget, maxNodes,
-                    flatCost: relaxed);
+                    flatCost: relaxed, hazardZones: _hazardZones, threatMap: _threatMap);
                 rawPath = simplePath.Select(p => new NavWaypoint(p, WaypointAction.Walk)).ToList();
             }
 
-            // Fallback 2: if cost-weighted A* exhausted node budget in narrow corridors/chokepoints,
-            // retry once with flatCost=true (far fewer node re-openings through tight doorways).
-            if (rawPath.Count == 0 && !relaxed)
+            // Fallback 2: if cost-weighted A* exhausted budget in narrow corridors/chokepoints,
+            // retry once with flatCost=true only when total pathfind time is still well under freeze budget.
+            if (rawPath.Count == 0 && !relaxed && sw.ElapsedMilliseconds < 110)
             {
-                var flatPath = Pathfinding.FindPath(pfGrid, playerGrid, gridTarget, maxNodes, flatCost: true);
+                var flatPath = Pathfinding.FindPath(pfGrid, playerGrid, gridTarget, Math.Min(maxNodes, 50_000), flatCost: true);
                 if (flatPath.Count > 0)
                     rawPath = flatPath.Select(p => new NavWaypoint(p, WaypointAction.Walk)).ToList();
             }
 
             sw.Stop();
             LastPathfindMs = sw.ElapsedMilliseconds;
+            if (LastPathfindMs > MaxPathfindMs) MaxPathfindMs = LastPathfindMs;
 
             if (rawPath.Count == 0)
                 return false;
@@ -953,6 +1231,8 @@ namespace AutoExile.Systems
             BlinkCount = CurrentNavPath.Count(w => w.Action == WaypointAction.Blink);
             _blinkPending = false;
             _stuckTimer = 0;
+            _stalledTickCount = 0;
+            _navStartedAt = DateTime.Now;
             _bestDistToWaypoint = float.MaxValue;
             _noProgressTimer = 0;
             _lastPosition = playerGrid;
@@ -1362,7 +1642,12 @@ namespace AutoExile.Systems
             }
         }
 
-        public void Stop(GameController gc)
+        /// <summary>
+        /// Clears active pathfinding state WITHOUT releasing held movement input.
+        /// Used when CombatSystem already issued a direct ExecuteMove (e.g. Ranged backward kite)
+        /// so BotCore._navigation.Tick() does not overwrite the retreat on the same frame!
+        /// </summary>
+        public void ClearPath()
         {
             IsNavigating = false;
             IsPaused = false;
@@ -1382,6 +1667,11 @@ namespace AutoExile.Systems
             _stuckAtSameSpotCount = 0;
             _bestDistToWaypoint = float.MaxValue;
             _noProgressTimer = 0;
+        }
+
+        public void Stop(GameController? gc)
+        {
+            ClearPath();
             BotInput.StopMovement();
         }
 
@@ -1405,10 +1695,10 @@ namespace AutoExile.Systems
                 _dashActive = false;
             }
 
-            // Don't send input while mid-dash animation
+            // Don't send input while mid-dash animation (checked via live Actor progress)
             if (_dashActive)
             {
-                if ((DateTime.Now - _dashStartTime).TotalMilliseconds > DashAnimationMs)
+                if (!IsPlayerInDashAnimation(gc, (DateTime.Now - _dashStartTime).TotalMilliseconds))
                     _dashActive = false;
                 else
                     return false;
@@ -1416,19 +1706,48 @@ namespace AutoExile.Systems
 
             var playerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
             var windowRect = gc.Window.GetWindowRectangle();
+            var now = DateTime.Now;
+
+            // Lightweight stuck detection for direct MoveToward (prevents permanently snagging on rock corners)
+            if (_moveTowardProgressAt == DateTime.MinValue || Vector2.Distance(playerGrid, _moveTowardLastPos) >= 0.6f)
+            {
+                _moveTowardLastPos = playerGrid;
+                _moveTowardProgressAt = now;
+            }
+            else if ((now - _moveTowardProgressAt).TotalMilliseconds >= 750 && now >= _moveTowardSidestepUntil)
+            {
+                _moveTowardSidestepSign = -_moveTowardSidestepSign;
+                _moveTowardSidestepUntil = now.AddMilliseconds(420);
+                _moveTowardProgressAt = now;
+            }
+
+            var effectiveTarget = gridTarget;
+            if (now < _moveTowardSidestepUntil)
+            {
+                var toGoal = gridTarget - playerGrid;
+                if (toGoal.LengthSquared() > 1f)
+                {
+                    var dir = Vector2.Normalize(toGoal);
+                    float ang = _moveTowardSidestepSign * 1.22f; // ±70° around obstacle corner
+                    float c = MathF.Cos(ang), s = MathF.Sin(ang);
+                    var side = new Vector2(dir.X * c - dir.Y * s, dir.X * s + dir.Y * c);
+                    effectiveTarget = playerGrid + side * 16f;
+                }
+            }
 
             // Try movement skills for speed if distance is long enough (needs action gate)
-            if (BotInput.CanAct && TryDirectDash(gc, playerGrid, gridTarget, windowRect))
+            if (!WalkOnly && !SuppressDashForSpeed && BotInput.CanAct && TryDirectDash(gc, playerGrid, effectiveTarget, windowRect))
                 return true;
 
             // Continuous movement doesn't need the action gate
-            var screenPos = GridToScreen(gc, gridTarget);
+            var screenPos = GridToScreen(gc, effectiveTarget);
             ExecuteWalk(screenPos, windowRect);
             return true;
         }
 
         /// <summary>
         /// Try to use a movement skill for direct LOS movement (no path waypoints).
+        /// Uses fast DashPressKey (no center-snap SuspendMovement) and stepped distance fallback.
         /// </summary>
         private bool TryDirectDash(GameController gc, Vector2 playerGrid, Vector2 gridTarget,
             SharpDX.RectangleF windowRect)
@@ -1439,41 +1758,74 @@ namespace AutoExile.Systems
             var dist = Vector2.Distance(playerGrid, gridTarget);
             if (dist < DashMinDistance)
                 return false;
+            if (windowRect.Width < 100f || windowRect.Height < 100f)
+                return false;
 
-            // Find any ready movement skill
+            bool hasZeroCooldownSpeedSkill = MovementSkills.Any(m =>
+                !m.CanCrossTerrain && SafeSkillHelper.Cooldown(m.ActorSkill) <= 0.05f);
+
+            // Prefer zero-cooldown Whirling Blades over cooldown Flame Dash
             MovementSkillInfo? dashSkill = null;
             foreach (var ms in MovementSkills)
             {
                 if (!ms.IsReady)
                     continue;
-                if (ms.MinCastIntervalMs > 0 &&
-                    (DateTime.Now - ms.LastUsedAt).TotalMilliseconds < ms.MinCastIntervalMs)
+                bool hasCooldown = SafeSkillHelper.Cooldown(ms.ActorSkill) > 0.05f;
+                if (hasZeroCooldownSpeedSkill && ms.CanCrossTerrain && hasCooldown)
                     continue;
 
-                if (dashSkill == null || (dashSkill.CanCrossTerrain && !ms.CanCrossTerrain))
+                int minRetryMs = Math.Max(ms.MinCastIntervalMs, hasCooldown ? 900 : 240);
+                if ((DateTime.Now - ms.LastUsedAt).TotalMilliseconds < minRetryMs)
+                    continue;
+                if (ReserveInstantBlinkForCombat &&
+                    SafeSkillHelper.IsInstant(ms.ActorSkill) &&
+                    hasCooldown)
+                    continue;
+
+                if (dashSkill == null || (!hasCooldown && SafeSkillHelper.Cooldown(dashSkill.ActorSkill) > 0.05f) ||
+                    (dashSkill.CanCrossTerrain && !ms.CanCrossTerrain))
                     dashSkill = ms;
 
-                if (!ms.CanCrossTerrain)
+                if (!ms.CanCrossTerrain && !hasCooldown)
                     break;
             }
             if (dashSkill == null)
                 return false;
 
-            // Aim toward the target
+            // Aim along travel direction with stepped walkable fallback (34g -> 24g -> 16g)
             var travelDir = Vector2.Normalize(gridTarget - playerGrid);
-            var aimTarget = playerGrid + travelDir * DashMinDistance;
-            var aimScreen = GridToScreen(gc, aimTarget);
+            ReadOnlySpan<float> stepDists = stackalloc float[] { 34f, 24f, 16f };
+            Vector2? chosenAim = null;
+            float maxAim = MathF.Min(dist, 34f);
+            float lastTried = -1f;
+            for (int si = 0; si < stepDists.Length; si++)
+            {
+                float d = MathF.Min(maxAim, stepDists[si]);
+                if (d < DashMinDistance && si > 0) continue;
+                if (MathF.Abs(d - lastTried) < 1f) continue;
+                lastTried = d;
 
-            if (aimScreen.X <= 0 || aimScreen.X >= windowRect.Width ||
-                aimScreen.Y <= 0 || aimScreen.Y >= windowRect.Height)
+                var candidate = playerGrid + travelDir * d;
+                if (!IsWalkable(gc, (int)candidate.X, (int)candidate.Y))
+                    continue;
+                if (DashLandingValidator != null && !DashLandingValidator(candidate))
+                    continue;
+                chosenAim = candidate;
+                break;
+            }
+            if (!chosenAim.HasValue)
                 return false;
 
-            var absPos = new Vector2(windowRect.X + aimScreen.X, windowRect.Y + aimScreen.Y);
-            if (!BotInput.CursorPressKey(absPos, dashSkill.Key))
+            var safeAimScreen = ClampWalkScreenPoint(GridToScreen(gc, chosenAim.Value), windowRect.Width, windowRect.Height);
+            var absPos = new Vector2(windowRect.X + safeAimScreen.X, windowRect.Y + safeAimScreen.Y);
+            bool isInstantDash = SafeSkillHelper.IsInstant(dashSkill.ActorSkill);
+            if (!BotInput.DashPressKey(absPos, dashSkill.Key, instantSkill: isInstantDash))
                 return false;
 
+            RecordDashCast(dashSkill);
             dashSkill.LastUsedAt = DateTime.Now;
-            _dashActive = true;
+            _lastDashSkillId = dashSkill.ActorSkill?.Id ?? 0;
+            _dashActive = !isInstantDash;
             _dashStartTime = DateTime.Now;
             return true;
         }

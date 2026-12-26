@@ -74,9 +74,11 @@ namespace AutoExile.Systems
         /// Returns a list of grid positions from start to goal, or empty if no path.
         /// </summary>
         public static List<Vector2> FindPath(int[][] grid, Vector2 gridStart, Vector2 gridEnd,
-            int maxNodes = 200000, bool flatCost = false)
+            int maxNodes = 200000, bool flatCost = false,
+            IReadOnlyList<ThreatSystem.HazardZone>? hazardZones = null,
+            ThreatMap? threatMap = null)
         {
-            var result = FindPathInternal(grid, null, gridStart, gridEnd, 0, 0, maxNodes, flatCost);
+            var result = FindPathInternal(grid, null, gridStart, gridEnd, 0, 0, maxNodes, flatCost, hazardZones, threatMap);
             return result.Select(w => w.Position).ToList();
         }
 
@@ -90,16 +92,18 @@ namespace AutoExile.Systems
             int[][] pfGrid, int[][] tgtGrid,
             Vector2 gridStart, Vector2 gridEnd,
             int blinkRange = 40, float blinkCostPenalty = 30f,
-            int maxNodes = 200000)
+            int maxNodes = 200000,
+            IReadOnlyList<ThreatSystem.HazardZone>? hazardZones = null,
+            ThreatMap? threatMap = null)
         {
             if (tgtGrid == null || tgtGrid.Length == 0)
             {
                 // Fall back to normal pathfinding
-                var fallback = FindPath(pfGrid, gridStart, gridEnd, maxNodes);
+                var fallback = FindPath(pfGrid, gridStart, gridEnd, maxNodes, false, hazardZones, threatMap);
                 return fallback.Select(p => new NavWaypoint(p, WaypointAction.Walk)).ToList();
             }
 
-            return FindPathInternal(pfGrid, tgtGrid, gridStart, gridEnd, blinkRange, blinkCostPenalty, maxNodes);
+            return FindPathInternal(pfGrid, tgtGrid, gridStart, gridEnd, blinkRange, blinkCostPenalty, maxNodes, false, hazardZones, threatMap);
         }
 
         private sealed class AStarWorkspace
@@ -143,17 +147,20 @@ namespace AutoExile.Systems
             int[][] pfGrid, int[][]? tgtGrid,
             Vector2 gridStart, Vector2 gridEnd,
             int blinkRange, float blinkCostPenalty,
-            int maxNodes, bool flatCost = false)
+            int maxNodes, bool flatCost = false,
+            IReadOnlyList<ThreatSystem.HazardZone>? hazardZones = null,
+            ThreatMap? threatMap = null)
         {
             var sx = (int)gridStart.X;
             var sy = (int)gridStart.Y;
             var gx = (int)gridEnd.X;
             var gy = (int)gridEnd.Y;
 
+            if (pfGrid == null || pfGrid.Length == 0 || pfGrid[0] == null || pfGrid[0].Length == 0)
+                return new List<NavWaypoint>();
+
             var rows = pfGrid.Length;
             var cols = pfGrid[0].Length;
-            if (rows == 0 || cols == 0)
-                return new List<NavWaypoint>();
 
             sx = Math.Clamp(sx, 0, cols - 1);
             sy = Math.Clamp(sy, 0, rows - 1);
@@ -189,6 +196,7 @@ namespace AutoExile.Systems
             open.Enqueue(startKey, Heuristic(sx, sy, gx, gy));
 
             var explored = 0;
+            bool useThreatCost = !flatCost && threatMap != null && threatMap.IsInitialized && threatMap.TotalAlive > 0;
 
             while (open.Count > 0 && explored < maxNodes)
             {
@@ -233,6 +241,34 @@ namespace AutoExile.Systems
                         continue;
 
                     var moveCost = flatCost ? baseCost : baseCost * (6 - cellValue);
+
+                    // Soft danger cost penalty for dynamic ground hazards (Burning/Caustic Ground, vortices):
+                    // Routes cleanly AROUND hazards when outside, while still finding the shortest exit if inside!
+                    if (hazardZones != null && hazardZones.Count > 0)
+                    {
+                        for (int hi = 0; hi < hazardZones.Count; hi++)
+                        {
+                            var hz = hazardZones[hi];
+                            float hdx = nx - hz.Center.X;
+                            float hdy = ny - hz.Center.Y;
+                            if (hdx * hdx + hdy * hdy <= hz.Radius * hz.Radius)
+                            {
+                                moveCost += 28f;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Dynamic Cost Grid: soft penalty for chunks containing live monster packs (ThreatMap).
+                    // Curves travel paths cleanly around dense packs instead of walking straight into melee,
+                    // while staying passable when no detour exists (capped at +14 per cell).
+                    if (useThreatCost)
+                    {
+                        float chunkThreat = threatMap!.GetChunkAliveWeight(new Vector2(nx, ny));
+                        if (chunkThreat > 0f)
+                            moveCost += MathF.Min(chunkThreat * 1.4f, 14f);
+                    }
+
                     var tentativeG = currentG + moveCost;
 
                     if (nodeStamp[nKey] != stamp || tentativeG < gScore[nKey])
@@ -330,6 +366,10 @@ namespace AutoExile.Systems
                             var nx = lx + dx;
                             var ny = ly + dy;
                             if (nx < 0 || nx >= cols || ny < 0 || ny >= rows)
+                                break;
+                            if (nx >= pfGrid[ny].Length || nx >= tgtGrid[ny].Length)
+                                break;
+                            if (tgtGrid[ny][nx] == 0) // never push landing buffer across a wall
                                 break;
                             if (pfGrid[ny][nx] < 3) // stop at walls and fringe cells
                                 break;
@@ -598,13 +638,17 @@ namespace AutoExile.Systems
 
             while (cx != bx || cy != by)
             {
-                if (cx < 0 || cx >= cols || cy < 0 || cy >= rows || grid[cy][cx] < minWalkable)
+                if (cx < 0 || cy < 0 || cy >= rows || cx >= grid[cy].Length || grid[cy][cx] < minWalkable)
                     return false;
 
                 var e2 = 2 * err;
                 if (e2 > -dy) { err -= dy; cx += sx; }
                 if (e2 < dx) { err += dx; cy += sy; }
             }
+
+            // Validate final cell (bx, by)
+            if (bx < 0 || by < 0 || by >= rows || bx >= grid[by].Length || grid[by][bx] < minWalkable)
+                return false;
 
             return true;
         }
@@ -643,13 +687,17 @@ namespace AutoExile.Systems
 
             while (cx != gx2 || cy != gy2)
             {
-                if (cx < 0 || cx >= cols || cy < 0 || cy >= rows || tgtGrid[cy][cx] == 0)
+                if (cx < 0 || cy < 0 || cy >= rows || cx >= tgtGrid[cy].Length || tgtGrid[cy][cx] == 0)
                     return false;
 
                 var e2 = 2 * err;
                 if (e2 > -dy) { err -= dy; cx += sx; }
                 if (e2 < dx) { err += dx; cy += sy; }
             }
+
+            // Validate final cell (gx2, gy2)
+            if (gx2 < 0 || gy2 < 0 || gy2 >= rows || gx2 >= tgtGrid[gy2].Length || tgtGrid[gy2][gx2] == 0)
+                return false;
 
             return true;
         }

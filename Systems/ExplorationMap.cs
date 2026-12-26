@@ -40,6 +40,20 @@ namespace AutoExile.Systems
         public int ActiveBlobIndex { get; private set; } = -1;
         public Blob? ActiveBlob => ActiveBlobIndex >= 0 && ActiveBlobIndex < Blobs.Count ? Blobs[ActiveBlobIndex] : null;
         public float ActiveBlobCoverage => ActiveBlob?.Coverage ?? 0f;
+
+        /// <summary>O(1) check whether a walkable grid coordinate is already revealed (never fog-of-war).</summary>
+        public bool IsRevealed(Vector2 gridPos)
+        {
+            var blob = ActiveBlob;
+            if (blob == null || blob.SeenCells.Count == 0) return false;
+            int gx = (int)MathF.Round(gridPos.X);
+            int gy = (int)MathF.Round(gridPos.Y);
+            return blob.SeenCells.Contains(new Vector2i(gx, gy)) ||
+                   blob.SeenCells.Contains(new Vector2i(gx + 2, gy)) ||
+                   blob.SeenCells.Contains(new Vector2i(gx - 2, gy)) ||
+                   blob.SeenCells.Contains(new Vector2i(gx, gy + 2)) ||
+                   blob.SeenCells.Contains(new Vector2i(gx, gy - 2));
+        }
         public int TotalBlobCount => Blobs.Count;
         public bool IsInitialized => Blobs.Count > 0;
 

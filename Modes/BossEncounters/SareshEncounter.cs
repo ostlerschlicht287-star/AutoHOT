@@ -127,19 +127,19 @@ namespace AutoExile.Modes.BossEncounters
             var moveSkills = ctx.Settings.Build.GetMovementSkills();
             var blinkSkill = moveSkills.FirstOrDefault(s => s.CanCrossTerrain.Value);
             if (blinkSkill != null)
-                _blinkKey = blinkSkill.Key.Value;
+                _blinkKey = blinkSkill.Key.Value.Key;
 
             // Build stairs skill list: all Enemy-role skills, sorted by priority (highest first)
             // Respects MinCastInterval so debuffs fire first on cooldown, then damage spam fills in
             _stairsSkills.Clear();
             var sorted = ctx.Settings.Build.AllSkillSlots
-                .Where(s => s.Key.Value != Keys.None && s.Role.Value == "Enemy")
+                .Where(s => s.Key.Value.Key != Keys.None && s.Role.Value == "Enemy")
                 .OrderByDescending(s => s.Priority.Value);
             foreach (var slot in sorted)
             {
                 _stairsSkills.Add(new StairsCastEntry
                 {
-                    Key = slot.Key.Value,
+                    Key = slot.Key.Value.Key,
                     MinIntervalMs = slot.MinCastIntervalMs.Value,
                     LastCastAt = DateTime.MinValue,
                 });

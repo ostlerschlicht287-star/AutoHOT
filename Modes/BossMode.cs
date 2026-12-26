@@ -527,7 +527,7 @@ namespace AutoExile.Modes
             // At entry position but still no portal — open one with portal key
             if (!_portalKeyPressed)
             {
-                var portalKey = ctx.Settings.Run.PortalKey.Value;
+                var portalKey = ctx.Settings.Run.PortalKey.Value.Key;
                 BotInput.PressKey(portalKey);
                 _portalKeyPressed = true;
                 _lastActionTime = DateTime.Now;

@@ -73,7 +73,6 @@ namespace AutoExile.Modes.BossEncounters
         private Entity? _bossEntity;
         private Vector2? _bossDeathPos;
         private DateTime _lastLootScan;
-        private bool _mazeVisited;
         private bool _bossWasAlive;
         private int _exploreFails;
         private Vector2 _lastPlayerGrid;
@@ -97,7 +96,6 @@ namespace AutoExile.Modes.BossEncounters
             _phase = KingPhase.NavigateToCenter;
             _phaseStartTime = DateTime.Now;
             _bossEntity = null;
-            _mazeVisited = false;
             _bossWasAlive = false;
             _exploreFails = 0;
             _lastPlayerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
@@ -133,7 +131,6 @@ namespace AutoExile.Modes.BossEncounters
                     // Teleported BACK to arena
                     ctx.Navigation.Stop(gc);
                     InitExploration(ctx, gc);
-                    _mazeVisited = true;
                     _phase = KingPhase.ReturnedToArena;
                     _phaseStartTime = DateTime.Now;
                     _bossEntity = null;
@@ -512,7 +509,6 @@ namespace AutoExile.Modes.BossEncounters
         {
             _phase = KingPhase.Idle;
             _bossEntity = null;
-            _mazeVisited = false;
             _bossWasAlive = false;
             _exploreFails = 0;
             _lastPlayerGrid = Vector2.Zero;

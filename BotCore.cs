@@ -39,6 +39,7 @@ namespace AutoExile
         private StashSystem _stash = new();
         private StashIndexer _stashIndex = new();
         private FaustusSystem _faustus = new();
+        private AsyncMapTradeSystem _mapTrade = new();
 
         // Gem level-up
         private DateTime _lastGemLevelAt = DateTime.MinValue;
@@ -59,6 +60,7 @@ namespace AutoExile
         private HumanGameplayRecorder _humanRecorder = new();
         private BotWebServer? _webServer;
         private readonly ConcurrentQueue<Action> _tickWorkQueue = new();
+        private readonly ConcurrentQueue<Action> _settingsWorkQueue = new();
         private volatile object? _cachedDebugState;
         private long _cachedDebugStateTicks;
         private DataStore? _dataStore;
@@ -119,6 +121,7 @@ namespace AutoExile
 
         // Map list population (deferred to first tick when Files are available)
         private bool _mapListPopulated;
+        private DateTime _lastMapListAttempt = DateTime.MinValue;
 
         // Periodic config save — persists ImGui changes that would otherwise be lost on reload
         private DateTime _lastConfigSave = DateTime.Now;
@@ -126,6 +129,20 @@ namespace AutoExile
 
         // Foreground focus tracking — immediately release held keys & movement on Alt+Tab
         private bool _wasForeground = true;
+        private bool _autoFocusedOnStart;
+
+        // Auto-relog & town -> /hideout state
+        private DateTime _relogStateEnteredAt = DateTime.MinValue;
+        private string _relogLastScreen = "";
+        private DateTime _relogLastActionAt = DateTime.MinValue;
+        private int _relogAttempts;
+        private DateTime _relogBackoffUntil = DateTime.MinValue;
+        private DateTime _townEnteredAt = DateTime.MinValue;
+        private DateTime _lastHideoutCmdAt = DateTime.MinValue;
+        private DateTime _lastCombatZoneTickAt = DateTime.MinValue;
+        private double _prevCombatTickMs;
+        private int _townHideoutAttempts;
+        private string _autoRelogStatus = "";
 
         // --- Buff scanner ---
         private bool _buffScanActive;
@@ -161,6 +178,7 @@ namespace AutoExile
                 Stash = _stash,
                 StashIndex = _stashIndex,
                 Faustus = _faustus,
+                MapTrade = _mapTrade,
                 Exploration = _exploration,
                 LootTracker = _lootTracker,
                 Mechanics = _mechanics,
@@ -222,6 +240,7 @@ namespace AutoExile
             _mechanics.Register(new HarvestMechanic());
             _mechanics.Register(new WishesMechanic());
             _mechanics.Register(new EssenceMechanic());
+            _mechanics.Register(new LegionMechanic());
             _mechanics.Register(new RitualMechanic());
             _mechanics.Register(new AuguryMechanic());
 
@@ -294,7 +313,7 @@ namespace AutoExile
             };
 
             // Wire map completion callback → data store runs.jsonl
-            _lootTracker.OnMapCompleted = () =>
+            _lootTracker.OnMapCompleted = deaths =>
             {
                 if (_dataStore == null) return;
                 var area = !string.IsNullOrEmpty(_activeRunArea)
@@ -305,8 +324,19 @@ namespace AutoExile
 
                 double runChaos = Math.Max(0, _lootTracker.TotalChaosValue - _activeRunStartChaos);
                 int runItems = Math.Max(0, _lootTracker.TotalItemsLooted - _activeRunStartItems);
-                _dataStore.EndRun(_activeRunId, highestWave: 0, deaths: 0,
+                _dataStore.EndRun(_activeRunId, highestWave: 0, deaths: deaths,
                     totalChaos: runChaos, itemsLooted: runItems, completed: true);
+                _activeRunId = 0;
+                _activeRunArea = "";
+            };
+
+            _lootTracker.OnMapAbandoned = deaths =>
+            {
+                if (_dataStore == null || _activeRunId == 0) return;
+                double runChaos = Math.Max(0, _lootTracker.TotalChaosValue - _activeRunStartChaos);
+                int runItems = Math.Max(0, _lootTracker.TotalItemsLooted - _activeRunStartItems);
+                _dataStore.EndRun(_activeRunId, highestWave: 0, deaths: deaths,
+                    totalChaos: runChaos, itemsLooted: runItems, completed: false);
                 _activeRunId = 0;
                 _activeRunArea = "";
             };
@@ -339,10 +369,22 @@ namespace AutoExile
                 _webServer.ScanNearbyMonsters = () => RunOnTickThread(ScanNearbyMonstersForWebUI, new List<(string, string, float)>());
                 _webServer.GetPlayerBuffs = () => RunOnTickThread(GetPlayerBuffsForWebUI, new List<string>());
                 _webServer.GetDebugState = GetDebugStateSafeForWebUI;
+                _webServer.RunOnTick = RunSettingsOnTickAsync;
                 _webServer.Start();
             }
 
             return base.Initialise();
+        }
+
+        private async Task<object> RunSettingsOnTickAsync(Func<object> func)
+        {
+            var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _settingsWorkQueue.Enqueue(() =>
+            {
+                try { tcs.TrySetResult(func()); }
+                catch (Exception ex) { tcs.TrySetException(ex); }
+            });
+            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
         }
 
         private T RunOnTickThread<T>(Func<T> func, T fallback, int timeoutMs = 1500)
@@ -433,6 +475,7 @@ namespace AutoExile
 
             var invItems = new List<object>();
             var flasks = new List<object>();
+            var equipped = new List<object>();
             try
             {
                 var inventories = gc.IngameState?.ServerData?.PlayerInventories;
@@ -468,13 +511,29 @@ namespace AutoExile
                             foreach (var slot in inv.InventorySlotItems)
                             {
                                 var item = slot?.Item;
-                                if (item == null) continue;
+                                if (slot == null || item == null) continue;
                                 item.TryGetComponent<ExileCore.PoEMemory.Components.Base>(out var b);
                                 flasks.Add(new
                                 {
                                     slot = slot.PosX + 1,
                                     path = item.Path ?? "",
                                     baseName = b?.Name ?? "",
+                                });
+                            }
+                        }
+                        else if (inv.InventSlot != ExileCore.Shared.Enums.InventorySlotE.StashInventoryId &&
+                                 inv.InventorySlotItems != null && inv.InventorySlotItems.Count > 0)
+                        {
+                            foreach (var slot in inv.InventorySlotItems)
+                            {
+                                var item = slot?.Item;
+                                if (slot == null || item == null) continue;
+                                item.TryGetComponent<ExileCore.PoEMemory.Components.Base>(out var b);
+                                equipped.Add(new
+                                {
+                                    slot = inv.InventSlot.ToString(),
+                                    baseName = b?.Name ?? "",
+                                    path = item.Path ?? "",
                                 });
                             }
                         }
@@ -509,6 +568,7 @@ namespace AutoExile
                 atlasMapDeviceActivateVisible = ui?.Atlas?.MapDeviceWindow?.ActivateButton?.IsVisible == true,
                 mapDeviceActivateVisible = ui?.MapDeviceWindow?.ActivateButton?.IsVisible == true,
                 auguryVisible = ui?.AuguryFateWindow?.IsVisible == true,
+                isEscapeState = gc.Game?.IsEscapeState == true,
                 groundLabelsCount = ui?.ItemsOnGroundLabelsVisible?.Count ?? 0,
                 stashTabCount = ui?.StashElement?.TotalStashes ?? 0,
                 stashActiveIndex = ui?.StashElement?.IndexVisibleStash ?? -1,
@@ -517,22 +577,26 @@ namespace AutoExile
             var stashItems = new List<object>();
             try
             {
+                var wr = gc.Window.GetWindowRectangle();
                 var visStash = ui?.StashElement?.VisibleStash;
                 if (ui?.StashElement?.IsVisible == true && visStash?.VisibleInventoryItems != null)
                 {
-                    foreach (var el in visStash.VisibleInventoryItems.Take(60))
+                    foreach (var el in visStash.VisibleInventoryItems.Take(80))
                     {
                         var item = el?.Item;
                         if (item == null) continue;
                         item.TryGetComponent<ExileCore.PoEMemory.Components.Base>(out var b);
                         item.TryGetComponent<ExileCore.PoEMemory.Components.Stack>(out var s);
                         item.TryGetComponent<ExileCore.PoEMemory.Components.Mods>(out var m);
+                        var r = el!.GetClientRect();
                         stashItems.Add(new
                         {
                             path = item.Path ?? "",
                             baseName = b?.Name ?? "",
                             stack = s?.Size ?? 1,
                             identified = m?.Identified ?? true,
+                            absX = (int)(wr.X + r.Center.X),
+                            absY = (int)(wr.Y + r.Center.Y),
                         });
                     }
                 }
@@ -593,6 +657,74 @@ namespace AutoExile
                     atlasDebug["mapDeviceWinActVis"] = atlas.MapDeviceWindow?.ActivateButton?.IsVisible == true;
                     atlasDebug["mapDeviceWinActActive"] = atlas.MapDeviceWindow?.ActivateButton?.IsActive == true;
                     atlasDebug["mapDeviceWinMapSlotCc"] = atlas.MapDeviceWindow?.MapSlot?.ChildCount ?? -1;
+                    try
+                    {
+                        var texts = new List<string>();
+                        void CollectTexts(ExileCore.PoEMemory.Element? el, int depth)
+                        {
+                            if (el == null || !el.IsVisible || depth > 7 || texts.Count >= 35) return;
+                            var t = el.Text?.Trim();
+                            if (!string.IsNullOrEmpty(t)) texts.Add($"[d{depth}] {t}");
+                            var kids = el.Children;
+                            if (kids == null) return;
+                            for (int k = 0; k < kids.Count && texts.Count < 35; k++)
+                                CollectTexts(kids[k], depth + 1);
+                        }
+                        CollectTexts(atlas.MapDeviceWindow, 0);
+                        atlasDebug["mapDeviceWinTexts"] = texts;
+
+                        // Compact UI tree of atlas.MapDeviceWindow for PoE 3.30 Thread slot discovery
+                        var winTree = new List<string>();
+                        void DumpTree(ExileCore.PoEMemory.Element? el, string path, int depth)
+                        {
+                            if (el == null || depth > 7 || winTree.Count >= 180) return;
+                            var r = el.GetClientRect();
+                            var t = el.Text?.Trim();
+                            var tex = el.TextureName;
+                            if (!string.IsNullOrEmpty(tex))
+                            {
+                                var slash = tex.LastIndexOf('/');
+                                if (slash >= 0 && slash + 1 < tex.Length) tex = tex.Substring(slash + 1);
+                            }
+                            var tip = "";
+                            try { tip = el.Tooltip?.Text?.Trim() ?? ""; } catch { }
+                            var entPath = "";
+                            try
+                            {
+                                var ent = el.Entity ?? el.AsObject<ExileCore.PoEMemory.Elements.InventoryElements.NormalInventoryItem>()?.Item;
+                                if (ent != null && ent.IsValid) entPath = ent.Path ?? "";
+                            }
+                            catch { }
+                            var info = $"{path} v={(el.IsVisible ? 1 : 0)} a={(el.IsActive ? 1 : 0)} cc={el.ChildCount} r=({r.X:F0},{r.Y:F0},{r.Width:F0}x{r.Height:F0})";
+                            if (!string.IsNullOrEmpty(t)) info += $" txt='{t}'";
+                            if (!string.IsNullOrEmpty(entPath)) info += $" ent='{entPath}'";
+                            if (!string.IsNullOrEmpty(tex)) info += $" tex='{tex}'";
+                            if (!string.IsNullOrEmpty(tip)) info += $" tip='{tip.Replace("\n", " ")}'";
+                            winTree.Add(info);
+                            var kids = el.Children;
+                            if (kids == null) return;
+                            for (int k = 0; k < kids.Count && winTree.Count < 180; k++)
+                                DumpTree(kids[k], $"{path}.{k}", depth + 1);
+                        }
+                        DumpTree(atlas.MapDeviceWindow, "mdw", 0);
+                        atlasDebug["mapDeviceWinTree"] = winTree;
+
+                        var slot = atlas.MapDeviceWindow?.MapSlot;
+                        if (slot != null && slot.ChildCount >= 2)
+                        {
+                            var itemEl = slot.GetChildAtIndex(1)?.AsObject<ExileCore.PoEMemory.Elements.InventoryElements.NormalInventoryItem>();
+                            var ent = itemEl?.Entity;
+                            atlasDebug["mapDeviceSlotItem"] = new
+                            {
+                                path = ent?.Path ?? "",
+                                tier = ent != null ? Systems.StashSystem.GetMapTier(ent) : 0,
+                                rarity = ent != null && ent.TryGetComponent<ExileCore.PoEMemory.Components.Mods>(out var sm) ? sm.ItemRarity.ToString() : "",
+                                baseName = ent != null && ent.TryGetComponent<ExileCore.PoEMemory.Components.Base>(out var sb) ? sb.Name : "",
+                            };
+                        }
+                    }
+                    catch { }
+                    atlasDebug["stashTabNames"] = gc.IngameState?.IngameUi?.StashElement?.Inventories?.Select(inv => inv?.TabName ?? "").ToList() ?? new List<string>();
                     atlasDebug["winSize"] = new { x = (int)winRect.X, y = (int)winRect.Y, w = (int)winRect.Width, h = (int)winRect.Height };
                 }
             }
@@ -601,9 +733,137 @@ namespace AutoExile
                 atlasDebug["error"] = ex.Message;
             }
 
+            // Read-only Trade Market / Offline Merchant / Gold UI diagnostics (for PoE 3.30 async map buying)
+            var tradeDebug = new Dictionary<string, object>();
+            try
+            {
+                tradeDebug["gold"] = gc.IngameState?.ServerData?.Gold ?? 0;
+                tradeDebug["marketSearchVis"] = ui?.MarketSearchPanel?.IsVisible == true;
+                tradeDebug["marketResultsVis"] = ui?.MarketSearchResultsPanel?.IsVisible == true;
+                tradeDebug["offlineMerchantVis"] = ui?.OfflineMerchantPanel?.IsVisible == true;
+                tradeDebug["purchaseWindowVis"] = ui?.PurchaseWindow?.IsVisible == true;
+                tradeDebug["currencyExchangeVis"] = ui?.CurrencyExchangePanel?.IsVisible == true;
+                tradeDebug["npcDialogVis"] = ui?.NpcDialog?.IsVisible == true;
+
+                var npcs = new List<object>();
+                var pPos = gc.Player.GridPosNum;
+                foreach (var e in gc.EntityListWrapper.OnlyValidEntities)
+                {
+                    if (e.Type != ExileCore.Shared.Enums.EntityType.Npc) continue;
+                    var ep = e.Path ?? "";
+                    var en = e.RenderName ?? "";
+                    if (ep.Contains("Faustus", StringComparison.OrdinalIgnoreCase) ||
+                        en.Contains("Faustus", StringComparison.OrdinalIgnoreCase) ||
+                        ep.Contains("Kirac", StringComparison.OrdinalIgnoreCase) ||
+                        en.Contains("Kirac", StringComparison.OrdinalIgnoreCase))
+                    {
+                        npcs.Add(new
+                        {
+                            id = e.Id,
+                            name = en,
+                            path = ep,
+                            x = (int)e.GridPosNum.X,
+                            y = (int)e.GridPosNum.Y,
+                            dist = Math.Round(System.Numerics.Vector2.Distance(pPos, e.GridPosNum), 1),
+                        });
+                    }
+                }
+                tradeDebug["npcs"] = npcs;
+
+                static List<string> DumpVisibleTree(ExileCore.PoEMemory.Element? root, string prefix, int maxNodes = 280)
+                {
+                    var list = new List<string>();
+                    if (root == null || !root.IsVisible) return list;
+                    void Walk(ExileCore.PoEMemory.Element? el, string path, int depth)
+                    {
+                        if (el == null || !el.IsVisible || depth > 14 || list.Count >= maxNodes) return;
+                        var r = el.GetClientRect();
+                        var t = el.TextNoTags?.Trim();
+                        var entName = "";
+                        try
+                        {
+                            var ent = el.Entity ?? el.AsObject<ExileCore.PoEMemory.Elements.InventoryElements.NormalInventoryItem>()?.Item;
+                            if (ent != null && ent.IsValid)
+                            {
+                                ent.TryGetComponent<ExileCore.PoEMemory.Components.Base>(out var b);
+                                int tier = Systems.StashSystem.GetMapTier(ent);
+                                entName = $"{b?.Name ?? ent.Path}{(tier > 0 ? $"(T{tier})" : "")}";
+                            }
+                        }
+                        catch { }
+                        if (!string.IsNullOrEmpty(t) || !string.IsNullOrEmpty(entName) || depth <= 4 || el.ChildCount == 0)
+                        {
+                            var line = $"{path} cc={el.ChildCount} r=({r.X:F0},{r.Y:F0},{r.Width:F0}x{r.Height:F0})";
+                            if (!string.IsNullOrEmpty(t)) line += $" txt='{t.Replace("\n", " | ")}'";
+                            if (!string.IsNullOrEmpty(entName)) line += $" ent='{entName}'";
+                            list.Add(line);
+                        }
+                        var kids = el.Children;
+                        if (kids == null) return;
+                        for (int i = 0; i < kids.Count && list.Count < maxNodes; i++)
+                            Walk(kids[i], $"{path}.{i}", depth + 1);
+                    }
+                    Walk(root, prefix, 0);
+                    return list;
+                }
+
+                if (ui?.MarketSearchPanel?.IsVisible == true)
+                    tradeDebug["marketSearchTree"] = DumpVisibleTree(ui.MarketSearchPanel, "ms");
+                if (ui?.MarketSearchResultsPanel?.IsVisible == true)
+                {
+                    tradeDebug["marketResultsTree"] = DumpVisibleTree(ui.MarketSearchResultsPanel, "mr");
+                    try
+                    {
+                        var btnContainer = ui.MarketSearchResultsPanel.GetChildFromIndices(1, 3, 1, 0, 0, 0, 1, 2, 0, 4);
+                        if (btnContainer?.Children != null)
+                        {
+                            var btns = new List<string>();
+                            for (int bi = 0; bi < btnContainer.Children.Count; bi++)
+                            {
+                                var b = btnContainer.Children[bi];
+                                if (b == null) continue;
+                                var br = b.GetClientRect();
+                                var tip = b.Tooltip?.TextNoTags ?? "";
+                                if (string.IsNullOrEmpty(tip) && b.Tooltip?.Children != null)
+                                    tip = string.Join(" | ", b.Tooltip.Children.Select(c => c?.TextNoTags ?? "").Where(s => !string.IsNullOrWhiteSpace(s)));
+                                btns.Add($"btn[{bi}] vis={b.IsVisible} r=({br.X:F0},{br.Y:F0},{br.Width:F0}x{br.Height:F0}) tex='{b.TextureName}' tip='{tip}'");
+                            }
+                            tradeDebug["row0Buttons"] = btns;
+                        }
+                    }
+                    catch { }
+                }
+                if (ui?.OfflineMerchantPanel?.IsVisible == true)
+                    tradeDebug["offlineMerchantTree"] = DumpVisibleTree(ui.OfflineMerchantPanel, "om", maxNodes: 350);
+                if (ui?.PurchaseWindow?.IsVisible == true)
+                    tradeDebug["purchaseWindowTree"] = DumpVisibleTree(ui.PurchaseWindow, "pw");
+                try
+                {
+                    var hov = gc.IngameState?.UIHoverElement;
+                    if (hov != null)
+                    {
+                        var hr = hov.GetClientRect();
+                        tradeDebug["hover"] = new
+                        {
+                            r = $"{hr.X:F0},{hr.Y:F0},{hr.Width:F0}x{hr.Height:F0}",
+                            txt = hov.TextNoTags ?? "",
+                            tex = hov.TextureName ?? "",
+                            tip = hov.Tooltip?.TextNoTags ?? "",
+                            tipKids = hov.Tooltip?.Children?.Select(c => c?.TextNoTags ?? "").Where(s => !string.IsNullOrWhiteSpace(s)).ToList(),
+                        };
+                    }
+                }
+                catch { }
+            }
+            catch (Exception ex)
+            {
+                tradeDebug["error"] = ex.Message;
+            }
+
             object? playerDiag = null;
             object? resurrectDiag = null;
             var skillsDetailed = new List<object>();
+            var actorSkillsAll = new List<object>();
             try
             {
                 var p = gc.Player;
@@ -639,6 +899,22 @@ namespace AutoExile
                 };
 
                 var barIds = gc.IngameState?.ServerData?.SkillBarIds;
+                if (pActor?.ActorSkills != null)
+                {
+                    foreach (var s in pActor.ActorSkills)
+                    {
+                        actorSkillsAll.Add(new
+                        {
+                            id = (int)s.Id,
+                            idU16 = (ushort)s.Id,
+                            name = s.Name ?? "",
+                            internalName = s.InternalName ?? "",
+                            slotIdx = s.SkillSlotIndex,
+                            onBar = s.IsOnSkillBar,
+                            canBeUsed = s.CanBeUsed,
+                        });
+                    }
+                }
                 if (barIds != null && pActor?.ActorSkills != null)
                 {
                     var map = new Dictionary<int, ExileCore.PoEMemory.MemoryObjects.ActorSkill>();
@@ -672,6 +948,8 @@ namespace AutoExile
                 player = playerDiag,
                 resurrect = resurrectDiag,
                 skillsDetailed,
+                actorSkillsAll,
+                equipped,
                 botInput = new
                 {
                     backgroundMode = BotInput.BackgroundMode,
@@ -699,6 +977,7 @@ namespace AutoExile
                 tileMap = new { isLoaded = _tileMap.IsLoaded, tileCount = _tileMap.TileCount, loadedArea = _tileMap.LoadedArea },
                 ui = uiState,
                 atlasDebug,
+                tradeDebug,
                 inventoryCount = invItems.Count,
                 inventory = invItems,
                 flasks,
@@ -753,10 +1032,11 @@ namespace AutoExile
             // and never collides with a previous map or a same-named sub-zone.
             if (_lastAreaHash != 0 && !string.IsNullOrEmpty(previousAreaName) && _exploration.IsInitialized)
             {
-                // Force-complete active mechanic before caching — if the mechanic
-                // sent us through a portal (e.g., Wishes), it should be done
-                // so it doesn't re-detect when we return
-                _mechanics.ForceCompleteActive();
+                // Only force-complete active mechanic on non-hideout transitions (e.g., sub-zone portals).
+                // On death return to hideout, preserve the active mechanic so Harvest/etc. can be finished on re-entry.
+                bool goingToHideout = currentArea.Contains("Hideout", StringComparison.OrdinalIgnoreCase);
+                if (!goingToHideout)
+                    _mechanics.ForceCompleteActive();
 
                 _areaStateCache[_lastAreaHash] = new AreaStateCache
                 {
@@ -817,7 +1097,7 @@ namespace AutoExile
             _combat.ClearUnreachable();
             _combat.RefreshKeybindings(GameController);
             _altarHandler.Reset();
-            _lootTracker.OnAreaChanged();
+            _lootTracker.OnAreaChanged(currentHash);
             ClearMinimapIcons();
             ScanMinimapIcons();
 
@@ -866,19 +1146,50 @@ namespace AutoExile
 
         public override Job Tick()
         {
-            if (Settings?.Enable?.Value != true || GameController == null || !GameController.InGame)
+            if (Settings?.Enable?.Value != true || GameController == null)
                 return base.Tick();
+
+            if (!GameController.InGame)
+            {
+                try { TickWebServer(); } catch { }
+                try { TickOutOfGameRelog(); } catch { }
+                return base.Tick();
+            }
 
             try
             {
+                long tickStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 TickSafe();
+                if (Settings.Running.Value)
+                {
+                    double tickMs = (System.Diagnostics.Stopwatch.GetTimestamp() - tickStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    double deltaMs = GameController.DeltaTime;
+                    if (double.IsFinite(tickMs) && tickMs >= 0.0)
+                        _perf.RecordValue("bot.tickMs", tickMs);
+                    if (double.IsFinite(deltaMs) && deltaMs > 0.0 && deltaMs < 5000.0)
+                        _perf.RecordValue("game.deltaMs", deltaMs);
+                }
             }
             catch (Exception ex)
             {
+                // Safety: never leave movement or channeling keys stuck down after an unhandled tick error
+                try
+                {
+                    Systems.BotInput.CancelPendingInputs();
+                    if (Systems.BotInput.IsMovementActive)
+                        Systems.BotInput.StopMovement();
+                    if (Systems.BotInput.HasHeldKeys)
+                        Systems.BotInput.ReleaseAllKeys();
+                }
+                catch { }
+
                 if ((DateTime.Now - _lastTickErrorLog).TotalSeconds >= 5)
                 {
                     _lastTickErrorLog = DateTime.Now;
-                    LogError($"[AutoExile] Tick error: {ex.Message}");
+                    var frames = ex.StackTrace?.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                        .Take(4)
+                        .Select(f => f.Trim()) ?? Array.Empty<string>();
+                    LogError($"[AutoExile] Tick error: {ex.Message} | {string.Join(" <= ", frames)}");
                 }
             }
 
@@ -903,6 +1214,9 @@ namespace AutoExile
             if (Settings.Running.Value && _runtime.IsExpired(Settings.Run.MaxRuntimeMinutes.Value))
             {
                 Settings.Running.Value = false;
+                Systems.BotInput.CancelPendingInputs();
+                Systems.BotInput.StopMovement();
+                Systems.BotInput.ReleaseAllKeys();
                 LogMessage($"[AutoExile] Max runtime ({Settings.Run.MaxRuntimeMinutes.Value} min) reached — bot stopped");
             }
 
@@ -924,7 +1238,7 @@ namespace AutoExile
             Systems.BotInput.UserMouseYieldSeconds = Settings.UserMouseYieldSeconds.Value;
 
             // Live Win32 emergency stop hotkey (Insert / Pause / F10) — stops immediately on first press
-            if (Systems.BotInput.ConsumeToggleRunningHotkey(Settings.ToggleRunning.Value))
+            if (Systems.BotInput.ConsumeToggleRunningHotkey(Settings.ToggleRunning.Value.Key))
                 ToggleBotRunning("hotkey");
 
             try
@@ -938,11 +1252,20 @@ namespace AutoExile
             // Check live Win32 GetForegroundWindow() in addition to ExileCore's cached flag so
             // physical mouse/key input stops immediately on the very frame PoE loses focus.
             bool isForeground = GameController.IsForeGroundCache && Systems.BotInput.IsRealForeground;
+            if (Settings.Running.Value && !bgMode && !_autoFocusedOnStart && !isForeground &&
+                Systems.BotInput.GameWindowHandle != IntPtr.Zero)
+            {
+                _autoFocusedOnStart = true;
+                if (Systems.BotInput.TryFocusGameWindow())
+                    LogMessage("[AutoExile] Restored focus to Path of Exile window after startup");
+                isForeground = GameController.IsForeGroundCache && Systems.BotInput.IsRealForeground;
+            }
             Systems.BotInput.GameIsForeground = isForeground || (bgMode && Systems.BotInput.GameWindowHandle != IntPtr.Zero);
             if (!isForeground && !bgMode)
             {
                 if (_wasForeground || Systems.BotInput.IsMovementActive || Systems.BotInput.HasHeldKeys)
                 {
+                    Systems.BotInput.CancelPendingInputs();
                     Systems.BotInput.ReleaseAllKeys();
                     Systems.BotInput.StopMovement();
                     Systems.BotInput.ResetUserMouseTracking();
@@ -1016,12 +1339,36 @@ namespace AutoExile
             _navigation.PathMergeThreshold = Settings.Build.PathMergeThreshold.Value;
             BotInput.ActionCooldownMs = Settings.ActionCooldownMs.Value;
             BotInput.WindowRect = GameController.Window.GetWindowRectangleTimeCache;
+            BotInput.SafetyLog = msg => LogMessage(msg);
+            // Update Equipment Paperdoll click-protection rectangle every tick while InventoryPanel is open
+            try
+            {
+                var invPanel = GameController.IngameState?.IngameUi?.InventoryPanel;
+                if (invPanel?.IsVisible == true)
+                {
+                    var wr = BotInput.WindowRect;
+                    var pr = invPanel.GetClientRect();
+                    var bag = invPanel[ExileCore.Shared.Enums.InventoryIndex.PlayerInventory];
+                    var br = bag?.GetClientRect() ?? SharpDX.RectangleF.Empty;
+                    float topY = wr.Y + pr.Y - 6f;
+                    float botY = (br.Height > 40f && br.Y > pr.Y + 40f)
+                        ? (wr.Y + br.Y - 4f)
+                        : (wr.Y + pr.Y + pr.Height * 0.54f);
+                    BotInput.ProtectedEquipmentAbsRect = new SharpDX.RectangleF(
+                        wr.X + pr.X - 6f, topY, pr.Width + 12f, Math.Max(0f, botY - topY));
+                }
+                else
+                {
+                    BotInput.ProtectedEquipmentAbsRect = SharpDX.RectangleF.Empty;
+                }
+            }
+            catch { BotInput.ProtectedEquipmentAbsRect = SharpDX.RectangleF.Empty; }
             BotInput.TickHeldKeys(); // Safety watchdog — auto-release stale held keys
             BotInput.TickMovementLayer(); // Auto-resume movement after discrete actions
 
             // Sync primary movement key from skill config → NavigationSystem + CombatSystem
             var primaryMove = Settings.Build.GetPrimaryMovement();
-            _navigation.MoveKey = primaryMove?.Key.Value ?? Keys.T;
+            _navigation.MoveKey = primaryMove?.Key.Value.Key ?? Keys.T;
 
             // Ensure skill bar is always up to date — NavigationSystem needs MovementSkills
             // for dash-for-speed even when combat is disabled by the active mode
@@ -1074,6 +1421,8 @@ namespace AutoExile
             // Sync loot settings
             _loot.SkipLowValueUniques = Settings.Loot.SkipLowValueUniques.Value;
             _loot.MinUniqueChaosValue = Settings.Loot.MinUniqueChaosValue.Value;
+            _loot.MinUniqueDivineValue = Settings.Loot.MinUniqueDivineValue.Value;
+            _loot.SkipUnpricedUniques = Settings.Loot.SkipUnpricedUniques.Value;
             _loot.MinChaosPerSlot = Settings.Loot.MinChaosPerSlot.Value;
             _loot.IgnoreQuestItems = Settings.Loot.IgnoreQuestItems.Value;
             _loot.FilterClusterJewels = Settings.Loot.FilterClusterJewels.Value;
@@ -1190,22 +1539,108 @@ namespace AutoExile
             if ((DateTime.Now - _areaChangedAt).TotalSeconds < AreaSettleSeconds)
                 return;
 
+            // Reset out-of-game relog counters once safely back in-game
+            _relogLastScreen = "";
+            _relogAttempts = 0;
+            _relogBackoffUntil = DateTime.MinValue;
+            _autoRelogStatus = "";
+
+            // Auto-return from Town to Hideout via /hideout (e.g. after disconnect + auto-relog).
+            // Never interfere with modes that intentionally operate in town/Rogue Harbour.
+            var curArea = GameController.Area?.CurrentArea;
+            bool modeUsesTown = _mode is LabyrinthMode || _mode is HeistMode || _mode is FollowerMode;
+            if (Settings.AutoRelogOnDisconnect.Value && !modeUsesTown &&
+                curArea != null && curArea.IsTown && !curArea.IsHideout)
+            {
+                if (_townEnteredAt == DateTime.MinValue)
+                {
+                    _townEnteredAt = DateTime.Now;
+                    _townHideoutAttempts = 0;
+                }
+                if ((DateTime.Now - _townEnteredAt).TotalSeconds >= 2.0 &&
+                    (DateTime.Now - _lastHideoutCmdAt).TotalSeconds >= (_townHideoutAttempts >= 5 ? 20.0 : 7.5) &&
+                    BotInput.CanAct && !BotInput.IsBatchRunning)
+                {
+                    // Close any open town UI first so Enter opens chat reliably
+                    var townUi = GameController.IngameState?.IngameUi;
+                    if (townUi?.StashElement?.IsVisible == true ||
+                        townUi?.InventoryPanel?.IsVisible == true ||
+                        townUi?.NpcDialog?.IsVisible == true)
+                    {
+                        BotInput.PressKey(System.Windows.Forms.Keys.Space);
+                    }
+                    else if (BotInput.SendChatCommand("/hideout"))
+                    {
+                        _lastHideoutCmdAt = DateTime.Now;
+                        _townHideoutAttempts++;
+                        LogMessage($"[AutoExile] In town ('{curArea.Name}') — sent /hideout via chat (attempt #{_townHideoutAttempts})");
+                    }
+                }
+                _autoRelogStatus = $"In town ({curArea.Name}) — teleporting to hideout (/hideout)";
+                return;
+            }
+            else
+            {
+                _townEnteredAt = DateTime.MinValue;
+                _townHideoutAttempts = 0;
+            }
+
             // Emergency Life/Mana flasks ALWAYS run in combat zones, even during the 50ms CanTick floor
             // or post-action cooldown, so survival flasks are never delayed by recent input events.
             // emergencyOnly=true ensures utility flasks never steal CanAct before mode/mechanic clicks.
-            var curArea = GameController.Area?.CurrentArea;
             if (GameController.Player?.IsAlive == true && curArea != null && !curArea.IsHideout && !curArea.IsTown)
+            {
                 _combat.TickFlasks(GameController, Settings.Build, emergencyOnly: true);
 
-            // Hard floor — if raw input was sent very recently (async completion,
-            // movement layer resume, etc.), skip all mode/nav/combat logic this tick.
-            // This prevents input floods from race conditions between fire-and-forget
-            // async actions and synchronous tick logic that both pass CanAct.
-            if (!BotInput.CanTick)
-                return;
+                // Anti-lag momentum brake for Ranged builds: always refresh threat scan after a slow tick
+                // (>=110ms), but only kill Move-Only (T) when threats are present or on a sudden lag spike
+                // after normal frames — never continuously during sustained low FPS with zero monsters.
+                var nowTick = DateTime.Now;
+                if (_combat.Profile.Positioning == CombatPositioning.Ranged &&
+                    _lastCombatZoneTickAt != DateTime.MinValue)
+                {
+                    double tickGapMs = (nowTick - _lastCombatZoneTickAt).TotalMilliseconds;
+                    if (tickGapMs >= 110.0)
+                    {
+                        _combat.InvalidateThreatScan();
+                        bool hasThreat = _combat.InCombat || _combat.NearbyMonsterCount > 0 || _threat.DodgeUrgent;
+                        bool suddenLagSpike = tickGapMs >= 250.0 && _prevCombatTickMs > 0.0 && _prevCombatTickMs < 90.0;
+                        if (hasThreat || suddenLagSpike)
+                            BotInput.StopMovement();
+                    }
+                    _prevCombatTickMs = tickGapMs;
+                }
+                _lastCombatZoneTickAt = nowTick;
+            }
+            else
+            {
+                _lastCombatZoneTickAt = DateTime.MinValue;
+                _prevCombatTickMs = 0.0;
+            }
 
-            // Tick threat detection (dodge signals consumed by modes)
+            // ALWAYS tick threat detection BEFORE the HardFloorMs gate so volatile daemons,
+            // slams, and explosions are detected with zero 50ms input-blackout delay!
+            _threat.IsRangedBuild = _combat.Profile.Positioning == CombatPositioning.Ranged;
             _threat.Tick(GameController);
+            _combat.Threats = _threat;
+            _navigation.SetHazardZones(_threat.ActiveHazardZones);
+            _navigation.SetThreatMap(_threatMap);
+
+            // Hard floor — if raw input was sent very recently (async completion,
+            // movement layer resume, etc.), skip routine tick logic.
+            // Survival exception: NEVER skip a tick when ThreatSystem signals an urgent dodge
+            // or a Ranged build has a melee emergency (< 26g) requiring instant blink/kite!
+            bool urgentSurvivalBypass = _threat.DodgeUrgent;
+            if (!urgentSurvivalBypass &&
+                _combat.Profile.Positioning == CombatPositioning.Ranged &&
+                _combat.NearestMonsterPos.HasValue && GameController.Player != null)
+            {
+                var pGridNow = new System.Numerics.Vector2(GameController.Player.GridPosNum.X, GameController.Player.GridPosNum.Y);
+                if (System.Numerics.Vector2.Distance(pGridNow, _combat.NearestMonsterPos.Value) < 26f)
+                    urgentSurvivalBypass = true;
+            }
+            if (!BotInput.CanTick && !urgentSurvivalBypass)
+                return;
 
             // Maven fight recorder — always runs, independent of bot mode
             _mavenRecorder.Tick(GameController);
@@ -1279,6 +1714,7 @@ namespace AutoExile
             }
             else
             {
+                BotInput.CancelPendingInputs();
                 BotInput.StopMovement();
                 BotInput.ReleaseAllKeys();
                 BotInput.ResetUserMouseTracking();
@@ -1293,111 +1729,203 @@ namespace AutoExile
             }
         }
 
+        /// <summary>
+        /// Handles automatic reconnection when disconnected to PoE's Login or Character Select screen
+        /// while the bot is running. Never stores passwords — uses PoE's Saved Login Details and
+        /// the pre-selected active character (LOG IN -> PLAY).
+        /// </summary>
+        private void TickOutOfGameRelog()
+        {
+            // Release any lingering movement/held keys immediately upon leaving game
+            if (BotInput.IsMovementActive) BotInput.StopMovement();
+            if (BotInput.HasHeldKeys) BotInput.ReleaseAllKeys();
+
+            // Always allow emergency stop hotkey (Insert / Pause / F10) even on Login / CharSelect
+            if (BotInput.ConsumeToggleRunningHotkey(Settings.ToggleRunning.Value.Key))
+                ToggleBotRunning("hotkey");
+
+            // Keep Web UI responsive when out of game
+            try
+            {
+                _webServer?.UpdateStatus(new BotStatusSnapshot
+                {
+                    Running = Settings.Running.Value,
+                    InGame = false,
+                    Mode = _mode?.Name ?? "Idle",
+                    Phase = "AutoRelog",
+                    Status = string.IsNullOrEmpty(_autoRelogStatus) ? "Not in game" : _autoRelogStatus,
+                    Area = _relogLastScreen,
+                });
+            }
+            catch { }
+
+            if (!Settings.Running.Value || !Settings.AutoRelogOnDisconnect.Value)
+                return;
+
+            var game = GameController?.Game;
+            if (game == null) return;
+
+            bool isLoading = game.IsLoadingState || GameController!.IsLoading;
+            bool isLogin = game.IsLoginState;
+            bool isCharSelect = game.IsSelectCharacterState;
+
+            string screen = isLoading ? "Loading"
+                : isLogin ? "Login"
+                : isCharSelect ? "CharacterSelect"
+                : "PreGame";
+
+            if (screen != _relogLastScreen)
+            {
+                _relogLastScreen = screen;
+                _relogStateEnteredAt = DateTime.Now;
+                _relogAttempts = 0;
+                LogMessage($"[AutoExile] AutoRelog: detected screen '{screen}'");
+            }
+
+            if (isLoading || (!isLogin && !isCharSelect))
+            {
+                _autoRelogStatus = $"Auto-Relog: {screen}...";
+                return;
+            }
+
+            if (DateTime.Now < _relogBackoffUntil)
+            {
+                var rem = (_relogBackoffUntil - DateTime.Now).TotalSeconds;
+                _autoRelogStatus = $"Auto-Relog ({screen}): waiting {rem:F0}s before retry";
+                return;
+            }
+
+            // Ensure PoE window handle and foreground focus
+            try
+            {
+                var hwnd = GameController?.Window?.Process?.MainWindowHandle ?? IntPtr.Zero;
+                if (hwnd != IntPtr.Zero) BotInput.GameWindowHandle = hwnd;
+            }
+            catch { }
+
+            bool bgMode = Settings.BackgroundMode.Value;
+            BotInput.BackgroundMode = bgMode;
+            if (!bgMode && !BotInput.IsRealForeground && BotInput.GameWindowHandle != IntPtr.Zero)
+                BotInput.TryFocusGameWindow();
+            BotInput.GameIsForeground = bgMode
+                ? BotInput.GameWindowHandle != IntPtr.Zero
+                : BotInput.IsRealForeground;
+
+            if (!BotInput.GameIsForeground || !BotInput.CanAct || BotInput.IsBatchRunning)
+                return;
+
+            var now = DateTime.Now;
+            double inScreenSec = (now - _relogStateEnteredAt).TotalSeconds;
+            double sinceActionSec = (now - _relogLastActionAt).TotalSeconds;
+
+            SharpDX.RectangleF winRect = default;
+            try { winRect = GameController?.Window?.GetWindowRectangle() ?? default; } catch { }
+            if (winRect.Width < 100f || winRect.Height < 100f)
+                BotInput.TryGetClientScreenRect(out winRect);
+            if (winRect.Width < 100f || winRect.Height < 100f)
+                return;
+
+            if (isLogin)
+            {
+                if (inScreenSec < 3.0 || sinceActionSec < 4.5)
+                {
+                    _autoRelogStatus = "Auto-Relog: Login screen — waiting...";
+                    return;
+                }
+
+                if (_relogAttempts >= 12)
+                {
+                    _relogAttempts = 0;
+                    _relogBackoffUntil = now.AddSeconds(45);
+                    LogMessage("[AutoExile] AutoRelog: Login did not advance after 12 attempts — pausing 45s");
+                    return;
+                }
+
+                // Alternate clicking LOG IN (right column of login box) and pressing Enter/Space
+                // so any "An unexpected disconnection occurred [OK]" popup is dismissed first.
+                int step = _relogAttempts % 4;
+                if (step == 0 || step == 2)
+                {
+                    var loginPos = new Vector2(
+                        winRect.X + winRect.Width * 0.698f,
+                        winRect.Y + winRect.Height * 0.664f);
+                    if (BotInput.Click(loginPos))
+                    {
+                        _relogLastActionAt = now;
+                        _relogAttempts++;
+                        _autoRelogStatus = $"Auto-Relog: Clicking LOG IN (#{_relogAttempts})";
+                        LogMessage($"[AutoExile] AutoRelog: Clicking LOG IN at ({loginPos.X:F0},{loginPos.Y:F0}) (attempt #{_relogAttempts})");
+                    }
+                }
+                else
+                {
+                    var key = step == 1 ? System.Windows.Forms.Keys.Enter : System.Windows.Forms.Keys.Space;
+                    if (BotInput.PressKey(key))
+                    {
+                        _relogLastActionAt = now;
+                        _relogAttempts++;
+                        _autoRelogStatus = $"Auto-Relog: Pressing {key} on Login (#{_relogAttempts})";
+                        LogMessage($"[AutoExile] AutoRelog: Pressing {key} on Login screen (attempt #{_relogAttempts})");
+                    }
+                }
+                return;
+            }
+
+            if (isCharSelect)
+            {
+                if (inScreenSec < 2.5 || sinceActionSec < 4.0)
+                {
+                    _autoRelogStatus = "Auto-Relog: Character Select — waiting...";
+                    return;
+                }
+
+                if (_relogAttempts >= 10)
+                {
+                    _relogAttempts = 0;
+                    _relogBackoffUntil = now.AddSeconds(30);
+                    LogMessage("[AutoExile] AutoRelog: Character Select did not advance after 10 attempts — pausing 30s");
+                    return;
+                }
+
+                // Alternate clicking PLAY (bottom-right) and pressing Enter (resolution-independent)
+                if (_relogAttempts % 2 == 0)
+                {
+                    var playPos = new Vector2(
+                        winRect.X + winRect.Width * 0.920f,
+                        winRect.Y + winRect.Height * 0.854f);
+                    if (BotInput.Click(playPos))
+                    {
+                        _relogLastActionAt = now;
+                        _relogAttempts++;
+                        _autoRelogStatus = $"Auto-Relog: Clicking PLAY (#{_relogAttempts})";
+                        LogMessage($"[AutoExile] AutoRelog: Clicking PLAY at ({playPos.X:F0},{playPos.Y:F0}) (attempt #{_relogAttempts})");
+                    }
+                }
+                else
+                {
+                    if (BotInput.PressKey(System.Windows.Forms.Keys.Enter))
+                    {
+                        _relogLastActionAt = now;
+                        _relogAttempts++;
+                        _autoRelogStatus = $"Auto-Relog: Pressing Enter on Character Select (#{_relogAttempts})";
+                        LogMessage($"[AutoExile] AutoRelog: Pressing Enter on Character Select (attempt #{_relogAttempts})");
+                    }
+                }
+            }
+        }
+
         private void RenderSafe()
         {
-
             // Toggle running hotkey — live Win32 rising-edge check (Insert / Pause / F10)
             // Checked here too so stopping works even if Tick() returned early
-            if (BotInput.ConsumeToggleRunningHotkey(Settings.ToggleRunning.Value))
+            if (BotInput.ConsumeToggleRunningHotkey(Settings.ToggleRunning.Value.Key))
             {
                 ToggleBotRunning("hotkey");
             }
 
-            UpdateDebugRangeCircle();
-
-            // Status overlay
-            var running = Settings.Running.Value;
-            var stopKeyLabel = Settings.ToggleRunning.Value != Keys.None
-                ? $"{Settings.ToggleRunning.Value} / Pause / F10"
-                : "Pause / F10";
-            var color = !running ? SharpDX.Color.Yellow
-                : (BotInput.IsUserMouseYielding ? SharpDX.Color.Orange : SharpDX.Color.LimeGreen);
-            var status = !running
-                ? $"BOT: PAUSED ({_mode.Name})  [{stopKeyLabel} = START]"
-                : (BotInput.IsUserMouseYielding
-                    ? $"BOT: USER MOUSE ({BotInput.UserMouseYieldRemainingSec:F1}s)  [{stopKeyLabel} = STOP]"
-                    : $"BOT: {_mode.Name}  [{stopKeyLabel} = STOP]");
-            Graphics.DrawText(status, new Vector2(100, 80), color);
-
-            // Runtime line — shows elapsed (always) + remaining (when limit set).
-            // Pause time is excluded automatically by RuntimeTracker.
-            var maxMin   = Settings.Run.MaxRuntimeMinutes.Value;
-            var elapsed  = _runtime.ActiveDuration;
-            var elapsedStr = $"{(int)elapsed.TotalHours}:{elapsed.Minutes:D2}";
-            string runtimeText;
-            SharpDX.Color runtimeColor;
-            if (maxMin <= 0)
-            {
-                runtimeText  = $"Runtime: {elapsedStr} (no limit)";
-                runtimeColor = SharpDX.Color.LightGray;
-            }
-            else
-            {
-                var remaining = _runtime.Remaining(maxMin);
-                var remStr = $"{(int)remaining.TotalHours}:{remaining.Minutes:D2}";
-                runtimeText  = $"Runtime: {elapsedStr} / {maxMin / 60}:{(maxMin % 60):D2}  (stopping in {remStr})";
-                // Amber at last 10%, red at last 5 minutes
-                var pctLeft = (double)remaining.TotalMinutes / maxMin;
-                runtimeColor = remaining.TotalMinutes < 5 ? SharpDX.Color.Red
-                            :  pctLeft < 0.10              ? SharpDX.Color.Orange
-                            :                                SharpDX.Color.LightGray;
-            }
-            Graphics.DrawText(runtimeText, new Vector2(100, 96), runtimeColor);
-
-            // Human recorder indicator
-            if (_humanRecorder.IsRecording)
-            {
-                var recText = $"REC  {_humanRecorder.TicksRecorded} ticks";
-                Graphics.DrawText(recText, new Vector2(100, 116), SharpDX.Color.Red);
-            }
-
-            // Loot tracker overlay (top-right area)
+            // Minimal HUD: ONLY compact Divine/h & Chaos/h counter (no clutter overlays)
             var winWidth = GameController.Window.GetWindowRectangle().Width;
-            _lootTracker.Render(Graphics, new Vector2(winWidth - 250, 80));
-
-            // Pass graphics to context for mode rendering
-            _ctx.Graphics = Graphics;
-            _mode.Render(_ctx);
-
-            // Ritual shop overlay — only render when Ritual mechanic is not skipped
-            if (!string.Equals(Settings.Mechanics.Ritual.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
-                RitualMechanic.RenderShopOverlay(_ctx, Graphics, GameController);
-
-            _ctx.Graphics = null;
-
-            // Incubator debug overlay — shows when stash/inventory is open and setting enabled
-            var ingameUi = GameController.IngameState?.IngameUi;
-            if (Settings.DebugIncubatorOverlay.Value && ingameUi != null &&
-                (ingameUi.StashElement?.IsVisible == true ||
-                 ingameUi.InventoryPanel?.IsVisible == true))
-            {
-                _stash.RenderDebugIncubators(Graphics, GameController);
-            }
-
-            // Tile signature overlay (F8)
-            RenderTileSignatures();
-
-            // Boss position overlay (always visible when data exists for current map)
-            RenderBossMarker();
-
-            // Debug range circle overlay
-            if (DateTime.Now < _debugCircleExpiry && _debugCircleRadius > 0 && GameController.Player != null)
-            {
-                var playerPos = GameController.Player.PosNum;
-                var worldRadius = _debugCircleRadius * Systems.Pathfinding.GridToWorld;
-                Graphics.DrawCircleInWorld(
-                    new System.Numerics.Vector3(playerPos.X, playerPos.Y, playerPos.Z),
-                    (float)worldRadius, SharpDX.Color.Yellow, 2f);
-
-                var camera = GameController.IngameState?.Camera;
-                if (camera != null)
-                {
-                    var labelScreen = camera.WorldToScreen(playerPos);
-                    Graphics.DrawText(_debugCircleLabel,
-                        new System.Numerics.Vector2(labelScreen.X - 40, labelScreen.Y - 60),
-                        SharpDX.Color.Yellow);
-                }
-            }
+            _lootTracker.Render(Graphics, new Vector2(Math.Max(20f, winWidth - 190f), 80f));
         }
 
         private void UpdateDebugRangeCircle()
@@ -1492,6 +2020,12 @@ namespace AutoExile
         {
             if (_webServer == null || !_webServer.IsRunning) return;
 
+            // Drain all queued web UI settings/profile mutations on the main thread (unbounded)
+            while (_settingsWorkQueue.TryDequeue(out var settingsWork))
+            {
+                try { settingsWork(); } catch { }
+            }
+
             // Drain any web UI requests that need safe main-thread access to GameController
             int workProcessed = 0;
             while (workProcessed++ < 4 && _tickWorkQueue.TryDequeue(out var work))
@@ -1524,10 +2058,15 @@ namespace AutoExile
                 {
                     case "start":
                         Settings.Running.Value = true;
+                        if (!Settings.BackgroundMode.Value)
+                            Systems.BotInput.TryFocusGameWindow();
                         if (!_lootTracker.IsActive) _lootTracker.StartSession();
                         break;
                     case "stop":
                         Settings.Running.Value = false;
+                        Systems.BotInput.CancelPendingInputs();
+                        Systems.BotInput.StopMovement();
+                        Systems.BotInput.ReleaseAllKeys();
                         if (_lootTracker.IsActive) _lootTracker.StopSession();
                         break;
                     case "setMode":
@@ -1726,13 +2265,16 @@ namespace AutoExile
 
         private void ShutdownPluginState(string reason)
         {
+            BotInput.CancelPendingInputs();
+
             try
             {
                 if (_dataStore != null && _activeRunId > 0)
                 {
                     double runChaos = Math.Max(0, _lootTracker.TotalChaosValue - _activeRunStartChaos);
                     int runItems = Math.Max(0, _lootTracker.TotalItemsLooted - _activeRunStartItems);
-                    _dataStore.EndRun(_activeRunId, highestWave: 0, deaths: 0,
+                    int shutdownDeaths = (_mode as Modes.WaveFarm.WaveFarmMode)?.DeathsThisMap ?? 0;
+                    _dataStore.EndRun(_activeRunId, highestWave: 0, deaths: shutdownDeaths,
                         totalChaos: runChaos, itemsLooted: runItems, completed: false);
                     _dataStore.RecordEvent("shutdown", $"Closed active run {_activeRunId} on {reason}", _activeRunArea);
                     _activeRunId = 0;
@@ -1764,6 +2306,7 @@ namespace AutoExile
 
             _webServer?.Stop();
             _webServer = null;
+            BotInput.SafetyLog = null;
             Instance = null;
         }
 
@@ -1794,10 +2337,12 @@ namespace AutoExile
         {
             if (!_exploration.IsInitialized) return;
 
+            bool ignoreLabTrials = _mode is not LabyrinthMode;
             int beforeCount = _exploration.KnownTransitions.Count;
             foreach (var entity in GameController.EntityListWrapper.OnlyValidEntities)
             {
                 if (entity.Type != ExileCore.Shared.Enums.EntityType.AreaTransition) continue;
+                if (ignoreLabTrials && InteractionSystem.IsBlacklistedTrialEntity(entity)) continue;
                 var gridPos = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
                 var label = string.IsNullOrEmpty(entity.RenderName)
                     ? (entity.Path ?? "")
@@ -1817,6 +2362,7 @@ namespace AutoExile
                     if (entity.Type != ExileCore.Shared.Enums.EntityType.AreaTransition &&
                         !entity.Path.Contains("AreaTransition", StringComparison.OrdinalIgnoreCase))
                         continue;
+                    if (ignoreLabTrials && InteractionSystem.IsBlacklistedTrialEntity(entity)) continue;
                     var gridPos = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
                     if (gridPos.X <= 0 && gridPos.Y <= 0) continue;
                     if (_exploration.SnapToActiveBlob(gridPos, 25f) == null) continue;
@@ -2282,11 +2828,70 @@ namespace AutoExile
         // Death tracking for revive
         private bool _wasDead;
         private DateTime _deathTime;
+        private string _lastAliveVitalsInfo = "?";
+        private DateTime _lastAliveVitalsAt;
         private int _reviveDelayMs;
         private DateTime _lastReviveClickAt = DateTime.MinValue;
         private DateTime _lastDismissAt = DateTime.MinValue;
         private DateTime _orphanedAugurySeenAt = DateTime.MinValue;
+        private int _orphanedAuguryDismissTries = 0;
         private readonly Random _rng = new();
+
+        private string ReadVitalsDiagString(GameController gc)
+        {
+            try
+            {
+                bool lfOn = false;
+                float lfTimer = -1f;
+                bool graceOn = false;
+                bool pbOn = false;
+                bool msOn = false;
+                string stance = "OFF";
+                if (gc.Player?.Buffs != null)
+                {
+                    foreach (var b in gc.Player.Buffs)
+                    {
+                        var bn = b?.Name;
+                        if (string.IsNullOrEmpty(bn)) continue;
+                        if (bn.Contains("flask_effect_life", StringComparison.OrdinalIgnoreCase))
+                        {
+                            lfOn = true;
+                            if (bn.Contains("not_removed_when_full", StringComparison.OrdinalIgnoreCase))
+                                msOn = true;
+                            if (b!.Timer > lfTimer) lfTimer = b.Timer;
+                        }
+                        else if (bn.Equals("player_aura_evasion", StringComparison.OrdinalIgnoreCase))
+                            graceOn = true;
+                        else if (bn.Equals("petrified_blood", StringComparison.OrdinalIgnoreCase))
+                            pbOn = true;
+                        else if (bn.Contains("stance", StringComparison.OrdinalIgnoreCase) ||
+                                 bn.Contains("blood_and_sand", StringComparison.OrdinalIgnoreCase))
+                            stance = bn;
+                    }
+                }
+                string chgInfo = "?";
+                int lfIdx = Math.Clamp(Settings.Build.LifeFlaskSlot.Value - 1, 0, 4);
+                var invs = gc.IngameState?.ServerData?.PlayerInventories;
+                if (invs != null)
+                {
+                    foreach (var h in invs)
+                    {
+                        var inv = h?.Inventory;
+                        if (inv == null || inv.InventSlot != ExileCore.Shared.Enums.InventorySlotE.Flask1) continue;
+                        foreach (var slot in inv.InventorySlotItems)
+                        {
+                            if (slot.PosX != lfIdx) continue;
+                            var c = slot.Item?.GetComponent<ExileCore.PoEMemory.Components.Charges>();
+                            if (c != null) chgInfo = $"{c.NumCharges}/{c.ChargesMax}(u{c.ChargesPerUse})";
+                            break;
+                        }
+                        break;
+                    }
+                }
+                return $"lf={(lfOn ? $"ON({lfTimer:F1}s)" : "OFF")} ms={(msOn ? "ON" : "OFF")} chg={chgInfo} grace={(graceOn ? "ON" : "OFF")} pb={(pbOn ? "ON" : "OFF")} bs={stance}";
+            }
+            catch { return "lf=?"; }
+        }
 
         private bool HandleInterrupts()
         {
@@ -2294,6 +2899,19 @@ namespace AutoExile
 
             if (gc.IsLoading)
                 return false;
+
+            // PoE 3.30 ESC Pause Menu (EscapeState) pauses the entire instance and blocks all inputs.
+            // If anything accidentally opened it while the bot is active, immediately unpause it.
+            if (gc.Game?.IsEscapeState == true)
+            {
+                if (BotInput.CanAct && (DateTime.Now - _lastDismissAt).TotalMilliseconds > 1200)
+                {
+                    BotInput.PressKey(System.Windows.Forms.Keys.Escape);
+                    _lastDismissAt = DateTime.Now;
+                    LogMessage("[AutoExile] Dismissing PoE ESC Pause Menu (IsEscapeState)");
+                }
+                return false;
+            }
 
             if (!gc.Player.IsAlive)
             {
@@ -2309,7 +2927,86 @@ namespace AutoExile
                 if (!_wasDead && _bossMode != null)
                     _bossMode.IncrementDeathCount();
                 if (!_wasDead)
+                {
                     _deathTime = DateTime.Now;
+                    try
+                    {
+                        var pPos = gc.Player.GridPosNum;
+                        var nearbyMobs = new System.Collections.Generic.List<(float Dist, string Info)>();
+                        var nearbyFx = new System.Collections.Generic.List<(float Dist, string Info)>();
+                        var nearbyProj = new System.Collections.Generic.List<(float Dist, string Info)>();
+                        foreach (var e in gc.EntityListWrapper.OnlyValidEntities)
+                        {
+                            if (e == null || !e.IsValid) continue;
+                            float d = Vector2.Distance(pPos, e.GridPosNum);
+                            if (d > 55f) continue;
+                            if (e.Type == ExileCore.Shared.Enums.EntityType.Monster && e.IsAlive && e.IsHostile)
+                            {
+                                var anim = "";
+                                try
+                                {
+                                    var act = e.GetComponent<ExileCore.PoEMemory.Components.Actor>();
+                                    anim = act?.CurrentAction?.Skill?.Name ?? act?.Animation.ToString() ?? "";
+                                }
+                                catch { }
+                                var tgtTag = e.IsTargetable ? "" : ",untarget";
+                                nearbyMobs.Add((d, $"{e.RenderName}({e.Rarity}{tgtTag})@{d:F0}g[{anim}]"));
+                            }
+                            else if ((e.Type == ExileCore.Shared.Enums.EntityType.Effect || e.Type == ExileCore.Shared.Enums.EntityType.Daemon) && d <= 28f && !string.IsNullOrEmpty(e.Path))
+                            {
+                                var shortP = e.Path.Contains('/') ? e.Path[(e.Path.LastIndexOf('/') + 1)..] : e.Path;
+                                if (!shortP.Equals("Empty", StringComparison.OrdinalIgnoreCase))
+                                    nearbyFx.Add((d, $"{shortP}@{d:F0}g"));
+                            }
+                            else if (e.IsHostile && d <= 45f && !string.IsNullOrEmpty(e.Path) && e.Path.Contains("/Projectiles/", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var shortP = e.Path.Contains('/') ? e.Path[(e.Path.LastIndexOf('/') + 1)..] : e.Path;
+                                if (!shortP.Equals("Empty", StringComparison.OrdinalIgnoreCase))
+                                    nearbyProj.Add((d, $"{shortP}@{d:F0}g"));
+                            }
+                        }
+                        var debuffs = new System.Collections.Generic.List<string>();
+                        try
+                        {
+                            if (gc.Player.Buffs != null)
+                            {
+                                foreach (var b in gc.Player.Buffs)
+                                {
+                                    var bn = b?.Name;
+                                    if (string.IsNullOrEmpty(bn)) continue;
+                                    if (bn.Contains("ground", StringComparison.OrdinalIgnoreCase) ||
+                                        bn.Contains("burn", StringComparison.OrdinalIgnoreCase) ||
+                                        bn.Contains("ignite", StringComparison.OrdinalIgnoreCase) ||
+                                        bn.Contains("bleed", StringComparison.OrdinalIgnoreCase) ||
+                                        bn.Contains("corrupted_blood", StringComparison.OrdinalIgnoreCase) ||
+                                        bn.Contains("poison", StringComparison.OrdinalIgnoreCase) ||
+                                        bn.Contains("frozen", StringComparison.OrdinalIgnoreCase) ||
+                                        bn.Contains("shock", StringComparison.OrdinalIgnoreCase) ||
+                                        bn.Contains("degen", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        debuffs.Add(bn);
+                                        if (debuffs.Count >= 5) break;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                        nearbyMobs.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+                        nearbyFx.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+                        nearbyProj.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+                        var mobsStr = string.Join(", ", nearbyMobs.Take(4).Select(x => x.Info));
+                        var fxStr = string.Join(", ", nearbyFx.Take(4).Select(x => x.Info));
+                        var projStr = string.Join(", ", nearbyProj.Take(4).Select(x => x.Info));
+                        var debuffStr = string.Join(", ", debuffs);
+                        string lfInfo = ReadVitalsDiagString(gc);
+                        var areaName = gc.Area?.CurrentArea?.Name ?? "?";
+                        var mechName = _mechanics?.ActiveMechanic?.Name ?? "none";
+                        var wf = _mode as AutoExile.Modes.WaveFarm.WaveFarmMode;
+                        var modeStat = wf != null ? $"{wf.Status} | {wf.Decision}" : (_mode?.Name ?? "");
+                        LogMessage($"[AutoExile] [DeathDiag] area={areaName} mech={mechName} status='{modeStat}' pre=({_lastAliveVitalsInfo}) dead=({lfInfo}) lastDodge='{_threat?.LastAction}' mobs=[{mobsStr}] fx=[{fxStr}] proj=[{projStr}] debuffs=[{debuffStr}]");
+                    }
+                    catch { }
+                }
                 _wasDead = true;
 
                 // Click resurrect button (brief delay after death to avoid instant clicks)
@@ -2318,6 +3015,13 @@ namespace AutoExile
                     : _reviveDelayMs;
                 if ((DateTime.Now - _deathTime).TotalMilliseconds < reviveDelayMs)
                     return false;
+                // Unstick input gate if dead > 3.5s so a stale cursor lock never traps us on the death screen
+                if ((DateTime.Now - _deathTime).TotalSeconds >= 3.5 && !BotInput.CanAct)
+                {
+                    BotInput.Cancel();
+                    if (BotInput.NextActionAt > DateTime.Now)
+                        BotInput.NextActionAt = DateTime.MinValue;
+                }
                 if (BotInput.CanAct && (DateTime.Now - _lastReviveClickAt).TotalMilliseconds > 1000)
                 {
                     try
@@ -2325,10 +3029,24 @@ namespace AutoExile
                         var revivePanel = gc.IngameState.IngameUi.ResurrectPanel;
                         if (revivePanel?.IsVisible == true)
                         {
-                            var atCheckpoint = revivePanel.ResurrectAtCheckpoint;
-                            if (atCheckpoint?.IsVisible == true)
+                            var reviveBtn = revivePanel.ResurrectAtCheckpoint;
+                            if (reviveBtn?.IsVisible != true && revivePanel.Children != null)
                             {
-                                var rect = atCheckpoint.GetClientRect();
+                                // Fallback when 0 portals remain (only Resurrect in Town / Hideout button is visible)
+                                foreach (var ch in revivePanel.Children)
+                                {
+                                    if (ch?.IsVisible != true) continue;
+                                    var r = ch.GetClientRect();
+                                    if (r.Width >= 80 && r.Height >= 20 && r.Height <= 80)
+                                    {
+                                        reviveBtn = ch;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (reviveBtn?.IsVisible == true)
+                            {
+                                var rect = reviveBtn.GetClientRect();
                                 var center = new Vector2(rect.Center.X, rect.Center.Y);
                                 var windowRect = gc.Window.GetWindowRectangle();
                                 BotInput.Click(new Vector2(windowRect.X + center.X, windowRect.Y + center.Y));
@@ -2343,6 +3061,11 @@ namespace AutoExile
 
             _wasDead = false;
             _reviveDelayMs = 0; // re-randomize on next death
+            if ((DateTime.Now - _lastAliveVitalsAt).TotalMilliseconds >= 250)
+            {
+                _lastAliveVitalsAt = DateTime.Now;
+                _lastAliveVitalsInfo = ReadVitalsDiagString(gc);
+            }
 
             // Dismiss unexpected UI panels that block gameplay.
             // Ritual shop, vendor windows, etc. can open from misclicks on overlapping entities.
@@ -2381,24 +3104,31 @@ namespace AutoExile
                 }
 
                 // Orphaned Augury Fates window — if left open after a timeout/skip/death while no
-                // AuguryMechanic is active, dismiss with Escape so it never blocks movement/combat.
-                if (ui.AuguryFateWindow?.IsVisible == true && _mechanics.ActiveMechanic is not AuguryMechanic)
+                // AuguryMechanic is active, dismiss with Space (CloseAllUI) — NEVER Escape (which
+                // opens PoE's ESC Pause Menu if the panel already closed!).
+                if (ui.AuguryFateWindow?.IsVisible == true &&
+                    _mechanics.ActiveMechanic is not AuguryMechanic &&
+                    gc.Area?.CurrentArea?.IsHideout != true &&
+                    ui.CurrencyExchangePanel?.IsVisible != true &&
+                    !_faustus.IsBusy)
                 {
                     if (_orphanedAugurySeenAt == DateTime.MinValue)
                         _orphanedAugurySeenAt = DateTime.Now;
                     bool augurySkipped = string.Equals(Settings.Mechanics.Augury.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase);
-                    if ((augurySkipped || (DateTime.Now - _orphanedAugurySeenAt).TotalSeconds >= 2.5) &&
+                    if ((augurySkipped || (DateTime.Now - _orphanedAugurySeenAt).TotalSeconds >= 2.0) &&
                         BotInput.CanAct && (DateTime.Now - _lastDismissAt).TotalMilliseconds > 500)
                     {
-                        BotInput.PressKey(System.Windows.Forms.Keys.Escape);
+                        _orphanedAuguryDismissTries++;
+                        BotInput.PressKey(System.Windows.Forms.Keys.Space);
                         _lastDismissAt = DateTime.Now;
-                        LogMessage("[AutoExile] Dismissing orphaned AuguryFateWindow (Escape)");
+                        LogMessage("[AutoExile] Dismissing orphaned AuguryFateWindow (Space)");
                         return false;
                     }
                 }
                 else
                 {
                     _orphanedAugurySeenAt = DateTime.MinValue;
+                    _orphanedAuguryDismissTries = 0;
                 }
 
                 // Vendor/trade windows — close by clicking game world
@@ -2629,37 +3359,57 @@ namespace AutoExile
 
         private void PopulateMapList()
         {
+            if ((DateTime.Now - _lastMapListAttempt).TotalSeconds < 2.0)
+                return;
+            _lastMapListAttempt = DateTime.Now;
+
             try
             {
+                var uniqueNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var nodes = GameController.Files?.AtlasNodes?.EntriesList;
-                if (nodes == null || nodes.Count == 0) return;
+                bool loadedFromAtlas = false;
 
-                // Build map name list from normal atlas nodes (0-109)
-                // Mark supported maps (have boss tile data) with ★ prefix
-                var mapNames = new List<string>();
-                var limit = Math.Min(nodes.Count, 110);
-                for (int i = 0; i < limit; i++)
+                if (nodes != null && nodes.Count > 0)
                 {
-                    var name = nodes[i].Area?.Name;
-                    if (string.IsNullOrEmpty(name)) continue;
-                    var prefix = _mapDatabase.IsSupported(name) ? "\u2605 " : "";
-                    mapNames.Add($"{prefix}{name}");
+                    foreach (var node in nodes)
+                    {
+                        var area = node?.Area;
+                        var name = area?.Name?.Trim();
+                        var areaId = area?.Id ?? "";
+                        if (string.IsNullOrEmpty(name)) continue;
+                        if (node!.IsUniqueMap || areaId.Contains("Unique", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (AtlasProgressionSystem.IsSpecialNonStandardAtlasArea(areaId, name)) continue;
+                        uniqueNames.Add(name);
+                    }
+                    loadedFromAtlas = uniqueNames.Count >= 10;
                 }
-                mapNames.Sort((a, b) =>
-                    a.TrimStart('\u2605', ' ').CompareTo(b.TrimStart('\u2605', ' ')));
 
-                // Populate farming mode map dropdown
-                var savedFarmMap = Settings.Farming.MapName.Value;
-                Settings.Farming.MapName.SetListValues(mapNames);
+                // Always merge known maps from MapDatabase so dropdown is usable even before AtlasNodes load
+                foreach (var dbName in _mapDatabase.SupportedMaps)
+                {
+                    if (!string.IsNullOrWhiteSpace(dbName))
+                        uniqueNames.Add(dbName.Trim());
+                }
+
+                // Preserve currently saved map name (strip legacy ★ prefix if present)
+                var savedFarmMap = (Settings.Farming.MapName.Value ?? "").TrimStart('\u2605', ' ').Trim();
                 if (!string.IsNullOrEmpty(savedFarmMap))
-                {
-                    var match = mapNames.FirstOrDefault(m =>
-                        m.TrimStart('\u2605', ' ') == savedFarmMap.TrimStart('\u2605', ' '));
-                    if (match != null) Settings.Farming.MapName.Value = match;
-                }
+                    uniqueNames.Add(savedFarmMap);
 
-                _mapListPopulated = true;
-                LogMessage($"[AutoExile] Map list populated: {mapNames.Count} maps ({_mapDatabase.SupportedMaps.Count()} supported)");
+                var mapNames = uniqueNames.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+                // Always include "" first for "(Any map)"
+                mapNames.Insert(0, "");
+
+                Settings.Farming.MapName.SetListValues(mapNames);
+                Settings.Farming.MapName.Value = !string.IsNullOrEmpty(savedFarmMap) && mapNames.Contains(savedFarmMap)
+                    ? savedFarmMap
+                    : "";
+
+                if (loadedFromAtlas)
+                {
+                    _mapListPopulated = true;
+                    LogMessage($"[AutoExile] Map list populated: {mapNames.Count - 1} atlas maps ({_mapDatabase.SupportedMaps.Count()} in DB)");
+                }
             }
             catch (Exception ex)
             {

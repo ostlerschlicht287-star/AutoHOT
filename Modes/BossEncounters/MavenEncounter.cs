@@ -209,9 +209,9 @@ namespace AutoExile.Modes.BossEncounters
             {
                 _phase = MavenPhase.WaitingForLoot;
                 _phaseStartTime = DateTime.Now;
-                Status = "Maven killed!";
+                Status = "Maven killed — waiting for loot";
                 ctx.Log("[Maven] KILL DETECTED — envoy_shield or Nucleus dead");
-                return BossEncounterResult.Complete;
+                return BossEncounterResult.InProgress;
             }
 
             // ── Log phase transitions ──

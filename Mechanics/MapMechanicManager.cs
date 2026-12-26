@@ -104,7 +104,8 @@ namespace AutoExile.Mechanics
                 if (_completed.Contains(mechanic)) continue;
 
                 var mode = GetMechanicMode(mechanic, ctx.Settings.Mechanics);
-                if (mode == MechanicMode.Skip) continue;
+                bool allowBossOnlyAugury = mechanic is AuguryMechanic && ctx.Settings.Mechanics.Augury.InvokeFatesAtBoss.Value;
+                if ((mode == MechanicMode.Skip && !allowBossOnlyAugury) || mechanic is WishesMechanic) continue;
 
                 if (mechanic.Detect(ctx) && !_detected.Contains(mechanic))
                 {
@@ -116,12 +117,26 @@ namespace AutoExile.Mechanics
                 }
             }
 
-            // Return first detected, non-complete mechanic
+            // Strict mechanic priority order: Harvest (#0, highest priority) -> Legion (#1) -> other -> Augury Cauldrons (#3).
+            IMapMechanic? best = null;
+            int bestRank = int.MaxValue;
             foreach (var m in _detected)
             {
-                if (!m.IsComplete) return m;
+                if (m.IsComplete || m is WishesMechanic) continue;
+                int rank = m switch
+                {
+                    HarvestMechanic => 0,
+                    LegionMechanic => 1,
+                    AuguryMechanic => 3,
+                    _ => 2,
+                };
+                if (rank < bestRank)
+                {
+                    bestRank = rank;
+                    best = m;
+                }
             }
-            return null;
+            return best;
         }
 
         /// <summary>
@@ -129,14 +144,15 @@ namespace AutoExile.Mechanics
         /// so combat circling an unactivated boss never starves boss activation.
         /// Does not touch other mechanics.
         /// </summary>
-        public IMapMechanic? DetectUrgentBossAugury(BotContext ctx)
+        public IMapMechanic? DetectUrgentBossAugury(BotContext ctx, bool bypassSkip = false)
         {
             if (_active != null) return null;
             foreach (var mechanic in _mechanics)
             {
                 if (mechanic is not AuguryMechanic augury) continue;
                 if (augury.IsComplete || _completed.Contains(augury)) return null;
-                if (GetMechanicMode(augury, ctx.Settings.Mechanics) == MechanicMode.Skip) return null;
+                if (!bypassSkip && !ctx.Settings.Mechanics.Augury.InvokeFatesAtBoss.Value &&
+                    GetMechanicMode(augury, ctx.Settings.Mechanics) == MechanicMode.Skip) return null;
 
                 if (augury.Detect(ctx) && augury.IsBossInvocation)
                 {
@@ -177,8 +193,15 @@ namespace AutoExile.Mechanics
                 result == MechanicResult.Failed)
             {
                 var name = _active.Name;
-                _completionCounts[name] = _completionCounts.GetValueOrDefault(name) + 1;
-                ctx.Log($"[Mechanics] {name} finished: {result} (total: {_completionCounts[name]})");
+                if (result == MechanicResult.Complete)
+                {
+                    _completionCounts[name] = _completionCounts.GetValueOrDefault(name) + 1;
+                    ctx.Log($"[Mechanics] {name} finished: {result} (total: {_completionCounts[name]})");
+                }
+                else
+                {
+                    ctx.Log($"[Mechanics] {name} finished: {result} (not counted as complete)");
+                }
 
                 _detected.Remove(_active);
 
@@ -223,6 +246,30 @@ namespace AutoExile.Mechanics
             }
 
             _active = null;
+        }
+
+        /// <summary>
+        /// Cleanly yields a repeatable active mechanic (e.g. pausing a long walk to a distant Cauldron
+        /// to clear/claim an Eldritch Altar or guarded Shrine en route) without counting a completion.
+        /// </summary>
+        public void YieldActive()
+        {
+            if (_active == null) return;
+            _detected.Remove(_active);
+            _active.Reset();
+            _active = null;
+        }
+
+        /// <summary>
+        /// Dismisses a detected (not yet active) mechanic when deferred for a higher-priority objective
+        /// (e.g. deferring an Augury Cauldron while a Shrine, Altar, or Legion Monolith is waiting),
+        /// preventing stale entries in _detected from deadlocking mechanic dispatch.
+        /// </summary>
+        public void DismissDetected(IMapMechanic mechanic)
+        {
+            if (mechanic == null || ReferenceEquals(_active, mechanic)) return;
+            _detected.Remove(mechanic);
+            mechanic.Reset();
         }
 
         /// <summary>
@@ -346,6 +393,7 @@ namespace AutoExile.Mechanics
                 "Harvest" => settings.Mechanics.Harvest.ExitAfter.Value,
                 "Wishes" => settings.Mechanics.Wishes.ExitAfter.Value,
                 "Essence" => settings.Mechanics.Essence.ExitAfter.Value,
+                "Legion" => settings.Mechanics.Legion.ExitAfter.Value,
                 "Ritual" => settings.Mechanics.Ritual.ExitAfter.Value,
                 "Augury" => settings.Mechanics.Augury.ExitAfter.Value,
                 _ => false,
@@ -366,6 +414,7 @@ namespace AutoExile.Mechanics
                 "Harvest" => ParseMode(settings.Harvest.Mode.Value),
                 "Wishes" => ParseMode(settings.Wishes.Mode.Value),
                 "Essence" => ParseMode(settings.Essence.Mode.Value),
+                "Legion" => ParseMode(settings.Legion.Mode.Value),
                 "Ritual" => ParseMode(settings.Ritual.Mode.Value),
                 "Augury" => ParseMode(settings.Augury.Mode.Value),
                 _ => MechanicMode.Skip,

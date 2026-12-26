@@ -85,24 +85,27 @@ namespace AutoExile.WebServer
                 {
                     var prop = FindProperty(current.GetType(), parts[i]);
                     if (prop == null)
-                        return (false, $"Property '{parts[i]}' not found at depth {i}");
-                    current = prop.GetValue(current)!;
+                        return (false, $"Раздел настроек '{parts[i]}' не найден (глубина {i})");
+                    var next = prop.GetValue(current);
+                    if (next == null)
+                        return (false, $"Раздел настроек '{parts[i]}' не инициализирован");
+                    current = next;
                 }
 
                 // Find the target property
                 var targetProp = FindProperty(current.GetType(), parts[^1]);
                 if (targetProp == null)
-                    return (false, $"Property '{parts[^1]}' not found");
+                    return (false, $"Настройка '{parts[^1]}' не найдена");
 
                 var node = targetProp.GetValue(current);
                 if (node == null)
-                    return (false, $"Property '{parts[^1]}' is null");
+                    return (false, $"Настройка '{parts[^1]}' имеет пустое значение");
 
                 return SetNodeValue(node, value);
             }
             catch (Exception ex)
             {
-                return (false, ex.Message);
+                return (false, $"Ошибка применения настройки: {ex.Message}");
             }
         }
 
@@ -231,17 +234,33 @@ namespace AutoExile.WebServer
                 };
             }
 
-            // HotkeyNode
-            if (nodeType.Name.Contains("HotkeyNode"))
+            // HotkeyNodeV2 — serialize key string ("Insert", "F", "Q") for 100% compatibility with Profiles/*.json
+            if (node is HotkeyNodeV2 hotkeyV2)
             {
-                var valueProp = nodeType.GetProperty("Value");
                 return new SettingEntry
                 {
                     Key = path,
                     Label = label,
                     Description = desc,
                     Type = "hotkey",
-                    Value = valueProp?.GetValue(node)?.ToString() ?? "",
+                    Value = hotkeyV2.Value.Key.ToString(),
+                };
+            }
+
+            // Legacy HotkeyNode fallback (reflection-based, zero CS0618)
+            if (nodeType.Name.Contains("HotkeyNode"))
+            {
+                var valueProp = nodeType.GetProperty("Value");
+                var rawVal = valueProp?.GetValue(node);
+                var keyProp = rawVal?.GetType().GetProperty("Key");
+                var strVal = keyProp != null ? keyProp.GetValue(rawVal)?.ToString() : rawVal?.ToString();
+                return new SettingEntry
+                {
+                    Key = path,
+                    Label = label,
+                    Description = desc,
+                    Type = "hotkey",
+                    Value = strVal ?? "None",
                 };
             }
 
@@ -258,8 +277,17 @@ namespace AutoExile.WebServer
             {
                 if (node is ToggleNode toggle)
                 {
-                    toggle.Value = value.GetBoolean();
-                    return (true, "");
+                    if (value.ValueKind == JsonValueKind.True || value.ValueKind == JsonValueKind.False)
+                    {
+                        toggle.Value = value.GetBoolean();
+                        return (true, "");
+                    }
+                    if (value.ValueKind == JsonValueKind.String && bool.TryParse(value.GetString(), out var parsedBool))
+                    {
+                        toggle.Value = parsedBool;
+                        return (true, "");
+                    }
+                    return (false, "Ожидалось логическое значение (вкл/выкл)");
                 }
 
                 var nodeType = node.GetType();
@@ -268,51 +296,127 @@ namespace AutoExile.WebServer
                 {
                     var genArg = nodeType.GetGenericArguments()[0];
                     var valueProp = nodeType.GetProperty("Value");
-                    if (valueProp == null) return (false, "No Value property");
+                    var minProp = nodeType.GetProperty("Min");
+                    var maxProp = nodeType.GetProperty("Max");
+                    if (valueProp == null) return (false, "Свойство Value не найдено");
 
                     if (genArg == typeof(int))
-                        valueProp.SetValue(node, value.GetInt32());
+                    {
+                        if (!TryReadDouble(value, out var raw))
+                            return (false, "Введите корректное целое число");
+                        int parsed = (int)Math.Round(raw);
+                        if (minProp?.GetValue(node) is int minInt && parsed < minInt) parsed = minInt;
+                        if (maxProp?.GetValue(node) is int maxInt && parsed > maxInt) parsed = maxInt;
+                        valueProp.SetValue(node, parsed);
+                    }
                     else if (genArg == typeof(float))
-                        valueProp.SetValue(node, value.GetSingle());
+                    {
+                        if (!TryReadDouble(value, out var raw))
+                            return (false, "Введите корректное число");
+                        float parsed = (float)raw;
+                        if (minProp?.GetValue(node) is float minF && parsed < minF) parsed = minF;
+                        if (maxProp?.GetValue(node) is float maxF && parsed > maxF) parsed = maxF;
+                        valueProp.SetValue(node, parsed);
+                    }
                     else if (genArg == typeof(double))
-                        valueProp.SetValue(node, value.GetDouble());
+                    {
+                        if (!TryReadDouble(value, out var parsed))
+                            return (false, "Введите корректное число");
+                        if (minProp?.GetValue(node) is double minD && parsed < minD) parsed = minD;
+                        if (maxProp?.GetValue(node) is double maxD && parsed > maxD) parsed = maxD;
+                        valueProp.SetValue(node, parsed);
+                    }
                     else
-                        return (false, $"Unsupported RangeNode type: {genArg.Name}");
+                        return (false, $"Неподдерживаемый числовой тип: {genArg.Name}");
 
                     return (true, "");
                 }
 
                 if (node is ListNode listNode)
                 {
-                    listNode.Value = value.GetString() ?? "";
+                    listNode.Value = value.ValueKind == JsonValueKind.Null ? "" : (value.GetString() ?? "");
                     return (true, "");
                 }
 
                 if (node is TextNode textNode)
                 {
-                    textNode.Value = value.GetString() ?? "";
+                    textNode.Value = value.ValueKind == JsonValueKind.Null ? "" : (value.GetString() ?? "");
                     return (true, "");
                 }
 
-                // HotkeyNode — parse Keys enum from string
+                // HotkeyNodeV2 — supports legacy string ("Insert", "F", "None") and object ({ key, win })
+                if (node is HotkeyNodeV2 hotkeyV2)
+                {
+                    string keyStr = "";
+                    bool win = false;
+                    if (value.ValueKind == JsonValueKind.String)
+                    {
+                        keyStr = (value.GetString() ?? "").Trim();
+                    }
+                    else if (value.ValueKind == JsonValueKind.Object)
+                    {
+                        if (value.TryGetProperty("key", out var kEl) || value.TryGetProperty("Key", out kEl))
+                            keyStr = (kEl.GetString() ?? "").Trim();
+                        if (value.TryGetProperty("win", out var wEl) || value.TryGetProperty("Win", out wEl))
+                            win = wEl.ValueKind == JsonValueKind.True;
+                    }
+                    else if (value.ValueKind == JsonValueKind.Null)
+                    {
+                        keyStr = "None";
+                    }
+
+                    if (string.IsNullOrEmpty(keyStr))
+                        keyStr = "None";
+
+                    if (Enum.TryParse<System.Windows.Forms.Keys>(keyStr, true, out var parsedKey))
+                    {
+                        hotkeyV2.Value = new HotkeyNodeV2.HotkeyNodeValue(parsedKey, win);
+                        return (true, "");
+                    }
+                    return (false, $"Неизвестная клавиша: '{keyStr}'");
+                }
+
+                // Legacy HotkeyNode fallback (reflection-based)
                 if (nodeType.Name.Contains("HotkeyNode"))
                 {
-                    var keyStr = value.GetString() ?? "";
+                    var keyStr = (value.GetString() ?? "").Trim();
+                    if (string.IsNullOrEmpty(keyStr)) keyStr = "None";
                     if (Enum.TryParse<System.Windows.Forms.Keys>(keyStr, true, out var parsedKey))
                     {
                         var valueProp2 = nodeType.GetProperty("Value");
-                        valueProp2?.SetValue(node, parsedKey);
-                        return (true, "");
+                        if (valueProp2?.PropertyType == typeof(System.Windows.Forms.Keys))
+                        {
+                            valueProp2.SetValue(node, parsedKey);
+                            return (true, "");
+                        }
                     }
-                    return (false, $"Unknown key: '{keyStr}'");
+                    return (false, $"Неизвестная клавиша: '{keyStr}'");
                 }
 
-                return (false, $"Unsupported node type: {nodeType.Name}");
+                return (false, $"Неподдерживаемый тип настройки: {nodeType.Name}");
             }
             catch (Exception ex)
             {
-                return (false, ex.Message);
+                return (false, $"Ошибка сохранения: {ex.Message}");
             }
+        }
+
+        private static bool TryReadDouble(JsonElement value, out double result)
+        {
+            result = 0;
+            if (value.ValueKind == JsonValueKind.Number)
+            {
+                if (!value.TryGetDouble(out result)) return false;
+                return double.IsFinite(result);
+            }
+            if (value.ValueKind == JsonValueKind.String)
+            {
+                var s = (value.GetString() ?? "").Trim().Replace(',', '.');
+                if (string.IsNullOrEmpty(s)) return false;
+                return double.TryParse(s, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out result) && double.IsFinite(result);
+            }
+            return false;
         }
 
         // ================================================================
@@ -354,11 +458,17 @@ namespace AutoExile.WebServer
 
         private static bool IsSettingsClass(Type type)
         {
-            if (!type.IsClass || type == typeof(string)) return false;
+            if (!type.IsClass || type == typeof(string) || typeof(IEnumerable).IsAssignableFrom(type))
+                return false;
             // Check for Submenu attribute
             if (type.GetCustomAttribute<SubmenuAttribute>() != null) return true;
-            // Also match nested classes within BotSettings
-            if (type.IsNested && type.DeclaringType == typeof(BotSettings)) return true;
+            // Match any class nested at any depth inside BotSettings
+            var dt = type.DeclaringType;
+            while (dt != null)
+            {
+                if (dt == typeof(BotSettings)) return true;
+                dt = dt.DeclaringType;
+            }
             return false;
         }
 

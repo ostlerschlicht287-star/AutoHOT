@@ -69,6 +69,7 @@ namespace AutoExile.Mechanics
 
         // ── Previous combat profile (to restore after encounter) ──
         private CombatProfile? _savedCombatProfile;
+        private CombatSystem? _savedCombatSystem;
 
         // ── Pre-start click state ──
         private bool _preStartModSelected;
@@ -1061,6 +1062,7 @@ namespace AutoExile.Mechanics
         {
             if (_savedCombatProfile != null) return; // Already saved
 
+            _savedCombatSystem = ctx.Combat;
             _savedCombatProfile = new CombatProfile
             {
                 Enabled = ctx.Combat.Profile.Enabled,
@@ -1083,6 +1085,7 @@ namespace AutoExile.Mechanics
             {
                 ctx.Combat.SetProfile(_savedCombatProfile);
                 _savedCombatProfile = null;
+                _savedCombatSystem = null;
             }
         }
 
@@ -1231,7 +1234,10 @@ namespace AutoExile.Mechanics
             _acceptedMods.Clear();
             _acceptedModIds.Clear();
             _encounterConfirmedStarted = false;
+            if (_savedCombatProfile != null && _savedCombatSystem != null)
+                _savedCombatSystem.SetProfile(_savedCombatProfile);
             _savedCombatProfile = null;
+            _savedCombatSystem = null;
             _preStartModSelected = false;
             _preStartSelectedIndex = -1;
             _lastPreStartClickTime = DateTime.MinValue;

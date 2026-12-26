@@ -84,6 +84,7 @@ namespace AutoExile.Mechanics
 
         // ── Combat profile (saved/restored around encounter) ──
         private CombatProfile? _savedCombatProfile;
+        private CombatSystem? _savedCombatSystem;
         private const float RitualLeashRadius = 40f; // grid units — ritual circle radius
 
         // ── Loot tracking ──
@@ -215,7 +216,10 @@ namespace AutoExile.Mechanics
             _pendingLootId = 0;
             _pendingLootName = null;
             // Ensure combat profile is always restored on reset (covers abandon/fail/area change)
+            if (_savedCombatProfile != null && _savedCombatSystem != null)
+                _savedCombatSystem.SetProfile(_savedCombatProfile);
             _savedCombatProfile = null;
+            _savedCombatSystem = null;
         }
 
         // ══════════════════════════════════════════════════════════════
@@ -880,6 +884,7 @@ namespace AutoExile.Mechanics
         {
             if (_savedCombatProfile != null) return; // Already saved
 
+            _savedCombatSystem = ctx.Combat;
             _savedCombatProfile = new CombatProfile
             {
                 Enabled = ctx.Combat.Profile.Enabled,
@@ -906,6 +911,7 @@ namespace AutoExile.Mechanics
             {
                 ctx.Combat.SetProfile(_savedCombatProfile);
                 _savedCombatProfile = null;
+                _savedCombatSystem = null;
             }
         }
 

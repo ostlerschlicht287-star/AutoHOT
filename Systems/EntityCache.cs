@@ -17,6 +17,7 @@ namespace AutoExile.Systems
     {
         // ── Primary index: all tracked entities by ID ──
         private readonly Dictionary<long, Entity> _byId = new(512);
+        private readonly Dictionary<long, EntityType> _typeById = new(512);
 
         // ── Type-based collections for fast iteration ──
         private readonly List<Entity> _monsters = new(256);
@@ -47,7 +48,33 @@ namespace AutoExile.Systems
         public void OnEntityAdded(Entity? entity)
         {
             if (entity == null || entity.Id == 0) return;
-            _byId[entity.Id] = entity;
+            var id = entity.Id;
+            if (_typeById.TryGetValue(id, out var prevType))
+            {
+                if (prevType != entity.Type)
+                {
+                    GetListForType(prevType)?.RemoveAll(e => e.Id == id);
+                }
+                else
+                {
+                    // Update in-place to avoid duplicate entries in type lists
+                    var existingList = GetListForType(prevType);
+                    if (existingList != null)
+                    {
+                        for (int i = 0; i < existingList.Count; i++)
+                        {
+                            if (existingList[i].Id == id)
+                            {
+                                existingList[i] = entity;
+                                _byId[id] = entity;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            _byId[id] = entity;
+            _typeById[id] = entity.Type;
             GetListForType(entity.Type)?.Add(entity);
         }
 
@@ -57,8 +84,17 @@ namespace AutoExile.Systems
         public void OnEntityRemoved(Entity? entity)
         {
             if (entity == null || entity.Id == 0) return;
-            _byId.Remove(entity.Id);
-            GetListForType(entity.Type)?.RemoveAll(e => e.Id == entity.Id);
+            var id = entity.Id;
+            _byId.Remove(id);
+            if (_typeById.TryGetValue(id, out var trackedType))
+            {
+                _typeById.Remove(id);
+                GetListForType(trackedType)?.RemoveAll(e => e.Id == id);
+            }
+            else
+            {
+                GetListForType(entity.Type)?.RemoveAll(e => e.Id == id);
+            }
         }
 
         /// <summary>
@@ -72,7 +108,9 @@ namespace AutoExile.Systems
             foreach (var entity in allEntities)
             {
                 if (entity == null || entity.Id == 0) continue;
+                if (_byId.ContainsKey(entity.Id)) continue;
                 _byId[entity.Id] = entity;
+                _typeById[entity.Id] = entity.Type;
                 GetListForType(entity.Type)?.Add(entity);
             }
         }
@@ -81,6 +119,7 @@ namespace AutoExile.Systems
         public void Clear()
         {
             _byId.Clear();
+            _typeById.Clear();
             _monsters.Clear();
             _chests.Clear();
             _worldItems.Clear();
@@ -90,19 +129,34 @@ namespace AutoExile.Systems
             _portals.Clear();
         }
 
+        private readonly List<long> _pruneIds = new(64);
+
         /// <summary>
-        /// Prune dead/invalid entities from type lists. Call periodically (~every 1s)
-        /// to clean up entities that became invalid without a Remove event.
-        /// Does NOT remove from _byId — entities may become valid again.
+        /// Prune dead/invalid entities from type lists and invalid entities from _byId/_typeById.
+        /// Call periodically (~every 1s) to clean up entities that became invalid without a Remove event.
         /// </summary>
         public void Prune()
         {
             PruneList(_monsters, e => e.IsValid && e.IsAlive && e.Type == EntityType.Monster);
-            // Chests/icons: keep until explicitly removed (they go IsTargetable=false, not invalid)
+            PruneList(_chests, e => e.IsValid);
+            PruneList(_ingameIcons, e => e.IsValid);
             PruneList(_worldItems, e => e.IsValid);
             PruneList(_areaTransitions, e => e.IsValid);
             PruneList(_shrines, e => e.IsValid);
             PruneList(_portals, e => e.IsValid);
+
+            _pruneIds.Clear();
+            foreach (var kv in _byId)
+            {
+                if (kv.Value == null || !kv.Value.IsValid)
+                    _pruneIds.Add(kv.Key);
+            }
+            for (int i = 0; i < _pruneIds.Count; i++)
+            {
+                var id = _pruneIds[i];
+                _byId.Remove(id);
+                _typeById.Remove(id);
+            }
         }
 
         private static void PruneList(List<Entity> list, Func<Entity, bool> keep)

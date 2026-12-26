@@ -85,6 +85,8 @@ namespace AutoExile.Modes.Shared
             ctx.MapDevice.Cancel(gc, ctx.Navigation);
             if (ctx.Stash.IsBusy)
                 ctx.Stash.Cancel(gc, ctx.Navigation);
+            if (ctx.MapTrade.IsBusy)
+                ctx.MapTrade.Cancel();
             ctx.Interaction.Cancel(gc);
             BotInput.StopMovement();
             BotInput.ReleaseAllKeys();

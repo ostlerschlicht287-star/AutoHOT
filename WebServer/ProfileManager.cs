@@ -95,6 +95,8 @@ namespace AutoExile.WebServer
                 }),
             };
 
+        private readonly object _fileLock = new();
+
         public ProfileManager(Action<string> log)
         {
             _log = log;
@@ -139,8 +141,33 @@ namespace AutoExile.WebServer
                 }
             }
 
-            // First run (no meta) OR meta pointed at a deleted profile — seed a
-            // Default profile from current BotSettings defaults.
+            // Fallback: if meta was lost/corrupted (e.g., power/crash zeroed meta.json),
+            // NEVER silently overwrite existing user profiles with blank defaults — recover
+            // the most recently modified custom profile (or existing Default.json) first.
+            var existingProfiles = ListProfiles();
+            var fallbackCandidate = existingProfiles
+                .Where(p => !string.Equals(p, DefaultProfileName, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(p => File.GetLastWriteTimeUtc(PathFor(p)))
+                .FirstOrDefault()
+                ?? existingProfiles.FirstOrDefault();
+
+            if (!string.IsNullOrWhiteSpace(fallbackCandidate))
+            {
+                var fallbackPath = PathFor(fallbackCandidate);
+                if (File.Exists(fallbackPath) && LoadProfileFile(settings, fallbackPath, fallbackCandidate))
+                {
+                    ActiveProfileName = fallbackCandidate;
+                    WriteMeta(new Meta
+                    {
+                        ActiveProfile = ActiveProfileName,
+                        SchemaVersion = CurrentSchemaVersion,
+                    });
+                    _log($"Recovered active profile '{ActiveProfileName}' after missing/corrupt meta.json");
+                    return;
+                }
+            }
+
+            // First run (no profiles on disk) — seed a Default profile from current BotSettings defaults.
             ActiveProfileName = DefaultProfileName;
             SaveActive(settings);
             _log($"Created initial profile: {DefaultProfileName}");
@@ -152,18 +179,21 @@ namespace AutoExile.WebServer
         /// </summary>
         public void SaveActive(BotSettings settings)
         {
-            try
+            lock (_fileLock)
             {
-                WriteProfileFile(settings, ActiveProfileName);
-                WriteMeta(new Meta
+                try
                 {
-                    ActiveProfile = ActiveProfileName,
-                    SchemaVersion = CurrentSchemaVersion,
-                });
-            }
-            catch (Exception ex)
-            {
-                _log($"Save active profile failed: {ex.Message}");
+                    WriteProfileFile(settings, ActiveProfileName);
+                    WriteMeta(new Meta
+                    {
+                        ActiveProfile = ActiveProfileName,
+                        SchemaVersion = CurrentSchemaVersion,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    _log($"Save active profile failed: {ex.Message}");
+                }
             }
         }
 
@@ -173,11 +203,15 @@ namespace AutoExile.WebServer
 
         public List<string> ListProfiles()
         {
-            if (!Directory.Exists(_profilesDir)) return new List<string>();
-            return Directory.GetFiles(_profilesDir, "*.json")
-                .Select(f => Path.GetFileNameWithoutExtension(f))
-                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            lock (_fileLock)
+            {
+                if (!Directory.Exists(_profilesDir)) return new List<string>();
+                return Directory.GetFiles(_profilesDir, "*.json")
+                    .Select(f => Path.GetFileNameWithoutExtension(f))
+                    .Where(n => !n.Equals("meta", StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
         }
 
         public bool ProfileExists(string name)
@@ -190,23 +224,28 @@ namespace AutoExile.WebServer
         /// </summary>
         public bool SwitchProfile(BotSettings settings, string name)
         {
-            var clean = Sanitize(name);
-            if (string.IsNullOrWhiteSpace(clean)) return false;
-            if (clean.Equals(ActiveProfileName, StringComparison.OrdinalIgnoreCase)) return true;
-            if (!ProfileExists(clean))
+            string switchedName;
+            lock (_fileLock)
             {
-                _log($"Cannot switch — profile not found: {clean}");
-                return false;
+                var clean = Sanitize(name);
+                if (string.IsNullOrWhiteSpace(clean)) return false;
+                if (clean.Equals(ActiveProfileName, StringComparison.OrdinalIgnoreCase)) return true;
+                if (!ProfileExists(clean))
+                {
+                    _log($"Cannot switch — profile not found: {clean}");
+                    return false;
+                }
+
+                // Flush in-flight edits to the outgoing profile first.
+                SaveActive(settings);
+
+                if (!LoadProfileFile(settings, PathFor(clean), clean)) return false;
+                ActiveProfileName = clean;
+                WriteMeta(new Meta { ActiveProfile = ActiveProfileName, SchemaVersion = CurrentSchemaVersion });
+                _log($"Switched to profile: {clean}");
+                switchedName = clean;
             }
-
-            // Flush in-flight edits to the outgoing profile first.
-            SaveActive(settings);
-
-            if (!LoadProfileFile(settings, PathFor(clean), clean)) return false;
-            ActiveProfileName = clean;
-            WriteMeta(new Meta { ActiveProfile = ActiveProfileName, SchemaVersion = CurrentSchemaVersion });
-            _log($"Switched to profile: {clean}");
-            OnProfileSwitched?.Invoke(clean);
+            OnProfileSwitched?.Invoke(switchedName);
             return true;
         }
 
@@ -216,82 +255,91 @@ namespace AutoExile.WebServer
         /// </summary>
         public bool CreateProfile(BotSettings settings, string name, bool switchTo)
         {
-            var clean = Sanitize(name);
-            if (string.IsNullOrWhiteSpace(clean)) return false;
-            if (ProfileExists(clean))
+            lock (_fileLock)
             {
-                _log($"Cannot create — profile already exists: {clean}");
-                return false;
-            }
-
-            try
-            {
-                WriteProfileFile(settings, clean);
-                if (switchTo)
+                var clean = Sanitize(name);
+                if (string.IsNullOrWhiteSpace(clean)) return false;
+                if (ProfileExists(clean))
                 {
-                    ActiveProfileName = clean;
-                    WriteMeta(new Meta { ActiveProfile = ActiveProfileName, SchemaVersion = CurrentSchemaVersion });
+                    _log($"Cannot create — profile already exists: {clean}");
+                    return false;
                 }
-                _log($"Profile created: {clean}{(switchTo ? " (active)" : "")}");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _log($"Create profile failed: {ex.Message}");
-                return false;
+
+                try
+                {
+                    WriteProfileFile(settings, clean);
+                    if (switchTo)
+                    {
+                        ActiveProfileName = clean;
+                        WriteMeta(new Meta { ActiveProfile = ActiveProfileName, SchemaVersion = CurrentSchemaVersion });
+                    }
+                    _log($"Profile created: {clean}{(switchTo ? " (active)" : "")}");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _log($"Create profile failed: {ex.Message}");
+                    return false;
+                }
             }
         }
 
         public bool DeleteProfile(string name)
         {
-            var clean = Sanitize(name);
-            if (string.IsNullOrWhiteSpace(clean)) return false;
-            if (clean.Equals(ActiveProfileName, StringComparison.OrdinalIgnoreCase))
+            lock (_fileLock)
             {
-                _log($"Refusing to delete active profile: {clean}");
-                return false;
-            }
-            var path = PathFor(clean);
-            if (!File.Exists(path)) return false;
-            try
-            {
-                File.Delete(path);
-                _log($"Profile deleted: {clean}");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _log($"Delete profile failed: {ex.Message}");
-                return false;
+                var clean = Sanitize(name);
+                if (string.IsNullOrWhiteSpace(clean)) return false;
+                if (clean.Equals(ActiveProfileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    _log($"Refusing to delete active profile: {clean}");
+                    return false;
+                }
+                var path = PathFor(clean);
+                if (!File.Exists(path)) return false;
+                try
+                {
+                    File.Delete(path);
+                    _log($"Profile deleted: {clean}");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _log($"Delete profile failed: {ex.Message}");
+                    return false;
+                }
             }
         }
 
         public bool RenameProfile(string oldName, string newName)
         {
-            var oldClean = Sanitize(oldName);
-            var newClean = Sanitize(newName);
-            if (string.IsNullOrWhiteSpace(oldClean) || string.IsNullOrWhiteSpace(newClean)) return false;
-            if (!ProfileExists(oldClean)) return false;
-            if (ProfileExists(newClean))
+            lock (_fileLock)
             {
-                _log($"Cannot rename — target name already exists: {newClean}");
-                return false;
-            }
-            try
-            {
-                File.Move(PathFor(oldClean), PathFor(newClean));
-                if (oldClean.Equals(ActiveProfileName, StringComparison.OrdinalIgnoreCase))
+                var oldClean = Sanitize(oldName);
+                var newClean = Sanitize(newName);
+                if (string.IsNullOrWhiteSpace(oldClean) || string.IsNullOrWhiteSpace(newClean)) return false;
+                if (!ProfileExists(oldClean)) return false;
+                if (ProfileExists(newClean))
                 {
-                    ActiveProfileName = newClean;
-                    WriteMeta(new Meta { ActiveProfile = ActiveProfileName, SchemaVersion = CurrentSchemaVersion });
+                    _log($"Cannot rename — target name already exists: {newClean}");
+                    return false;
                 }
-                _log($"Profile renamed: {oldClean} → {newClean}");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _log($"Rename profile failed: {ex.Message}");
-                return false;
+                try
+                {
+                    File.Move(PathFor(oldClean), PathFor(newClean));
+                    if (oldClean.Equals(ActiveProfileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ActiveProfileName = newClean;
+                        WriteMeta(new Meta { ActiveProfile = ActiveProfileName, SchemaVersion = CurrentSchemaVersion });
+                    }
+                    _log($"Profile renamed: {oldClean} → {newClean}");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _log($"Rename profile failed: {ex.Message}");
+                    return false;
+                }
             }
         }
 
@@ -301,26 +349,32 @@ namespace AutoExile.WebServer
 
         public string? ExportProfile(string name)
         {
-            var path = PathFor(Sanitize(name));
-            return File.Exists(path) ? File.ReadAllText(path) : null;
+            lock (_fileLock)
+            {
+                var path = PathFor(Sanitize(name));
+                return File.Exists(path) ? File.ReadAllText(path) : null;
+            }
         }
 
         public bool ImportProfile(string name, string json)
         {
-            var clean = Sanitize(name);
-            if (string.IsNullOrWhiteSpace(clean) || string.IsNullOrWhiteSpace(json)) return false;
-            try
+            lock (_fileLock)
             {
-                // Validate — must be a flat string→value dictionary.
-                JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json);
-                File.WriteAllText(PathFor(clean), json);
-                _log($"Profile imported: {clean}");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _log($"Import profile failed: {ex.Message}");
-                return false;
+                var clean = Sanitize(name);
+                if (string.IsNullOrWhiteSpace(clean) || string.IsNullOrWhiteSpace(json)) return false;
+                try
+                {
+                    // Validate — must be a flat string→value dictionary.
+                    JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json);
+                    WriteAllTextAtomic(PathFor(clean), json);
+                    _log($"Profile imported: {clean}");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _log($"Import profile failed: {ex.Message}");
+                    return false;
+                }
             }
         }
 
@@ -339,23 +393,63 @@ namespace AutoExile.WebServer
 
         private Meta ReadMeta()
         {
-            if (!File.Exists(_metaPath)) return new Meta();
-            try
+            var candidates = new[]
             {
-                var json = File.ReadAllText(_metaPath);
-                return JsonSerializer.Deserialize<Meta>(json) ?? new Meta();
-            }
-            catch (Exception ex)
+                _metaPath,
+                _metaPath + ".bak",
+                Path.Combine(_profilesDir, "meta.json"),
+            };
+
+            foreach (var candidate in candidates)
             {
-                _log($"meta.json read failed: {ex.Message} — ignoring");
-                return new Meta();
+                if (string.IsNullOrWhiteSpace(candidate) || !File.Exists(candidate)) continue;
+                try
+                {
+                    var json = File.ReadAllText(candidate).Trim('\0', ' ', '\t', '\r', '\n');
+                    if (string.IsNullOrWhiteSpace(json)) continue;
+                    var parsed = JsonSerializer.Deserialize<Meta>(json);
+                    if (parsed != null && !string.IsNullOrWhiteSpace(parsed.ActiveProfile))
+                    {
+                        if (!string.Equals(candidate, _metaPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _log($"Recovered meta.json from '{Path.GetFileName(Path.GetDirectoryName(candidate))}/{Path.GetFileName(candidate)}' -> activeProfile='{parsed.ActiveProfile}'");
+                            try { WriteMeta(parsed); } catch { }
+                        }
+                        return parsed;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _log($"meta.json read failed ({Path.GetFileName(candidate)}): {ex.Message} — trying fallback");
+                }
             }
+
+            return new Meta();
         }
 
         private void WriteMeta(Meta meta)
         {
-            var json = JsonSerializer.Serialize(meta, WriteOpts);
-            File.WriteAllText(_metaPath, json);
+            lock (_fileLock)
+            {
+                var json = JsonSerializer.Serialize(meta, WriteOpts);
+                WriteAllTextAtomic(_metaPath, json);
+                try { WriteAllTextAtomic(_metaPath + ".bak", json); } catch { }
+            }
+        }
+
+        private static void WriteAllTextAtomic(string path, string content)
+        {
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(tmp, content);
+                File.Move(tmp, path, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
         }
 
         private bool LoadProfileFile(BotSettings settings, string path, string name)
@@ -379,7 +473,7 @@ namespace AutoExile.WebServer
                     }
                     cfg["_schemaVersion"] = JsonSerializer.SerializeToElement(CurrentSchemaVersion);
                     // Persist the migrated form so we don't re-run migrations next load.
-                    File.WriteAllText(path, JsonSerializer.Serialize(cfg, WriteOpts));
+                    WriteAllTextAtomic(path, JsonSerializer.Serialize(cfg, WriteOpts));
                     _log($"Profile '{name}' migrated to schema v{CurrentSchemaVersion}");
                 }
 
@@ -397,6 +491,21 @@ namespace AutoExile.WebServer
                             if (overrides != null)
                             {
                                 settings.Mechanics.Ultimatum.ModRanking.DangerOverrides = overrides;
+                                applied++;
+                            }
+                        }
+                        catch { skipped++; }
+                        continue;
+                    }
+
+                    if (key == "eldritchAltarModWeights")
+                    {
+                        try
+                        {
+                            var weights = JsonSerializer.Deserialize<Dictionary<string, int>>(value.GetRawText());
+                            if (weights != null)
+                            {
+                                settings.Mechanics.EldritchAltar.ModWeights = weights;
                                 applied++;
                             }
                         }
@@ -437,7 +546,11 @@ namespace AutoExile.WebServer
             if (overrides != null && overrides.Count > 0)
                 cfg["ultimatumModOverrides"] = overrides;
 
-            File.WriteAllText(PathFor(name), JsonSerializer.Serialize(cfg, WriteOpts));
+            var altarWeights = settings.Mechanics?.EldritchAltar?.ModWeights;
+            if (altarWeights != null && altarWeights.Count > 0)
+                cfg["eldritchAltarModWeights"] = altarWeights;
+
+            WriteAllTextAtomic(PathFor(name), JsonSerializer.Serialize(cfg, WriteOpts));
         }
 
         private static int ReadSchemaVersion(Dictionary<string, JsonElement> cfg)

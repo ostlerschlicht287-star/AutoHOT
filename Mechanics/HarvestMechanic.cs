@@ -67,6 +67,16 @@ namespace AutoExile.Mechanics
         public Vector2? AnchorGridPos { get; private set; }
         public bool IsEncounterActive => _phase is HarvestPhase.Fighting
                                             or HarvestPhase.WaitForEncounter;
+        public bool IsWalkingToChest => _phase == HarvestPhase.NavigateToChest;
+        public bool IsModalCraftPhase => _phase is HarvestPhase.CraftQuickUse
+                                            or HarvestPhase.ProbeQuickUseIcons
+                                            or HarvestPhase.WaitForCraftChange
+                                            or HarvestPhase.CraftInventoryFallback
+                                            or HarvestPhase.CloseInventoryBeforeActivate;
+        public float CurrentTargetDistance(Vector2 playerPos) =>
+            _phase == HarvestPhase.NavigateToChest && AnchorGridPos.HasValue
+                ? Vector2.Distance(playerPos, AnchorGridPos.Value)
+                : 0f;
         public bool IsComplete => _phase is HarvestPhase.Complete
                                        or HarvestPhase.Abandoned
                                        or HarvestPhase.Failed;
@@ -80,15 +90,16 @@ namespace AutoExile.Mechanics
 
         // ── Timing & thresholds ──
         private const float ApproachRangeGrid = 22f;
-        private const float ClickCooldownMs = 350f;
-        private const float PostStopSettleMs = 180f;
-        private const float PreCraftCalmSeconds = 0.8f;
-        private const float CraftChangeTimeoutMs = 1800f;
-        private const float PostCraftUiSettleMs = 420f;
-        private const float QuickUseProbeHoverMs = 110f;
-        private const float QuickUseProbeStepTimeoutMs = 200f;
-        private const float WaitEncounterTimeoutSeconds = 8.0f;
-        private const float CombatClearCalmSeconds = 3.5f;
+        private const float ClickCooldownMs = 50f;
+        private const float PostStopSettleMs = 40f;
+        private const float PreCraftCalmSeconds = 0.22f;
+        private const float CraftChangeTimeoutMs = 1500f;
+        private const float PostCraftUiSettleMs = 80f;
+        private const float QuickUseProbeHoverMs = 55f;
+        private const float QuickUseProbeStepTimeoutMs = 110f;
+        private const float WaitEncounterTimeoutSeconds = 11.0f;
+        private const float WaitDormantMaxSeconds = 18.0f;
+        private const float CombatClearCalmSeconds = 2.0f;
         private const float BasePhaseTimeoutSeconds = 35f;
         private const int MaxOrbRetriesPerStep = 2;
         private const int MaxActivateClicks = 10;
@@ -100,6 +111,8 @@ namespace AutoExile.Mechanics
         // ── Per-area memory (survives repeatable Reset() within the same map) ──
         private uint _handledAreaHash;
         private readonly HashSet<uint> _handledEntityIds = new();
+        private readonly HashSet<uint> _nonHarvestEntityIds = new();
+        private readonly List<Vector2> _handledChestPositions = new();
         private readonly Dictionary<uint, Vector2> _rememberedChests = new();
         private readonly Dictionary<uint, int> _chestFailCounts = new();
         private readonly Dictionary<uint, DateTime> _chestDeferUntil = new();
@@ -114,8 +127,11 @@ namespace AutoExile.Mechanics
         // shifts the icon out from under the cursor and clicks the Flora itself.
         private Vector2? _stationaryAnchor;
         private DateTime _stationarySince = DateTime.MinValue;
-        private const float StationaryDriftThreshold = 0.12f;
-        private const double StationaryRequiredMs = 120.0;
+        private DateTime _dormantWaitStartedAt = DateTime.MinValue;
+        private int _stationaryConsecutiveFrames;
+        private Vector2? _stationaryButtonCenter;
+        private const float StationaryDriftThreshold = 0.08f;
+        private const double StationaryRequiredMs = 80.0;
         private bool _probeRetriedTooltip;
 
         /// <summary>Number of spotted, unopened Harvest chests remembered on this map.</summary>
@@ -142,11 +158,15 @@ namespace AutoExile.Mechanics
         private int _orbCountBeforeCraft;
         private DateTime _craftChangeDetectedAt = DateTime.MinValue;
         private bool _inventoryCraftRunning;
+        private Task? _inventoryCraftTask;
+        private bool IsInventoryCraftBusy => _inventoryCraftRunning || (_inventoryCraftTask is { IsCompleted: false });
         private bool _wasInventoryCraftRunning;
         private DateTime _labelMissingSince = DateTime.MinValue;
         private DateTime _quickRowMissingSince = DateTime.MinValue;
         private DateTime _lastNavIssuedAt = DateTime.MinValue;
         private DateTime _encounterStartTime = DateTime.MinValue;
+        private DateTime _craftLoopStartTime = DateTime.MinValue;
+        private int _degenInterruptCount;
         private int _navFailCount;
 
         // ── Quick-use icon hover-probe state (reads live tooltips in PoE 3.30 without opening inventory) ──
@@ -159,11 +179,14 @@ namespace AutoExile.Mechanics
         private DateTime _probeHoveredAt = DateTime.MinValue;
         private string _probedSignature = "";
         private readonly List<string> _probeSeenTooltips = new();
+        // Per-tree cache of quick-use button indices so consecutive rolls skip re-hovering icons
+        private readonly Dictionary<HarvestOrbType, int> _quickUseIndexCache = new();
 
         // ── Combat & loot state ──
         private DateTime _lastCombatTime;
         private DateTime _encounterOpenedAt = DateTime.MinValue;
         private DateTime _lootStartTime;
+        private bool _returnedToTreeForLoot;
         private DateTime _lastLootScan = DateTime.MinValue;
         private uint _pendingLootId;
         private string? _pendingLootName;
@@ -205,8 +228,8 @@ namespace AutoExile.Mechanics
 
             foreach (var entity in gc.EntityListWrapper.OnlyValidEntities)
             {
-                if (entity == null || !entity.IsValid) continue;
-                if (_handledEntityIds.Contains(entity.Id)) continue;
+                if (entity == null || !entity.IsValid || entity.Id == 0) continue;
+                if (_handledEntityIds.Contains(entity.Id) || _nonHarvestEntityIds.Contains(entity.Id)) continue;
 
                 // Skip non-interactable entity types (monsters, players, drops, effects, portals, NPCs)
                 if (entity.Type is EntityType.Monster
@@ -220,18 +243,23 @@ namespace AutoExile.Mechanics
                     or EntityType.Daemon)
                     continue;
 
-                // Skip already-opened chests (use strict check so 1-frame IsTargetable flicker never drops Sacred Flora)
-                if (IsChestOpened(entity, allowUntargetableFallback: false))
-                {
-                    _rememberedChests.Remove(entity.Id);
-                    continue;
-                }
-
                 if (_chestDeferUntil.TryGetValue(entity.Id, out var deferUntil) && DateTime.Now < deferUntil)
                     continue;
 
                 if (!ClassifyHarvestChest(gc, entity, out bool isSpecimen, out var colour))
+                {
+                    if (!string.IsNullOrEmpty(entity.Path))
+                        _nonHarvestEntityIds.Add(entity.Id);
                     continue;
+                }
+
+                // Skip already-opened chests (use strict check so 1-frame IsTargetable flicker never drops Sacred Flora)
+                if (IsChestOpened(entity, allowUntargetableFallback: false))
+                {
+                    _handledEntityIds.Add(entity.Id);
+                    _rememberedChests.Remove(entity.Id);
+                    continue;
+                }
 
                 if (isSpecimen && !settings.EnableSacredSpecimen.Value)
                     continue;
@@ -243,7 +271,8 @@ namespace AutoExile.Mechanics
                 _rememberedChests[entity.Id] = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
 
                 var dist = Vector2.Distance(playerGrid, entity.GridPosNum);
-                if (dist > Pathfinding.NetworkBubbleRadius) continue;
+                // Delay takeover until closer (<= 95g) so we don't sprint straight through uncleared packs from 172g!
+                if (dist > 95f) continue;
 
                 if (dist < bestDist)
                 {
@@ -289,14 +318,67 @@ namespace AutoExile.Mechanics
                 return MechanicResult.Failed;
             }
 
+            // Hard craft-loop watchdog: defeats ClearBeforeCraft <-> CraftQuickUse ping-pong
+            // (e.g. permanent Burning Ground under a Sacred Flora) where SetPhase resets _phaseStartTime.
+            // IMPORTANT: Only counts once we have arrived at the chest (ClearBeforeCraft/Craft phases),
+            // NEVER during NavigateToChest travel/combat from 160g away!
+            if (_phase == HarvestPhase.ClearBeforeCraft ||
+                _phase == HarvestPhase.CraftQuickUse ||
+                _phase == HarvestPhase.ProbeQuickUseIcons ||
+                _phase == HarvestPhase.WaitForCraftChange ||
+                _phase == HarvestPhase.CraftInventoryFallback ||
+                _phase == HarvestPhase.CloseInventoryBeforeActivate ||
+                _phase == HarvestPhase.ClickToActivate)
+            {
+                if (_craftLoopStartTime == DateTime.MinValue)
+                    _craftLoopStartTime = DateTime.Now;
+                double craftLoopSec = (DateTime.Now - _craftLoopStartTime).TotalSeconds;
+                if (craftLoopSec > 32.0)
+                {
+                    EnsureInventoryClosed(gc);
+                    if (_chestId != 0)
+                    {
+                        _handledEntityIds.Add(_chestId);
+                        _rememberedChests.Remove(_chestId);
+                        MarkChestPositionHandled(_chestGridPos);
+                    }
+                    ctx.Log($"[Harvest] Hard craft-loop timeout ({craftLoopSec:F0}s in {_phase}) — skipping chest {_chestId}");
+                    Status = $"Craft-loop timeout ({craftLoopSec:F0}s)";
+                    _phase = HarvestPhase.Failed;
+                    return MechanicResult.Failed;
+                }
+                if (craftLoopSec > 19.0 && _phase != HarvestPhase.ClickToActivate && _phase != HarvestPhase.WaitForCraftChange && !ctx.Combat.InCombat)
+                {
+                    var capSnap = _chest != null ? ReadChestState(gc, _chest, ctx.Settings.Mechanics.Harvest) : null;
+                    if (capSnap != null && capSnap.HasBannedWispsMod && !ctx.Settings.Mechanics.Harvest.ModWisps.Value)
+                    {
+                        EnsureInventoryClosed(gc);
+                        if (_chestId != 0)
+                        {
+                            _handledEntityIds.Add(_chestId);
+                            _rememberedChests.Remove(_chestId);
+                            MarkChestPositionHandled(_chestGridPos);
+                        }
+                        ctx.Log($"[Harvest] Craft-loop cap ({craftLoopSec:F0}s) with banned 'of Wisps' — skipping chest {_chestId}");
+                        SetPhase(HarvestPhase.Abandoned, "Craft-loop cap with banned 'of Wisps' — skipped");
+                        return MechanicResult.Abandoned;
+                    }
+                    EnsureInventoryClosed(gc);
+                    ctx.Log($"[Harvest] Craft-loop cap ({craftLoopSec:F0}s in {_phase}) — activating chest {_chestId} as-is");
+                    SetPhase(HarvestPhase.ClickToActivate, "Craft-loop cap — activating as-is");
+                }
+            }
+
             // Phase timeout guard (skip during Fighting while combat is active)
             if (_phase != HarvestPhase.Idle && !IsComplete)
             {
                 var timeout = BasePhaseTimeoutSeconds + ctx.Settings.ExtraLatencyMs.Value / 1000f;
                 if (_phase == HarvestPhase.Fighting)
-                    timeout = 120f;
+                    timeout = 65f;
+                else if (_phase == HarvestPhase.NavigateToChest)
+                    timeout = 22f;
                 else if (_phase == HarvestPhase.Looting)
-                    timeout = 25f;
+                    timeout = 14f;
 
                 if ((DateTime.Now - _phaseStartTime).TotalSeconds > timeout)
                 {
@@ -309,6 +391,7 @@ namespace AutoExile.Mechanics
                         {
                             _handledEntityIds.Add(_chestId);
                             _rememberedChests.Remove(_chestId);
+                            MarkChestPositionHandled(_chestGridPos);
                         }
                         ctx.Log($"[Harvest] Looting sweep reached {timeout:F0}s cap on chest {_chestId} — completing cleanly");
                         SetPhase(HarvestPhase.Complete, "Harvest loot sweep finished");
@@ -322,6 +405,7 @@ namespace AutoExile.Mechanics
                         {
                             _handledEntityIds.Add(_chestId);
                             _rememberedChests.Remove(_chestId);
+                            MarkChestPositionHandled(_chestGridPos);
                             ctx.Log($"[Harvest] Phase {_phase} timed out after {timeout:F0}s — permanently skipping chest {_chestId} ({fails}/{MaxChestRetries})");
                         }
                         else
@@ -374,7 +458,8 @@ namespace AutoExile.Mechanics
             _snapshotBeforeCraft = null;
             _orbCountBeforeCraft = 0;
             _craftChangeDetectedAt = DateTime.MinValue;
-            _inventoryCraftRunning = false;
+            if (IsInventoryCraftBusy)
+                BotInput.CancelPendingInputs();
             _wasInventoryCraftRunning = false;
             _labelMissingSince = DateTime.MinValue;
             _quickRowMissingSince = DateTime.MinValue;
@@ -385,6 +470,9 @@ namespace AutoExile.Mechanics
             _encounterOpenedAt = DateTime.MinValue;
             _lastNavIssuedAt = DateTime.MinValue;
             _encounterStartTime = DateTime.MinValue;
+            _craftLoopStartTime = DateTime.MinValue;
+            _degenInterruptCount = 0;
+            _returnedToTreeForLoot = false;
             _navFailCount = 0;
             _probeOrb = HarvestOrbType.None;
             _probeCountsAsRoll = false;
@@ -395,6 +483,7 @@ namespace AutoExile.Mechanics
             _probeHoveredAt = DateTime.MinValue;
             _probedSignature = "";
             _probeSeenTooltips.Clear();
+            _quickUseIndexCache.Clear();
             _pendingLootId = 0;
             _pendingLootName = null;
             _pendingLootValue = 0;
@@ -442,13 +531,21 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
             }
 
-            // Defend ourselves while walking up so monsters don't pile up
+            // Defend ourselves while walking up so monsters don't pile up.
+            // Stop forward navigation when engaging packs so Ranged shoots from 65g+ instead of face-checking!
+            ctx.Navigation.SuppressDashForSpeed = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
             ctx.Combat.SuppressTargetedSkills = false;
-            ctx.Combat.Tick(ctx);
+            TickCombatLeashed(ctx, approaching: true);
             if (ctx.Combat.InCombat)
             {
-                if (_encounterStartTime != DateTime.MinValue && (DateTime.Now - _encounterStartTime).TotalSeconds < 90.0)
+                // Only extend NavigateToChest timer while actively fighting near the tree (<= 45g)
+                // and capped to 25s total so distant pack fights never reset the approach timer endlessly.
+                if (_encounterStartTime != DateTime.MinValue &&
+                    (DateTime.Now - _encounterStartTime).TotalSeconds < 25.0 &&
+                    Vector2.Distance(playerGrid, _chestGridPos) <= 45f)
                     _phaseStartTime = DateTime.Now;
+                if (ctx.Combat.Profile.Positioning == CombatPositioning.Ranged && !ctx.Combat.WantsToMove && ctx.Navigation.IsNavigating)
+                    ctx.Navigation.Stop(gc);
                 MoveForCombat(ctx);
                 Status = $"[Harvest] Clearing monsters on approach ({ctx.Combat.NearbyMonsterCount})";
                 return MechanicResult.InProgress;
@@ -522,10 +619,10 @@ namespace AutoExile.Mechanics
             }
 
             ctx.Combat.SuppressTargetedSkills = false;
-            ctx.Combat.Tick(ctx);
+            TickCombatLeashed(ctx, approaching: false);
             if (ctx.Combat.InCombat)
             {
-                if (_encounterStartTime != DateTime.MinValue && (DateTime.Now - _encounterStartTime).TotalSeconds < 90.0)
+                if (_encounterStartTime != DateTime.MinValue && (DateTime.Now - _encounterStartTime).TotalSeconds < 25.0)
                     _phaseStartTime = DateTime.Now;
                 MoveForCombat(ctx);
                 _lastCalmTime = DateTime.Now;
@@ -539,6 +636,27 @@ namespace AutoExile.Mechanics
             {
                 Status = $"[Harvest] Stabilizing before interaction ({calmSeconds:F1}s)";
                 return MechanicResult.InProgress;
+            }
+
+            // If fighting/dodging pushed us away from the chest, walk back directly before crafting
+            if (gc.Player != null && _chestGridPos != Vector2.Zero)
+            {
+                var pGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+                float distToChest = Vector2.Distance(pGrid, _chestGridPos);
+                if (distToChest > ApproachRangeGrid + 10f)
+                {
+                    if (ctx.Combat.InCombat || (TryFindNearestHostileNearChest(gc, out var blockerPos) && Vector2.Distance(pGrid, blockerPos) <= 65f))
+                    {
+                        ctx.Combat.InvalidateThreatScan();
+                        MoveForCombat(ctx);
+                        _lastCalmTime = DateTime.Now;
+                        Status = "[Combat] Clearing pack before returning to Sacred Flora";
+                        return MechanicResult.InProgress;
+                    }
+                    MoveTowardTargetSmart(ctx, _chestGridPos);
+                    Status = $"[Harvest] Returning to Sacred Flora ({distToChest:F0}g away)";
+                    return MechanicResult.InProgress;
+                }
             }
 
             // Log one-time diagnostic dump now that we are standing right next to the chest
@@ -581,15 +699,22 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
             }
 
-            // If monsters attacked us mid-craft, close inventory and clear first
-            ctx.Combat.Tick(ctx);
-            if (ctx.Combat.InCombat)
+            // If monsters attacked us or HP dropped / standing in ground degen mid-craft, pop flasks and clear first.
+            // Cap pure-degen interrupts at 2 (permanent Burning Ground under the tree must not loop forever!).
+            TickCombatLeashed(ctx, approaching: false);
+            bool degenInterrupt = ctx.Threat.IsStandingInGroundDegen && (_degenInterruptCount < 2 || ctx.Combat.EffectiveHpPercent < 0.68f);
+            if (ctx.Combat.InCombat || ctx.Combat.EffectiveHpPercent < 0.72f || degenInterrupt)
             {
+                ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
                 EnsureInventoryClosed(gc);
                 _lastCalmTime = DateTime.Now;
-                SetPhase(HarvestPhase.ClearBeforeCraft, "Interrupted by monsters — clearing");
+                if (!ctx.Combat.InCombat && ctx.Threat.IsStandingInGroundDegen)
+                    _degenInterruptCount++;
+                SetPhase(HarvestPhase.ClearBeforeCraft, "Interrupted by threat/degen — clearing");
                 return MechanicResult.InProgress;
             }
+            if (ctx.Threat.IsStandingInGroundDegen)
+                ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
 
             // Close inventory if open so quick-use icons aren't obstructed
             if (IsInventoryOpen(gc))
@@ -604,6 +729,15 @@ namespace AutoExile.Mechanics
             var playerGridForCraft = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
             _chestGridPos = new Vector2(_chest.GridPosNum.X, _chest.GridPosNum.Y);
             var craftDist = Vector2.Distance(playerGridForCraft, _chestGridPos);
+            if (craftDist > 140f)
+            {
+                // Soft-release if combat/death stranded us far from the Sacred Flora instead of looping 50s+ timeouts
+                if (_chestId != 0)
+                    _chestDeferUntil[_chestId] = DateTime.Now.AddSeconds(10);
+                ctx.Log($"[Harvest] Stranded {craftDist:F0}g from Sacred Flora before craft — releasing to explore/fight back (defer 10s)");
+                SetPhase(HarvestPhase.Idle, "Released — too far from Sacred Flora");
+                return MechanicResult.Abandoned;
+            }
             if (craftDist > ApproachRangeGrid + 10f && _reapproachCount < MaxReapproaches)
             {
                 _reapproachCount++;
@@ -661,6 +795,16 @@ namespace AutoExile.Mechanics
             if (orbCount <= 0)
             {
                 ctx.Log($"[Harvest] Out of {orbToUse} ({orbPath}) — cannot continue crafting");
+                string friendlyOrbName = orbToUse switch
+                {
+                    HarvestOrbType.Alchemy  => "Orb of Alchemy",
+                    HarvestOrbType.Scouring => "Orb of Scouring",
+                    HarvestOrbType.Wisdom   => "Scroll of Wisdom",
+                    HarvestOrbType.Chaos    => "Chaos Orb",
+                    _ => ""
+                };
+                if (!string.IsNullOrEmpty(friendlyOrbName))
+                    ctx.Stash.MarkExternalCraftingOrbNeeded(friendlyOrbName);
                 if (settings.OpenIfRollLimitReached.Value)
                 {
                     SetPhase(HarvestPhase.CloseInventoryBeforeActivate, $"Out of {orbToUse} — activating as-is");
@@ -720,6 +864,38 @@ namespace AutoExile.Mechanics
                 else
                 {
                     _quickRowMissingSince = DateTime.MinValue;
+                    // Fast path: reuse cached quick-use icon index for this Sacred Flora tree
+                    if (_quickUseIndexCache.TryGetValue(orbToUse, out int cachedIdx) &&
+                        cachedIdx >= 0 && cachedIdx < rowButtons.Count &&
+                        TryGetButtonAbsCenter(gc, rowButtons[cachedIdx], out var cachedCenter))
+                    {
+                        var cachedRect = rowButtons[cachedIdx].GetClientRectCache;
+                        if (cachedRect.Width < 16f || cachedRect.Height < 16f || !IsQuickUseButtonStable(cachedCenter))
+                            return MechanicResult.InProgress;
+
+                        var targetOrbCached = orbToUse;
+                        Func<Vector2?> cachedCorrection = () =>
+                        {
+                            if (_chest == null) return null;
+                            var freshRow = CollectQuickUseRowButtons(gc, _chest);
+                            if (cachedIdx < freshRow.Count && TryGetButtonAbsCenter(gc, freshRow[cachedIdx], out var c))
+                                return Vector2.Distance(c, cachedCenter) <= 10f ? c : null;
+                            return null;
+                        };
+                        if (BotInput.Click(cachedCenter, cachedCorrection, strictCorrection: true))
+                        {
+                            _lastClickTime = DateTime.Now;
+                            _pendingOrb = orbToUse;
+                            _pendingOrbCountsAsRoll = countsAsRoll;
+                            _snapshotBeforeCraft = state;
+                            _orbCountBeforeCraft = orbCount;
+                            _craftChangeDetectedAt = DateTime.MinValue;
+                            _probedSignature = "";
+                            ctx.Log($"[Harvest] Quick-use click (cached #{cachedIdx + 1}/{rowButtons.Count}): {orbToUse} ({reason}) at ({cachedCenter.X:F0}, {cachedCenter.Y:F0})");
+                            SetPhase(HarvestPhase.WaitForCraftChange, $"Applied {orbToUse}, waiting for update...");
+                        }
+                        return MechanicResult.InProgress;
+                    }
                     string probeSig = $"{state.Rarity}:{state.IsIdentified}:{state.ModsHash}:{orbToUse}";
                     if (!string.Equals(_probedSignature, probeSig, StringComparison.Ordinal))
                     {
@@ -766,6 +942,8 @@ namespace AutoExile.Mechanics
                 Status = $"Quick-use icon for {orbToUse} off-screen";
                 return MechanicResult.InProgress;
             }
+            if (!IsQuickUseButtonStable(absCenter))
+                return MechanicResult.InProgress;
 
             var targetOrb = orbToUse;
             var targetIdentified = state.IsIdentified;
@@ -778,7 +956,7 @@ namespace AutoExile.Mechanics
                 return null;
             };
 
-            if (BotInput.Click(absCenter, liveCorrection))
+            if (BotInput.Click(absCenter, liveCorrection, strictCorrection: true))
             {
                 _lastClickTime = DateTime.Now;
                 _pendingOrb = orbToUse;
@@ -807,10 +985,25 @@ namespace AutoExile.Mechanics
             {
                 _stationaryAnchor = pos;
                 _stationarySince = now;
+                _stationaryConsecutiveFrames = 0;
+                _stationaryButtonCenter = null;
                 return false;
             }
 
-            return (now - _stationarySince).TotalMilliseconds >= StationaryRequiredMs;
+            _stationaryConsecutiveFrames++;
+            return _stationaryConsecutiveFrames >= 2 &&
+                   (now - _stationarySince).TotalMilliseconds >= StationaryRequiredMs;
+        }
+
+        private bool IsQuickUseButtonStable(Vector2 center)
+        {
+            if (!_stationaryButtonCenter.HasValue ||
+                Vector2.Distance(_stationaryButtonCenter.Value, center) > 3f)
+            {
+                _stationaryButtonCenter = center;
+                return false;
+            }
+            return true;
         }
 
         private static bool IsHoverOnButton(Element? hover, long buttonAddress)
@@ -920,6 +1113,7 @@ namespace AutoExile.Mechanics
             string directTitle = ReadQuickUseButtonTitle(btn) ?? "";
             if (!string.IsNullOrEmpty(directTitle))
             {
+                CacheTooltipForKnownOrbs(directTitle, _probeIndex);
                 if (MatchesOrbTooltip(directTitle, _probeOrb))
                 {
                     if (!CanClick()) return MechanicResult.InProgress;
@@ -947,6 +1141,8 @@ namespace AutoExile.Mechanics
             // Read live tooltip from button.Tooltip[0][0], child icon, AND global IngameState.UIHoverTooltip
             bool hoverReached = IsHoverOnButton(gc.IngameState?.UIHoverElement, btn.Address);
             string liveTip = ReadLiveHoverTooltip(gc, btn);
+            if (!string.IsNullOrEmpty(liveTip))
+                CacheTooltipForKnownOrbs(liveTip, _probeIndex);
             bool matched = MatchesOrbTooltip(liveTip, _probeOrb) || ScoreElementForOrb(btn, _probeOrb) > 0;
 
             if (matched)
@@ -982,6 +1178,24 @@ namespace AutoExile.Mechanics
             return MechanicResult.InProgress;
         }
 
+        /// <summary>
+        /// In PoE 3.30.0e, Sacred Flora quick-use icons remain anchored in the bottom bar for this tree.
+        /// Cache every known orb index discovered during probing so subsequent craft steps click directly
+        /// without repeating multi-second hover scans.
+        /// </summary>
+        private void CacheTooltipForKnownOrbs(string tooltip, int buttonIndex)
+        {
+            if (string.IsNullOrEmpty(tooltip) || buttonIndex < 0) return;
+            if (MatchesOrbTooltip(tooltip, HarvestOrbType.Wisdom))
+                _quickUseIndexCache[HarvestOrbType.Wisdom] = buttonIndex;
+            else if (MatchesOrbTooltip(tooltip, HarvestOrbType.Scouring))
+                _quickUseIndexCache[HarvestOrbType.Scouring] = buttonIndex;
+            else if (MatchesOrbTooltip(tooltip, HarvestOrbType.Alchemy))
+                _quickUseIndexCache[HarvestOrbType.Alchemy] = buttonIndex;
+            else if (MatchesOrbTooltip(tooltip, HarvestOrbType.Chaos))
+                _quickUseIndexCache[HarvestOrbType.Chaos] = buttonIndex;
+        }
+
         private MechanicResult ClickProbedQuickUseButton(
             BotContext ctx,
             GameController gc,
@@ -1003,11 +1217,12 @@ namespace AutoExile.Mechanics
                 return null;
             };
 
-            if (BotInput.Click(absCenter, liveCorrection))
+            if (BotInput.Click(absCenter, liveCorrection, strictCorrection: true))
             {
                 _lastClickTime = DateTime.Now;
                 _pendingOrb = _probeOrb;
                 _pendingOrbCountsAsRoll = _probeCountsAsRoll;
+                _quickUseIndexCache[_probeOrb] = matchedIdx;
                 _snapshotBeforeCraft = _probeStateBefore ?? ReadChestState(gc, _chest!, settings);
                 _orbCountBeforeCraft = _probeOrbCountBefore;
                 _craftChangeDetectedAt = DateTime.MinValue;
@@ -1043,18 +1258,19 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
             }
 
-            // Interrupted by monsters
+            // Interrupted by monsters or lethal ground degen / low HP
             ctx.Combat.Tick(ctx);
-            if (ctx.Combat.InCombat)
+            if (ctx.Combat.InCombat || ctx.Combat.EffectiveHpPercent < 0.72f || ctx.Threat.IsStandingInGroundDegen)
             {
+                ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
                 EnsureInventoryClosed(gc);
                 _lastCalmTime = DateTime.Now;
-                SetPhase(HarvestPhase.ClearBeforeCraft, "Interrupted by monsters — clearing");
+                SetPhase(HarvestPhase.ClearBeforeCraft, "Interrupted by threat/degen — clearing");
                 return MechanicResult.InProgress;
             }
 
             // Wait for async inventory fallback task if it's still clicking
-            if (_inventoryCraftRunning)
+            if (IsInventoryCraftBusy)
             {
                 _wasInventoryCraftRunning = true;
                 Status = $"Applying {_pendingOrb} from inventory...";
@@ -1073,9 +1289,16 @@ namespace AutoExile.Mechanics
                 ? StashSystem.CountInventoryItems(gc, GetOrbPath(_pendingOrb))
                 : _orbCountBeforeCraft;
 
-            bool stateChanged = _snapshotBeforeCraft == null
-                                || !currentState.EqualsSignature(_snapshotBeforeCraft)
-                                || currentOrbCount < _orbCountBeforeCraft;
+            // Wait for the chest's actual memory/label signature to update rather than triggering
+            // prematurely on orb-count drop (orb consumption arrives before chest mods refresh, AND
+            // ExileCore's "Too many items in inventory, breaking" can temporarily read a truncated/0 count!).
+            // Only accept the orb-count fallback when EXACTLY 1 orb was consumed AND >= 750ms elapsed.
+            bool chestSignatureChanged = _snapshotBeforeCraft == null
+                                         || !currentState.EqualsSignature(_snapshotBeforeCraft);
+            int orbDelta = _orbCountBeforeCraft - currentOrbCount;
+            bool orbSpentAndSettled = orbDelta == 1
+                                      && (DateTime.Now - _phaseStartTime).TotalMilliseconds >= 750.0;
+            bool stateChanged = chestSignatureChanged || orbSpentAndSettled;
 
             if (stateChanged)
             {
@@ -1107,17 +1330,18 @@ namespace AutoExile.Mechanics
             if ((DateTime.Now - _phaseStartTime).TotalMilliseconds >= CraftChangeTimeoutMs)
             {
                 _orbRetries++;
+                _quickUseIndexCache.Remove(_pendingOrb);
                 ctx.Log($"[Harvest] No state change after {_pendingOrb} (retry {_orbRetries}/{MaxOrbRetriesPerStep})");
 
-                if (_orbRetries < MaxOrbRetriesPerStep)
+                // Retry once after clearing cached quick-use coordinates before trying inventory fallback.
+                if (_orbRetries < MaxOrbRetriesPerStep && string.IsNullOrEmpty(_probedSignature))
                 {
-                    // Retry via quick-use (or fallback next time)
                     SetPhase(HarvestPhase.CraftQuickUse, $"Retrying {_pendingOrb}...");
                     return MechanicResult.InProgress;
                 }
 
                 // Retries exhausted: try inventory fallback once if we haven't already used it
-                if (settings.UseInventoryFallback.Value && !IsInventoryOpen(gc) && _orbRetries == MaxOrbRetriesPerStep)
+                if (settings.UseInventoryFallback.Value && !IsInventoryOpen(gc) && _orbRetries == MaxOrbRetriesPerStep && string.IsNullOrEmpty(_probedSignature))
                 {
                     ctx.Log($"[Harvest] Quick-use {_pendingOrb} produced no change — trying inventory fallback");
                     SetPhase(HarvestPhase.CraftInventoryFallback, $"Fallback: applying {_pendingOrb} from inventory");
@@ -1173,7 +1397,7 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
             }
 
-            if (_inventoryCraftRunning)
+            if (IsInventoryCraftBusy)
             {
                 Status = $"Applying {_pendingOrb} from inventory...";
                 return MechanicResult.InProgress;
@@ -1231,7 +1455,7 @@ namespace AutoExile.Mechanics
             _snapshotBeforeCraft = ReadChestState(gc, _chest, settings);
 
             ctx.Log($"[Harvest] Fallback: RightClick {_pendingOrb} -> LeftClick Sacred Flora");
-            _ = DoInventoryOrbApplyAsync(gc, orbPos.Value, chestAbsPos);
+            _inventoryCraftTask = DoInventoryOrbApplyAsync(gc, orbPos.Value, chestAbsPos);
             SetPhase(HarvestPhase.WaitForCraftChange, $"Fallback applying {_pendingOrb}...");
             return MechanicResult.InProgress;
         }
@@ -1365,6 +1589,8 @@ namespace AutoExile.Mechanics
         private MechanicResult TickWaitForEncounter(BotContext ctx)
         {
             var gc = ctx.Game;
+            bool isRanged = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
+            ctx.Navigation.SuppressDashForSpeed = isRanged;
 
             ctx.Combat.SuppressTargetedSkills = false;
             ctx.Combat.Tick(ctx);
@@ -1392,9 +1618,107 @@ namespace AutoExile.Mechanics
                 _encounterOpenedAt = DateTime.Now;
 
             var waitElapsed = (DateTime.Now - _encounterOpenedAt).TotalSeconds;
-            if (waitElapsed >= WaitEncounterTimeoutSeconds)
+
+            // Keep utility/life flasks active while roots erupt so unlabelled spawn AoE / GrubHole
+            // cannot one-shot a ranged character while mobs are still untargetable (mobs=[]).
+            if (waitElapsed >= 1.2 || ctx.Combat.EffectiveHpPercent < 0.88f || ctx.Threat.IsStandingInGroundDegen)
+                ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
+
+            // Ranged builds: immediately back off to a wide 50g stand-off distance from the chest
+            // Back off from the chest while Sacred Fauna erupt so delayed spawn AoE / GrubHole
+            // cannot one-shot us while mobs are still untargetable (mobs=[]):
+            // Ranged holds 54g+, melee steps back to 28g+ (safe outside center eruption, instant engage on spawn).
+            float desiredChestDist = isRanged ? 54f : 28f;
+            if (_chestGridPos != Vector2.Zero)
             {
-                ctx.Log($"[Harvest] No monsters appeared within {WaitEncounterTimeoutSeconds:F0}s after opening — moving to loot");
+                var pGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+                float distToChest = Vector2.Distance(pGrid, _chestGridPos);
+                bool inSpawnHazard = ctx.Threat.IsStandingInGroundDegen || ctx.Threat.IsPointInHazard(pGrid, 6f);
+                if (distToChest < desiredChestDist || inSpawnHazard)
+                {
+                    var pfGrid = gc.IngameState?.Data?.RawFramePathfindingData;
+                    var away = pGrid - _chestGridPos;
+                    if (away.LengthSquared() < 1f) away = new Vector2(1f, 0f);
+                    away = Vector2.Normalize(away);
+                    var opt = new TacticalSafety.EvalOptions
+                    {
+                        PlayerPos = pGrid,
+                        PreferredDir = away,
+                        HazardCenter = _chestGridPos,
+                        MobAvoidanceWeight = 1.6f,
+                        HazardWeight = 3.0f,
+                        RequireWalkLos = true,
+                        MinWalkCell = 2,
+                    };
+                    float searchDist = isRanged
+                        ? Math.Clamp(62f - distToChest + 8f, 22f, 50f)
+                        : Math.Clamp(32f - distToChest + 6f, 14f, 28f);
+                    var safeStand = TacticalSafety.FindSafestSpot(
+                        pfGrid, ctx.Threat, ctx.Threat.NearbyMobPositions, searchDist, in opt);
+                    if (safeStand.HasValue)
+                    {
+                        ctx.Combat.ForceReleaseChannel();
+                        bool blinked = false;
+                        if (isRanged && (distToChest < 48f || inSpawnHazard))
+                        {
+                            MovementSkillInfo? escapeSkill = null;
+                            foreach (var ms in ctx.Navigation.MovementSkills)
+                            {
+                                if (!SafeSkillHelper.CanBeUsed(ms.ActorSkill, fallback: false)) continue;
+                                if (SafeSkillHelper.IsOnCooldown(ms.ActorSkill)) continue;
+                                // STRICTLY instant blink (Q) only — never freeze on non-instant Blink Arrow (W) during Harvest spawn!
+                                if (SafeSkillHelper.IsInstant(ms.ActorSkill)) { escapeSkill = ms; break; }
+                            }
+                            if (escapeSkill != null)
+                            {
+                                var winRect = gc.Window.GetWindowRectangle();
+                                var scr = NavigationSystem.ClampWalkScreenPoint(
+                                    Pathfinding.GridToScreen(gc, safeStand.Value), winRect.Width, winRect.Height);
+                                var absPos = new Vector2(winRect.X + scr.X, winRect.Y + scr.Y);
+                                bool isInst = SafeSkillHelper.IsInstant(escapeSkill.ActorSkill);
+                                if (BotInput.ForceCursorPressKey(absPos, escapeSkill.Key, instantSkill: isInst))
+                                {
+                                    escapeSkill.LastUsedAt = DateTime.Now;
+                                    blinked = true;
+                                }
+                            }
+                        }
+                        if (!blinked)
+                            ctx.Navigation.MoveToward(gc, safeStand.Value);
+                    }
+                    else
+                    {
+                        // Fallback if FindSafestSpot returns null (e.g. roots/obstacles blocking LOS):
+                        // always step straight away from the Sacred Flora instead of standing in spawn range.
+                        float fbDist = isRanged
+                            ? Math.Clamp(56f - distToChest + 8f, 18f, 34f)
+                            : Math.Clamp(30f - distToChest + 6f, 12f, 22f);
+                        var fallbackSpot = pGrid + away * fbDist;
+                        ctx.Navigation.MoveToward(gc, fallbackSpot);
+                    }
+                }
+                else if (isRanged && waitElapsed >= 1.0 && (DateTime.Now - _lastClickTime).TotalMilliseconds >= 1100.0)
+                {
+                    // Gentle lateral orbit at 42-50g while roots erupt so delayed invisible Harvest spawn AoE
+                    // / GrubHoles aimed at our previous spot cannot one-shot a stationary ranged character.
+                    var away = Vector2.Normalize(pGrid - _chestGridPos);
+                    var perp = new Vector2(-away.Y, away.X);
+                    if (((int)waitElapsed % 2) == 1) perp = -perp;
+                    var orbitSpot = pGrid + perp * 14f;
+                    var pfGrid = gc.IngameState?.Data?.RawFramePathfindingData;
+                    if (pfGrid == null || Pathfinding.HasLineOfSight(pfGrid, pGrid, orbitSpot))
+                    {
+                        ctx.Navigation.MoveToward(gc, orbitSpot);
+                        _lastClickTime = DateTime.Now;
+                    }
+                }
+            }
+
+            bool dormantEmerging = HasDormantHarvestMonstersNearChest(gc);
+            float effectiveTimeout = dormantEmerging ? WaitDormantMaxSeconds : WaitEncounterTimeoutSeconds;
+            if (waitElapsed >= effectiveTimeout)
+            {
+                ctx.Log($"[Harvest] No monsters appeared within {effectiveTimeout:F0}s after opening — moving to loot");
                 _lootStartTime = DateTime.Now;
                 _lastLootScan = DateTime.MinValue;
                 _lootConsecutiveFailures = 0;
@@ -1402,18 +1726,24 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
             }
 
-            Status = $"Waiting for {(_isSpecimen ? "Harvest Boss" : "Sacred Fauna")} spawn ({waitElapsed:F1}s)";
+            Status = dormantEmerging
+                ? $"Waiting for emerging Sacred Fauna ({waitElapsed:F1}s)"
+                : $"Waiting for {(_isSpecimen ? "Harvest Boss" : "Sacred Fauna")} spawn ({waitElapsed:F1}s)";
             return MechanicResult.InProgress;
         }
 
         private MechanicResult TickFighting(BotContext ctx)
         {
             var gc = ctx.Game;
+            ctx.Navigation.SuppressDashForSpeed = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
             ctx.Combat.SuppressTargetedSkills = false;
-            ctx.Combat.Tick(ctx);
+            TickCombatLeashed(ctx, approaching: false);
 
             if (ctx.Combat.InCombat)
             {
+                _dormantWaitStartedAt = DateTime.MinValue;
+                if (ctx.Combat.EffectiveHpPercent < 0.86f || ctx.Combat.NearbyMonsterCount >= 2)
+                    ctx.Combat.TickFlasks(gc, ctx.Settings.Build, forceUtility: true);
                 MoveForCombat(ctx);
                 _lastCombatTime = DateTime.Now;
                 Status = $"[Combat] Fighting {(_isSpecimen ? "Harvest Boss" : "Sacred Fauna")} ({ctx.Combat.NearbyMonsterCount} nearby)";
@@ -1422,10 +1752,30 @@ namespace AutoExile.Mechanics
 
             if (TryFindNearestHostileNearChest(gc, out var hostilePos))
             {
+                _dormantWaitStartedAt = DateTime.MinValue;
                 MoveTowardTargetSmart(ctx, hostilePos);
                 _lastCombatTime = DateTime.Now;
                 Status = $"[Combat] Closing in on {(_isSpecimen ? "Harvest Boss" : "Sacred Fauna")}";
                 return MechanicResult.InProgress;
+            }
+
+            // Do NOT enter Looting while burrowed/emerging Sacred Fauna are still surfacing —
+            // capped at 8s so permanently-burrowed/untargetable mobs never stall Fighting for 120s!
+            if (HasDormantHarvestMonstersNearChest(gc))
+            {
+                if (_dormantWaitStartedAt == DateTime.MinValue)
+                    _dormantWaitStartedAt = DateTime.Now;
+                double dormantSec = (DateTime.Now - _dormantWaitStartedAt).TotalSeconds;
+                if (dormantSec < 8.0)
+                {
+                    _lastCombatTime = DateTime.Now;
+                    Status = $"[Combat] Waiting for burrowed Sacred Fauna ({dormantSec:F1}s/8s)";
+                    return MechanicResult.InProgress;
+                }
+            }
+            else
+            {
+                _dormantWaitStartedAt = DateTime.MinValue;
             }
 
             // Sacred Flora spawns waves — wait 3.5s of calm before assuming all waves are cleared
@@ -1439,6 +1789,7 @@ namespace AutoExile.Mechanics
             _lootStartTime = DateTime.Now;
             _lastLootScan = DateTime.MinValue;
             _lootConsecutiveFailures = 0;
+            _returnedToTreeForLoot = false;
             SetPhase(HarvestPhase.Looting, "Waves cleared — looting Lifeforce & drops");
             ctx.Log("[Harvest] Encounter combat cleared — starting loot sweep");
             return MechanicResult.InProgress;
@@ -1450,16 +1801,21 @@ namespace AutoExile.Mechanics
             var settings = ctx.Settings.Mechanics.Harvest;
             var elapsed = (DateTime.Now - _lootStartTime).TotalSeconds;
 
-            // Keep combat active in case late wave/stragglers appear
+            // Keep combat active in case late wave/stragglers appear or burrowers begin emerging
             ctx.Combat.SuppressTargetedSkills = false;
-            ctx.Combat.Tick(ctx);
-            if (ctx.Combat.InCombat)
+            TickCombatLeashed(ctx, approaching: false);
+            bool dormantTooLong = _dormantWaitStartedAt != DateTime.MinValue &&
+                                  (DateTime.Now - _dormantWaitStartedAt).TotalSeconds >= 8.0;
+            if (ctx.Combat.InCombat || TryFindNearestHostileNearChest(gc, out _) ||
+                (!dormantTooLong && HasDormantHarvestMonstersNearChest(gc)))
             {
                 if (ctx.Interaction.IsBusy)
                     ctx.Interaction.Cancel(gc);
-                MoveForCombat(ctx);
+                if (ctx.Combat.InCombat)
+                    MoveForCombat(ctx);
+                _lastCombatTime = DateTime.Now;
                 _lootStartTime = DateTime.Now;
-                Status = $"[Combat] Clearing stragglers during loot ({ctx.Combat.NearbyMonsterCount})";
+                SetPhase(HarvestPhase.Fighting, "Late Harvest wave detected — back to combat");
                 return MechanicResult.InProgress;
             }
 
@@ -1496,6 +1852,7 @@ namespace AutoExile.Mechanics
                         {
                             _handledEntityIds.Add(_chestId);
                             _rememberedChests.Remove(_chestId);
+                            MarkChestPositionHandled(_chestGridPos);
                         }
                         ctx.Log($"[Harvest] Ending loot sweep early after {_lootConsecutiveFailures} consecutive failures (last: {failReason})");
                         SetPhase(HarvestPhase.Complete, "Harvest loot sweep finished (inventory full / unreachable)");
@@ -1521,12 +1878,46 @@ namespace AutoExile.Mechanics
                 }
             }
 
+            // PoE 3.30.0d: all Lifeforce drops centrally at the Sacred Flora tree base at encounter end.
+            // Ranged builds wait a 1.5s on-death safety buffer before walking back; melee builds already
+            // standing near the tree use a brief 0.4s buffer so loot completes cleanly at ~3s instead of capping.
+            if (!_returnedToTreeForLoot && _chestGridPos != Vector2.Zero && gc.Player != null)
+            {
+                var pGridLoot = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+                float distToTree = Vector2.Distance(pGridLoot, _chestGridPos);
+                bool isRangedLoot = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
+                double bufferSec = isRangedLoot ? 1.5 : 0.4;
+                if (elapsed < bufferSec)
+                {
+                    Status = $"Post-kill safety buffer before tree loot ({elapsed:F1}s)";
+                    return MechanicResult.InProgress;
+                }
+                if (distToTree <= 26f)
+                {
+                    _returnedToTreeForLoot = true;
+                    _lootStartTime = DateTime.Now;
+                    _lastLootScan = DateTime.MinValue; // force immediate rescan at tree base
+                    if (ctx.Navigation.IsNavigating)
+                        ctx.Navigation.Stop(gc);
+                    Status = "At Sacred Flora base — scanning Lifeforce";
+                    return MechanicResult.InProgress;
+                }
+                if (elapsed < 6.0)
+                {
+                    MoveTowardTargetSmart(ctx, _chestGridPos);
+                    Status = $"Returning to Sacred Flora base for Lifeforce ({distToTree:F0}g)";
+                    return MechanicResult.InProgress;
+                }
+                _returnedToTreeForLoot = true;
+            }
+
             if (elapsed >= settings.LootSweepSeconds.Value)
             {
                 if (_chestId != 0)
                 {
                     _handledEntityIds.Add(_chestId);
                     _rememberedChests.Remove(_chestId);
+                    MarkChestPositionHandled(_chestGridPos);
                 }
                 SetPhase(HarvestPhase.Complete, "Harvest encounter complete");
                 ctx.Log($"[Harvest] Completed {(_isSpecimen ? "Sacred Specimen" : $"{_colour} Sacred Flora")} (id={_chestId})");
@@ -1590,7 +1981,30 @@ namespace AutoExile.Mechanics
                 return CraftDecision.ApplyOrb;
             }
 
-            // 5. Rare (yellow) -> check target mods
+            // 5. Rare (yellow) -> ALWAYS ban "of Wisps" (2000-4000 Wildwood Wisps = lethal on glass-cannon)
+            if (state.HasBannedWispsMod && !settings.ModWisps.Value)
+            {
+                int safetyCap = settings.MaxRollAttempts.Value + 2;
+                if (_rollsUsed >= safetyCap)
+                {
+                    reason = $"Banned 'of Wisps' remained after {safetyCap} safety rolls — abandoning";
+                    return CraftDecision.Abandon;
+                }
+                countsAsRoll = true;
+                if (string.Equals(settings.RollMethod.Value, "Scour + Alch", StringComparison.OrdinalIgnoreCase))
+                {
+                    orbToUse = HarvestOrbType.Scouring;
+                    reason = $"Rerolling lethal 'of Wisps' ({_rollsUsed + 1}/{safetyCap}, Scour + Alch)";
+                }
+                else
+                {
+                    orbToUse = HarvestOrbType.Chaos;
+                    reason = $"Rerolling lethal 'of Wisps' ({_rollsUsed + 1}/{safetyCap}, Chaos Orb)";
+                }
+                return CraftDecision.ApplyOrb;
+            }
+
+            // 6. Rare (yellow) without Wisps -> check target mods
             if (!string.IsNullOrEmpty(state.MatchedTargetMod))
             {
                 reason = $"Hit target mod: {state.MatchedTargetMod}";
@@ -2146,33 +2560,49 @@ namespace AutoExile.Mechanics
 
         private async Task DoInventoryOrbApplyAsync(GameController gc, Vector2 orbAbsPos, Vector2 chestAbsPos)
         {
+            var ct = BotInput.InputToken;
+            bool leftDown = false;
+            bool rightDown = false;
             try
             {
-                await BotInput.MoveCursorToPublic(orbAbsPos);
-                await Task.Delay(BotInput.RandSettle());
+                await BotInput.MoveCursorToPublic(orbAbsPos, ct);
+                await Task.Delay(BotInput.RandSettle(), ct);
+                if (ct.IsCancellationRequested) return;
                 BotInput.RawRightDown("harvest-orb");
-                await Task.Delay(BotInput.RandHold());
+                rightDown = true;
+                await Task.Delay(BotInput.RandHold(), ct);
                 BotInput.RawRightUp("harvest-orb");
+                rightDown = false;
 
-                await Task.Delay(160);
-                await BotInput.MoveCursorToPublic(chestAbsPos);
-                await Task.Delay(BotInput.RandSettle());
+                await Task.Delay(160, ct);
+                await BotInput.MoveCursorToPublic(chestAbsPos, ct);
+                await Task.Delay(BotInput.RandSettle(), ct);
+                if (ct.IsCancellationRequested) return;
                 BotInput.RawLeftDown("harvest-apply");
-                await Task.Delay(BotInput.RandHold());
+                leftDown = true;
+                await Task.Delay(BotInput.RandHold(), ct);
                 BotInput.RawLeftUp("harvest-apply");
+                leftDown = false;
 
-                await Task.Delay(180);
+                await Task.Delay(180, ct);
                 // Clear cursor if orb remained attached
-                if (HasItemOnCursor(gc))
+                if (!ct.IsCancellationRequested && HasItemOnCursor(gc))
                 {
                     BotInput.RawRightDown("harvest-cancel");
-                    await Task.Delay(BotInput.RandHold());
+                    rightDown = true;
+                    await Task.Delay(BotInput.RandHold(), ct);
                     BotInput.RawRightUp("harvest-cancel");
+                    rightDown = false;
                 }
             }
+            catch (OperationCanceledException) { }
             catch { }
             finally
             {
+                if (rightDown)
+                    try { BotInput.RawRightUp("harvest-cancel-up"); } catch { }
+                if (leftDown)
+                    try { BotInput.RawLeftUp("harvest-cancel-up"); } catch { }
                 _inventoryCraftRunning = false;
             }
         }
@@ -2189,6 +2619,7 @@ namespace AutoExile.Mechanics
             public long MagicPropsHash { get; init; }
             public int LabelTextHash { get; init; }
             public string? MatchedTargetMod { get; init; }
+            public bool HasBannedWispsMod { get; init; }
 
             public bool EqualsSignature(ChestStateSnapshot other)
             {
@@ -2279,6 +2710,7 @@ namespace AutoExile.Mechanics
             }
 
             string? matchedMod = identified ? FindMatchedTargetMod(searchableModLines, settings) : null;
+            bool hasBannedWisps = identified && ContainsWispsMod(searchableModLines);
 
             return new ChestStateSnapshot
             {
@@ -2288,7 +2720,21 @@ namespace AutoExile.Mechanics
                 MagicPropsHash = ompHash,
                 LabelTextHash = StringComparer.Ordinal.GetHashCode(labelText),
                 MatchedTargetMod = matchedMod,
+                HasBannedWispsMod = hasBannedWisps,
             };
+        }
+
+        private static bool ContainsWispsMod(List<string> lines)
+        {
+            foreach (var line in lines)
+            {
+                if (line.Contains("of Wisps", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("additional Wildwood Wisps", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("affected by", StringComparison.OrdinalIgnoreCase) &&
+                    line.Contains("Wildwood Wisp", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
         }
 
         private static string? FindMatchedTargetMod(
@@ -2340,6 +2786,12 @@ namespace AutoExile.Mechanics
                 ContainsAny("Flourishing", "Rare Tier 3 Sacred Fauna", "additional Rare Tier 3"))
                 return "Flourishing";
 
+            if (ContainsAny("Teeming", "increased Pack Size"))
+                return "Teeming";
+
+            if (ContainsAny("of Ferocity", "chance to be Rare"))
+                return "of Ferocity";
+
             if (settings.ModWisps.Value &&
                 ContainsAny("of Wisps", "Wildwood Wisp", "Wildwood Wisps"))
                 return "of Wisps";
@@ -2368,6 +2820,20 @@ namespace AutoExile.Mechanics
         {
             var path = entity.Path ?? "";
             var renderName = entity.RenderName ?? "";
+            bool maybeHarvest =
+                path.Contains("Harvest", StringComparison.OrdinalIgnoreCase) ||
+                renderName.Contains("Sacred", StringComparison.OrdinalIgnoreCase) ||
+                renderName.Contains("Harvest", StringComparison.OrdinalIgnoreCase) ||
+                renderName.Contains("Roots", StringComparison.OrdinalIgnoreCase) ||
+                renderName.Contains("Flora", StringComparison.OrdinalIgnoreCase) ||
+                renderName.Contains("Specimen", StringComparison.OrdinalIgnoreCase);
+            if (!maybeHarvest)
+            {
+                isSpecimen = false;
+                colour = SacredFloraColour.Unknown;
+                return false;
+            }
+
             try
             {
                 if (entity.TryGetComponent<Base>(out var baseComp) && !string.IsNullOrEmpty(baseComp?.Name))
@@ -2682,6 +3148,7 @@ namespace AutoExile.Mechanics
                 return;
 
             SyncAreaCache(gc);
+            var perfSw = System.Diagnostics.Stopwatch.StartNew();
 
             var seenLiveIds = new HashSet<uint>();
 
@@ -2692,21 +3159,29 @@ namespace AutoExile.Mechanics
                 foreach (var entity in entities)
                 {
                     if (entity == null || !entity.IsValid || entity.Id == 0) continue;
+                    if (_handledEntityIds.Contains(entity.Id) || _nonHarvestEntityIds.Contains(entity.Id))
+                    {
+                        _rememberedChests.Remove(entity.Id);
+                        continue;
+                    }
                     if (entity.Type is EntityType.Monster or EntityType.Player or EntityType.WorldItem
                         or EntityType.Effect or EntityType.TownPortal or EntityType.AreaTransition
                         or EntityType.Npc or EntityType.Pet or EntityType.Daemon)
                         continue;
 
-                    if (_handledEntityIds.Contains(entity.Id) || IsChestOpened(entity, allowUntargetableFallback: false))
+                    if (!ClassifyHarvestChest(gc, entity, out bool isSpecimen, out var colour))
                     {
-                        if (IsChestOpened(entity, allowUntargetableFallback: false))
-                            _handledEntityIds.Add(entity.Id);
-                        _rememberedChests.Remove(entity.Id);
+                        if (!string.IsNullOrEmpty(entity.Path))
+                            _nonHarvestEntityIds.Add(entity.Id);
                         continue;
                     }
 
-                    if (!ClassifyHarvestChest(gc, entity, out bool isSpecimen, out var colour))
+                    if (IsChestOpened(entity, allowUntargetableFallback: false))
+                    {
+                        _handledEntityIds.Add(entity.Id);
+                        _rememberedChests.Remove(entity.Id);
                         continue;
+                    }
                     if (isSpecimen && !settings.EnableSacredSpecimen.Value) continue;
                     if (!isSpecimen && !IsColourAllowed(colour, settings)) continue;
 
@@ -2724,40 +3199,39 @@ namespace AutoExile.Mechanics
                 }
             }
 
-            // 2. Long-range TileEntities radar (~360-400g — 2x network bubble with full metadata path!)
+            long tLive = perfSw.ElapsedMilliseconds;
+
+            // 2. Long-range TileEntities radar (~360-400g — shared 2.5s snapshot cache)
             try
             {
-                var tileEntities = gc.IngameState?.Data?.TileEntities;
-                if (tileEntities != null)
+                var tileEntities = AutoExile.Modes.WaveFarm.Tasks.PassiveRadarService.GetCachedTileEntities(gc);
+                foreach (var te in tileEntities)
                 {
-                    foreach (var entity in tileEntities)
+                    if (_handledEntityIds.Contains(te.Id)) continue;
+                    var entity = te.Entity;
+                    if (entity != null && entity.IsValid && IsChestOpened(entity, allowUntargetableFallback: false))
                     {
-                        if (entity == null || entity.Id == 0 || string.IsNullOrEmpty(entity.Path)) continue;
-                        if (_handledEntityIds.Contains(entity.Id)) continue;
-                        if (entity.IsValid && IsChestOpened(entity, allowUntargetableFallback: false))
-                        {
-                            _handledEntityIds.Add(entity.Id);
-                            _rememberedChests.Remove(entity.Id);
-                            continue;
-                        }
+                        _handledEntityIds.Add(te.Id);
+                        _rememberedChests.Remove(te.Id);
+                        continue;
+                    }
 
-                        if (!ClassifyHarvestChestStrings(entity.Path, entity.RenderName ?? "", "", out bool isSpecimen, out var colour))
-                            continue;
-                        if (isSpecimen && !settings.EnableSacredSpecimen.Value) continue;
-                        if (!isSpecimen && !IsColourAllowed(colour, settings)) continue;
+                    if (!ClassifyHarvestChestStrings(te.Path, te.RenderName, "", out bool isSpecimen, out var colour))
+                        continue;
+                    if (isSpecimen && !settings.EnableSacredSpecimen.Value) continue;
+                    if (!isSpecimen && !IsColourAllowed(colour, settings)) continue;
 
-                        var pos = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
-                        if (pos.X <= 0f && pos.Y <= 0f) continue;
-
-                        if (!_rememberedChests.ContainsKey(entity.Id))
-                        {
-                            _rememberedChests[entity.Id] = pos;
-                            ctx.Log($"[Harvest] TileRadar spotted {(isSpecimen ? "Sacred Specimen" : $"{colour} Sacred Flora")} id={entity.Id} at ({pos.X:F0},{pos.Y:F0}) [total remembered: {_rememberedChests.Count}]");
-                        }
+                    var pos = te.GridPosNum;
+                    if (!_rememberedChests.ContainsKey(te.Id))
+                    {
+                        _rememberedChests[te.Id] = pos;
+                        ctx.Log($"[Harvest] TileRadar spotted {(isSpecimen ? "Sacred Specimen" : $"{colour} Sacred Flora")} id={te.Id} at ({pos.X:F0},{pos.Y:F0}) [total remembered: {_rememberedChests.Count}]");
                     }
                 }
             }
             catch { }
+
+            long tTile = perfSw.ElapsedMilliseconds;
 
             // 3. Long-range ServerData.MinimapIcons radar (~250g+, mirrors Augury Cauldron radar)
             try
@@ -2771,7 +3245,7 @@ namespace AutoExile.Mechanics
                         uint id = icon.EntityId;
                         if (id == 0u) continue;
                         var grid = new Vector2(icon.GridPosition.X, icon.GridPosition.Y);
-                        if (grid.X <= 0f && grid.Y <= 0f) continue;
+                        if (grid.X <= 0f || grid.Y <= 0f) continue;
 
                         // Guard against stale icons lingering ~0.5s from the previous map
                         if (!seenLiveIds.Contains(id) && IsLeftOverHarvestIcon(id, grid))
@@ -2779,7 +3253,7 @@ namespace AutoExile.Mechanics
 
                         _currentAreaHarvestIconGrids[id] = grid;
 
-                        if (_handledEntityIds.Contains(id))
+                        if (_handledEntityIds.Contains(id) || IsNearHandledChest(grid))
                             continue;
 
                         // Respect colour/specimen settings when the icon reveals them
@@ -2803,27 +3277,41 @@ namespace AutoExile.Mechanics
             }
             catch { }
 
-            // 4. Off-screen ground labels scan (catches waiting Sacred Flora / Specimen labels even off-screen)
+            long tMini = perfSw.ElapsedMilliseconds;
+
+            // 4. Visible ground labels scan (never iterate full off-screen ItemsOnGroundLabels — causes 800-1100ms freezes in dense maps!)
             try
             {
-                var allLabels = gc.IngameState?.IngameUi?.ItemsOnGroundLabels;
-                if (allLabels != null)
+                var visLabels = gc.IngameState?.IngameUi?.ItemsOnGroundLabelsVisible;
+                if (visLabels != null)
                 {
-                    foreach (var lbl in allLabels)
+                    foreach (var lbl in visLabels)
                     {
                         var ent = lbl?.ItemOnGround;
                         if (ent == null || ent.Id == 0 || _handledEntityIds.Contains(ent.Id)) continue;
-                        if (ent.IsValid && IsChestOpened(ent, allowUntargetableFallback: false)) continue;
                         if (_rememberedChests.ContainsKey(ent.Id)) continue;
 
+                        var entPath = ent.Path ?? "";
+                        var entName = ent.RenderName ?? "";
+                        bool maybeHarvestLabel =
+                            entPath.Contains("Harvest", StringComparison.OrdinalIgnoreCase) ||
+                            entName.Contains("Sacred", StringComparison.OrdinalIgnoreCase) ||
+                            entName.Contains("Harvest", StringComparison.OrdinalIgnoreCase) ||
+                            entName.Contains("Roots", StringComparison.OrdinalIgnoreCase) ||
+                            entName.Contains("Flora", StringComparison.OrdinalIgnoreCase) ||
+                            entName.Contains("Specimen", StringComparison.OrdinalIgnoreCase);
+                        if (!maybeHarvestLabel) continue;
+                        if (ent.IsValid && IsChestOpened(ent, allowUntargetableFallback: false)) continue;
+
                         string lblText = lbl!.Label != null ? CollectElementText(lbl.Label, maxDepth: 4, visibleOnly: true) : "";
-                        if (!ClassifyHarvestChestStrings(ent.Path ?? "", ent.RenderName ?? "", lblText, out bool isSpecimen, out var colour))
+                        if (!ClassifyHarvestChestStrings(entPath, entName, lblText, out bool isSpecimen, out var colour))
                             continue;
                         if (isSpecimen && !settings.EnableSacredSpecimen.Value) continue;
                         if (!isSpecimen && !IsColourAllowed(colour, settings)) continue;
 
                         var pos = new Vector2(ent.GridPosNum.X, ent.GridPosNum.Y);
-                        if (pos.X <= 0f && pos.Y <= 0f) continue;
+                        if (pos.X <= 0f || pos.Y <= 0f) continue;
+                        if (IsNearHandledChest(pos)) continue;
 
                         _rememberedChests[ent.Id] = pos;
                         ctx.Log($"[Harvest] LabelRadar spotted {(isSpecimen ? "Sacred Specimen" : $"{colour} Sacred Flora")} id={ent.Id} at ({pos.X:F0},{pos.Y:F0}) [total remembered: {_rememberedChests.Count}]");
@@ -2831,6 +3319,9 @@ namespace AutoExile.Mechanics
                 }
             }
             catch { }
+            long tLbl = perfSw.ElapsedMilliseconds;
+            if (tLbl >= 60)
+                ctx.Log($"[Perf][HarvScan] {tLbl}ms (live={tLive}, tile={tTile - tLive}, mini={tMini - tTile}, lbl={tLbl - tMini})");
         }
 
         /// <summary>
@@ -2850,7 +3341,7 @@ namespace AutoExile.Mechanics
 
             foreach (var (id, pos) in _rememberedChests)
             {
-                if (_handledEntityIds.Contains(id))
+                if (_handledEntityIds.Contains(id) || IsNearHandledChest(pos))
                 {
                     toRemove.Add(id);
                     continue;
@@ -2914,10 +3405,31 @@ namespace AutoExile.Mechanics
 
                 _handledAreaHash = areaHash;
                 _handledEntityIds.Clear();
+                _nonHarvestEntityIds.Clear();
+                _handledChestPositions.Clear();
                 _rememberedChests.Clear();
                 _chestFailCounts.Clear();
                 _chestDeferUntil.Clear();
             }
+        }
+
+        private void MarkChestPositionHandled(Vector2 pos)
+        {
+            if (pos == Vector2.Zero) return;
+            _handledChestPositions.Add(pos);
+            var stale = _rememberedChests.Where(kv => Vector2.Distance(kv.Value, pos) <= 45f).Select(kv => kv.Key).ToList();
+            foreach (var k in stale)
+                _rememberedChests.Remove(k);
+        }
+
+        private bool IsNearHandledChest(Vector2 pos)
+        {
+            for (int i = 0; i < _handledChestPositions.Count; i++)
+            {
+                if (Vector2.Distance(_handledChestPositions[i], pos) <= 45f)
+                    return true;
+            }
+            return false;
         }
 
         private void RefreshChest(GameController gc)
@@ -2967,9 +3479,111 @@ namespace AutoExile.Mechanics
             return allowUntargetableFallback && !chest.IsTargetable;
         }
 
+        private void TickCombatLeashed(BotContext ctx, bool approaching)
+        {
+            var prevAnchor = ctx.Combat.Profile.LeashAnchor;
+            var prevRadius = ctx.Combat.Profile.LeashRadius;
+            try
+            {
+                if (_chestGridPos != Vector2.Zero && ctx.Game?.Player != null)
+                {
+                    var p = new Vector2(ctx.Game.Player.GridPosNum.X, ctx.Game.Player.GridPosNum.Y);
+                    float dist = Vector2.Distance(p, _chestGridPos);
+                    // CRITICAL: Never leash combat to _chestGridPos when still far away (> 55g) approaching the tree!
+                    // Leashing to a distant tree drags Ranged kiting FORWARD into uncleared packs instead of backing away.
+                    if (approaching && dist > 55f)
+                    {
+                        // Allow safe backward kiting (+35g) without drifting 240g+ away from the Sacred Flora
+                        ctx.Combat.Profile.LeashAnchor = _chestGridPos;
+                        ctx.Combat.Profile.LeashRadius = MathF.Min(dist + 35f, 140f);
+                    }
+                    else
+                    {
+                        ctx.Combat.Profile.LeashAnchor = _chestGridPos;
+                        ctx.Combat.Profile.LeashRadius = _phase == HarvestPhase.Fighting ? 86f : 62f;
+                    }
+                }
+                ctx.Combat.Tick(ctx);
+            }
+            finally
+            {
+                ctx.Combat.Profile.LeashAnchor = prevAnchor;
+                ctx.Combat.Profile.LeashRadius = prevRadius;
+            }
+        }
+
         private void MoveForCombat(BotContext ctx)
         {
             var gc = ctx.Game;
+            var playerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+            var target = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
+
+            if (ctx.Combat.Profile.Positioning == CombatPositioning.Ranged)
+            {
+                ctx.Navigation.SuppressDashForSpeed = true;
+                // Enforce a safe ranged combat orbit around Sacred Flora: NEVER drag the archer straight back
+                // into the tree center while hostiles/volatiles are nearby (prevents Harvest center-pack deaths!).
+                if (_chestGridPos != Vector2.Zero && _phase != HarvestPhase.NavigateToChest)
+                {
+                    float distFromChest = Vector2.Distance(playerGrid, _chestGridPos);
+                    float maxLeash = _phase == HarvestPhase.Fighting ? 86f : 58f;
+                    if (distFromChest > maxLeash)
+                    {
+                        if (_phase == HarvestPhase.Fighting && ctx.Combat.InCombat)
+                        {
+                            // Orbit tangentially around the tree instead of running straight into the pack center
+                            var toChest = Vector2.Normalize(_chestGridPos - playerGrid);
+                            var tangent = new Vector2(-toChest.Y, toChest.X);
+                            var orbitGoal = _chestGridPos - toChest * 64f + tangent * 22f;
+                            MoveTowardTargetSmart(ctx, orbitGoal);
+                        }
+                        else
+                        {
+                            MoveTowardTargetSmart(ctx, _chestGridPos);
+                        }
+                        return;
+                    }
+                }
+                if (ctx.Combat.WantsToMove)
+                {
+                    if (!ctx.Combat.BestTargetHasLOS && ctx.Combat.MoveTargetGrid != Vector2.Zero)
+                    {
+                        MoveTowardTargetSmart(ctx, ctx.Combat.MoveTargetGrid);
+                    }
+                    else if (ctx.Navigation.IsNavigating)
+                    {
+                        ctx.Navigation.ClearPath();
+                    }
+                    return; // Let CombatSystem's leashed Ranged kiting move freely, or navigate around LOS walls!
+                }
+
+                float maxShootRange = Math.Max(45f, ctx.Settings.Build.FightRange.Value * 1.1f);
+                float targetDist = target == Vector2.Zero ? 0f : Vector2.Distance(playerGrid, target);
+                bool canShoot = ctx.Combat.BestTarget != null && ctx.Combat.BestTargetHasLOS && targetDist <= maxShootRange;
+                if (canShoot)
+                {
+                    if (ctx.Navigation.IsNavigating)
+                        ctx.Navigation.Stop(gc);
+                }
+                else if (target != Vector2.Zero)
+                {
+                    if (_chestGridPos != Vector2.Zero && _phase != HarvestPhase.NavigateToChest &&
+                        Vector2.Distance(target, _chestGridPos) > 48f)
+                    {
+                        // Orbit at a safe 54g standoff instead of running straight into the Harvest plot center
+                        var dirFromChest = playerGrid - _chestGridPos;
+                        var safeDir = dirFromChest.LengthSquared() > 1f ? Vector2.Normalize(dirFromChest) : new Vector2(1f, 0f);
+                        var tangent = new Vector2(-safeDir.Y, safeDir.X);
+                        MoveTowardTargetSmart(ctx, _chestGridPos + safeDir * 54f + tangent * 18f);
+                    }
+                    else
+                    {
+                        MoveTowardTargetSmart(ctx, target);
+                    }
+                }
+                return;
+            }
+
             if (ctx.Combat.IsChanneling)
             {
                 if (ctx.Navigation.IsNavigating)
@@ -2977,8 +3591,6 @@ namespace AutoExile.Mechanics
                 return;
             }
 
-            var playerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
-            var target = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
             if (target == Vector2.Zero) return;
             if (Vector2.Distance(playerGrid, target) <= 18f) return;
 
@@ -2988,6 +3600,7 @@ namespace AutoExile.Mechanics
         private void MoveTowardTargetSmart(BotContext ctx, Vector2 targetGrid)
         {
             var gc = ctx.Game;
+            ctx.Combat.ForceReleaseChannel();
             var playerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
             var pfGrid = gc.IngameState?.Data?.RawFramePathfindingData;
             bool clearWalk = pfGrid == null || Pathfinding.HasLineOfSight(pfGrid, playerGrid, targetGrid);
@@ -3020,6 +3633,29 @@ namespace AutoExile.Mechanics
                 }
             }
             return bestDist < float.MaxValue;
+        }
+
+        /// <summary>
+        /// True if any alive hostile monster is still emerging / burrowed (!IsTargetable) near the Harvest roots.
+        /// Prevents switching to Looting and walking onto the plot right as Wave 2 (e.g. Vivid Weta) erupts!
+        /// </summary>
+        private bool HasDormantHarvestMonstersNearChest(GameController gc)
+        {
+            if (_chestGridPos == Vector2.Zero) return false;
+            foreach (var entity in gc.EntityListWrapper.OnlyValidEntities)
+            {
+                if (entity == null || !entity.IsValid || entity.Type != EntityType.Monster) continue;
+                if (!entity.IsAlive || !entity.IsHostile || entity.IsTargetable) continue;
+                if (Vector2.Distance(_chestGridPos, entity.GridPosNum) > 65f) continue;
+                var meta = entity.Metadata ?? "";
+                if (meta.Contains("Harvest", StringComparison.OrdinalIgnoreCase) ||
+                    meta.Contains("LeagueHarvest", StringComparison.OrdinalIgnoreCase) ||
+                    Vector2.Distance(_chestGridPos, entity.GridPosNum) <= 38f)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static bool TryGetChestTitleHeaderAbsCenter(GameController gc, Entity chest, out Vector2 absCenter)

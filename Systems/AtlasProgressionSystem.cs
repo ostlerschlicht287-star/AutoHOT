@@ -154,6 +154,10 @@ namespace AutoExile.Systems
             int bonusRuleTier = expectedMinTier > 0 ? expectedMinTier : effectiveTier;
             var band = GetBand(bonusRuleTier, isUnique: false);
 
+            // Guard for BOTH corrupted and non-corrupted maps: map tier must meet target node BaseTier
+            if (expectedMinTier > 0 && effectiveTier < expectedMinTier)
+                return (AtlasCraftAction.BrickDiscard, $"Map tier T{effectiveTier} < required node tier T{expectedMinTier}");
+
             // 2. Corrupted maps (including right after applying Vaal Orb) — strict Vaal-brick guard!
             if (map.IsCorrupted)
             {

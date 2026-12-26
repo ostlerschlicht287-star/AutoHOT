@@ -64,9 +64,10 @@ namespace AutoExile.Mechanics
         private const string InvokingTitle = "Invoke Fates";
         private const int MaxTextLength = 4096;
 
-        private const float ClickCooldownMs = 450f;
+        private const float ClickCooldownMs = 340f;
         private const float PhaseTimeoutSeconds = 30f;
-        private const float PanelConfirmDelayMs = 350f;
+        private DateTime _lastTickAt = DateTime.MinValue;
+        private const float PanelConfirmDelayMs = 340f;
         private const int MaxClickAttempts = 10;
 
         // ── Phase state ──
@@ -76,7 +77,9 @@ namespace AutoExile.Mechanics
         private DateTime _lastClickTime = DateTime.MinValue;
         private DateTime _lastCombatTime = DateTime.MinValue;
         private int _clickAttempts;
+        private int _navReturnCount;
         private const double MaxCombatExtensionSeconds = 45.0;
+        private const double MaxEncounterSeconds = 75.0;
 
         // ── Current cauldron / boss invocation object ──
         private Entity? _cauldron;
@@ -91,6 +94,7 @@ namespace AutoExile.Mechanics
         private uint _trackedAreaHash;
         private readonly HashSet<uint> _skippedCauldronIds = new();
         private readonly HashSet<uint> _completedCauldronIds = new();
+        private readonly List<Vector2> _completedCauldronPositions = new();
         private readonly Dictionary<uint, Vector2> _rememberedCauldrons = new();
         private readonly Dictionary<uint, int> _cauldronFailCounts = new();
         private readonly Dictionary<uint, DateTime> _deferredUntilById = new();
@@ -143,10 +147,18 @@ namespace AutoExile.Mechanics
         private uint _lastCompletedCauldronId;
         private DateTime _lastCompletedAt = DateTime.MinValue;
         private bool _wasConfirmingInvocation;
+        private int _invokeLastOfferedCount = -1;
+        private int _invokeSlotRetries;
+        private int _cauldronReselectCount;
         private bool _bossInvokeDoneThisMap;
+        private bool _bossInvokeAltarConfirmedAbsent;
         private Vector2? _rememberedBossInvokePos;
         private bool _dumpedPanelDiag;
         private DateTime _lastNavIssuedAt = DateTime.MinValue;
+        private DateTime _lastCloserCauldronScan = DateTime.MinValue;
+        private uint _navProgressCauldronId;
+        private float _navProgressBestDist = float.MaxValue;
+        private DateTime _navProgressAt = DateTime.MinValue;
         private int _navFailCount;
         private AuguryPhase _closingTargetPhase = AuguryPhase.Complete;
         private string _closingStatus = "";
@@ -172,28 +184,42 @@ namespace AutoExile.Mechanics
                 return null;
 
             var pos = _rememberedBossInvokePos.Value;
-            if (Vector2.Distance(playerPos, pos) <= 45f)
+            if (Vector2.Distance(playerPos, pos) <= 24f)
             {
                 bool liveFound = false;
+                bool liveAlreadyDone = false;
                 var entities = gc.EntityListWrapper?.OnlyValidEntities;
                 if (entities != null)
                 {
                     foreach (var e in entities)
                     {
                         if (e == null || !e.IsValid || string.IsNullOrEmpty(e.Path)) continue;
-                        if (e.Path.Contains("AuguryBossObject", StringComparison.OrdinalIgnoreCase) &&
-                            !_skippedCauldronIds.Contains(e.Id) && !IsCauldronDone(e))
+                        if (e.Path.Contains("AuguryBossObject", StringComparison.OrdinalIgnoreCase))
                         {
-                            liveFound = true;
-                            _rememberedBossInvokePos = new Vector2(e.GridPosNum.X, e.GridPosNum.Y);
-                            break;
+                            if (IsCauldronDone(e) || _skippedCauldronIds.Contains(e.Id))
+                            {
+                                liveAlreadyDone = true;
+                                continue;
+                            }
+                            if (e.IsTargetable)
+                            {
+                                liveFound = true;
+                                _rememberedBossInvokePos = new Vector2(e.GridPosNum.X, e.GridPosNum.Y);
+                                break;
+                            }
                         }
                     }
                 }
                 if (!liveFound)
                 {
+                    // Clear the remembered nav coordinate and block TileRadar / MinimapIcons from
+                    // endlessly re-adding the same static phantom coordinate (e.g. already-awake boss).
+                    // Only mark _bossInvokeDoneThisMap when IsCauldronDone() was explicitly true.
                     _rememberedBossInvokePos = null;
-                    _bossInvokeDoneThisMap = true;
+                    if (liveAlreadyDone)
+                        _bossInvokeDoneThisMap = true;
+                    else
+                        _bossInvokeAltarConfirmedAbsent = true;
                     return null;
                 }
             }
@@ -208,6 +234,23 @@ namespace AutoExile.Mechanics
         public string LastChosenFate { get; private set; } = "";
         public string LastInvocationPlan { get; private set; } = "";
         public bool IsBossInvocation => _isBossInvocation || _phase == AuguryPhase.InvokeFates;
+        public bool IsWalkingToCauldron => _phase == AuguryPhase.NavigateToCauldron && !_isBossInvocation;
+        public bool IsPanelOpenPhase => _phase is AuguryPhase.ChooseFate
+            or AuguryPhase.InvokeFates
+            or AuguryPhase.ConfirmPanel
+            or AuguryPhase.ClosingPanel
+            or AuguryPhase.WaitForPanel;
+        public float CurrentTargetDistance(Vector2 playerPos) =>
+            _phase == AuguryPhase.NavigateToCauldron ? Vector2.Distance(playerPos, _cauldronGridPos) : 0f;
+        public void RememberCurrentCauldron()
+        {
+            if (!_isBossInvocation && _cauldronId != 0 &&
+                !_completedCauldronIds.Contains(_cauldronId) && !_skippedCauldronIds.Contains(_cauldronId))
+            {
+                _rememberedCauldrons[_cauldronId] = _cauldronGridPos;
+            }
+        }
+        public void TouchPhaseTimer() => _phaseStartTime = DateTime.Now;
         public bool IsCrowkeeperActive { get; private set; }
         public int FatesChosenThisMap { get; private set; }
         public int FatesInvokedThisMap { get; private set; }
@@ -317,19 +360,28 @@ namespace AutoExile.Mechanics
                 var entities = gc.EntityListWrapper?.OnlyValidEntities;
                 if (entities == null) return false;
 
+                bool skipCauldronsOnly = string.Equals(ctx.Settings.Mechanics.Augury.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase);
+
                 foreach (var entity in entities)
                 {
                     if (entity == null || !entity.IsValid) continue;
                     if (entity.Id == 0 || _skippedCauldronIds.Contains(entity.Id)) continue;
                     if (entity.Id == _lastCompletedCauldronId && (DateTime.Now - _lastCompletedAt).TotalSeconds < 2.5)
                         continue;
-                    if (_deferredUntilById.TryGetValue(entity.Id, out var deferUntil) &&
-                        DateTime.Now < deferUntil && ctx.Combat.NearbyMonsterCount > 0)
-                        continue;
+                    if (_deferredUntilById.TryGetValue(entity.Id, out var deferUntil) && DateTime.Now < deferUntil)
+                    {
+                        // Failure retries MUST honor the full cooldown unconditionally (prevents 0ms re-entry
+                        // loops after NavigateToCauldron timeout); combat-only defers can resume once clear.
+                        if (_cauldronFailCounts.ContainsKey(entity.Id) ||
+                            ctx.Combat.NearbyMonsterCount > 0 ||
+                            ctx.Combat.HpPercent < 0.70f)
+                            continue;
+                    }
                     var path = entity.Path;
                     if (string.IsNullOrEmpty(path)) continue;
 
                     bool isMainCauldron = path.Contains("AuguryCardObject", StringComparison.OrdinalIgnoreCase);
+                    if (skipCauldronsOnly && isMainCauldron) continue;
                     bool isOwed = owedIds.Contains(entity.Id);
                     if (_completedCauldronIds.Contains(entity.Id) && !isOwed) continue;
                     bool isInvokeLabeled = invokeLabelIds.Contains(entity.Id);
@@ -357,6 +409,7 @@ namespace AutoExile.Mechanics
                     if (isBossInvokeObject)
                     {
                         var bossAltarPos = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
+                        _bossInvokeAltarConfirmedAbsent = false;
                         if (!_rememberedBossInvokePos.HasValue)
                             ctx.Log($"[Augury] Remembered Boss Invoke altar at ({bossAltarPos.X:F0},{bossAltarPos.Y:F0}) (allowNow={AllowBossInvocation})");
                         _rememberedBossInvokePos = bossAltarPos;
@@ -371,11 +424,16 @@ namespace AutoExile.Mechanics
                         _rememberedCauldrons[entity.Id] = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
 
                     var dist = Vector2.Distance(playerGrid, entity.GridPosNum);
-                    if (dist > Pathfinding.NetworkBubbleRadius) continue;
+                    // Only hijack immediate movement for non-boss Cauldrons within 85g so nearby
+                    // Shrines/Strongboxes/Altars are grabbed in smooth forward order without
+                    // 500g cross-map backtracking (far Cauldrons remain remembered above!).
+                    float maxDetectDist = isBossInvokeObject ? Pathfinding.NetworkBubbleRadius : 85f;
+                    if (dist > maxDetectDist) continue;
 
                     // Prioritize boss invocation & ready/targetable cauldrons first, otherwise nearest
+                    // Cap ready bonus to -30g (not 0.5x) so a 180g cauldron never beats a 65g cauldron right ahead!
                     bool ready = entity.IsTargetable || isOwed || isInvokeLabeled;
-                    float effectiveDist = isBossInvokeObject ? dist * 0.25f : (ready ? dist * 0.5f : dist);
+                    float effectiveDist = isBossInvokeObject ? dist * 0.25f : (ready ? MathF.Max(0f, dist - 30f) : dist);
                     if (effectiveDist < bestDist)
                     {
                         bestDist = effectiveDist;
@@ -391,6 +449,7 @@ namespace AutoExile.Mechanics
                 _cauldronGridPos = bestCauldron.GridPosNum;
                 _isBossInvocation = bestIsBossInvoke;
                 _encounterStartTime = DateTime.Now;
+                _navReturnCount = 0;
                 AnchorGridPos = _cauldronGridPos;
                 var kindTag = _isBossInvocation ? "Boss Invoke" : "Cauldron";
                 Status = $"Detected {kindTag} ({Vector2.Distance(playerGrid, _cauldronGridPos):F0}g away)";
@@ -432,20 +491,41 @@ namespace AutoExile.Mechanics
                 if (_cauldronId != 0 && (_cauldron == null || !_cauldron.IsValid))
                     RefreshCauldronEntity(gc);
 
-                // Global per-phase timeout protection (retry up to 3 attempts on transient lag/pathing)
+                // Pause phase timeout clock while WaveTick suspends Augury for Combat/Dodge/Shrine/Loot
+                var tickNow = DateTime.Now;
+                if (_phase == AuguryPhase.NavigateToCauldron && _lastTickAt != DateTime.MinValue)
+                {
+                    var gap = tickNow - _lastTickAt;
+                    if (gap.TotalSeconds > 1.5 && gap.TotalSeconds < 120.0)
+                        _phaseStartTime = _phaseStartTime.Add(gap);
+                }
+                _lastTickAt = tickNow;
+
+                // Global per-phase AND overall encounter timeout protection
+                // (prevents infinite ping-pong between NavigateToCauldron and ClickCauldron!)
                 if (_phase != AuguryPhase.Idle && _phase != AuguryPhase.ClosingPanel && !IsComplete)
                 {
-                    if ((DateTime.Now - _phaseStartTime).TotalSeconds > PhaseTimeoutSeconds)
+                    float phaseLimit = _phase is AuguryPhase.ClickCauldron or AuguryPhase.ChooseFate or AuguryPhase.ConfirmPanel
+                        ? 16f
+                        : PhaseTimeoutSeconds;
+                    double overallLimit = _isBossInvocation ? 90.0 : MaxEncounterSeconds;
+                    bool phaseTimedOut = (DateTime.Now - _phaseStartTime).TotalSeconds > phaseLimit;
+                    bool encounterTimedOut = (DateTime.Now - _encounterStartTime).TotalSeconds > overallLimit;
+                    if (phaseTimedOut || encounterTimedOut)
                     {
-                        ctx.Log($"[Augury] Phase {_phase} timed out after {PhaseTimeoutSeconds}s");
+                        ctx.Log(encounterTimedOut
+                            ? $"[Augury] Overall encounter timed out after {overallLimit:F0}s (phase {_phase})"
+                            : $"[Augury] Phase {_phase} timed out after {phaseLimit:F0}s");
                         if (_isBossInvocation)
                         {
                             if (_cauldronId != 0) _skippedCauldronIds.Add(_cauldronId);
                             _bossInvokeDoneThisMap = true;
                         }
-                        else if (_cauldronId != 0)
+                        else
                         {
-                            RecordCauldronFailure(_cauldronId, $"phase {_phase} timeout", ctx);
+                            var failId = ResolveFailureCauldronId(gc);
+                            if (failId != 0)
+                                RecordCauldronFailure(failId, encounterTimedOut ? "overall encounter timeout" : $"phase {_phase} timeout", ctx);
                         }
                         var openSnap = ReadPanel(gc, ctx.Settings.Mechanics.Augury);
                         if (openSnap.Visible)
@@ -457,6 +537,10 @@ namespace AutoExile.Mechanics
                         return MechanicResult.Failed;
                     }
                 }
+
+                // Keep life/mana/utility flasks alive while navigating the Fate selection modal panel
+                if (IsPanelOpenPhase)
+                    ctx.Combat.TickFlasks(gc, ctx.Settings.Build);
 
                 return _phase switch
                 {
@@ -491,10 +575,14 @@ namespace AutoExile.Mechanics
             _cauldronId = 0;
             _isBossInvocation = false;
             _wasConfirmingInvocation = false;
+            _invokeLastOfferedCount = -1;
+            _invokeSlotRetries = 0;
+            _cauldronReselectCount = 0;
             _cachedPanel = null;
             AnchorGridPos = null;
             Status = "";
             _clickAttempts = 0;
+            _navReturnCount = 0;
             _lastCombatTime = DateTime.MinValue;
             _lastNavIssuedAt = DateTime.MinValue;
             _navFailCount = 0;
@@ -561,6 +649,54 @@ namespace AutoExile.Mechanics
 
             var playerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
             var dist = Vector2.Distance(playerGrid, _cauldronGridPos);
+            bool isRanged = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
+            bool closeMobBeforeCombat = ctx.Combat.NearestMonsterPos.HasValue &&
+                Vector2.Distance(playerGrid, ctx.Combat.NearestMonsterPos.Value) <= 52f;
+            ctx.Navigation.ReserveInstantBlinkForCombat = isRanged;
+            ctx.Navigation.SuppressDashForSpeed = isRanged && (ctx.Combat.InCombat || closeMobBeforeCombat);
+
+            // Dynamic retargeting en route: only switch while still far (>60g) and at most every 3s
+            // so we NEVER ping-pong back and forth between two nearby Cauldrons!
+            if (!_isBossInvocation && dist > 60f && (DateTime.Now - _lastCloserCauldronScan).TotalMilliseconds >= 3000)
+            {
+                _lastCloserCauldronScan = DateTime.Now;
+                var entities = gc.EntityListWrapper?.OnlyValidEntities;
+                if (entities != null)
+                {
+                    Entity? closer = null;
+                    float closerDist = dist;
+                    foreach (var e in entities)
+                    {
+                        if (e == null || !e.IsValid || e.Id == 0 || e.Id == _cauldronId) continue;
+                        if (_skippedCauldronIds.Contains(e.Id) || _completedCauldronIds.Contains(e.Id)) continue;
+                        if (string.IsNullOrEmpty(e.Path) || !e.Path.Contains("AuguryCardObject", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (IsCauldronDone(e)) continue;
+                        float dOther = Vector2.Distance(playerGrid, e.GridPosNum);
+                        if ((dOther <= 68f && dOther < dist - 14f) || dOther < dist - 28f)
+                        {
+                            if (dOther < closerDist)
+                            {
+                                closerDist = dOther;
+                                closer = e;
+                            }
+                        }
+                    }
+                    if (closer != null)
+                    {
+                        if (_cauldronId != 0 && !_completedCauldronIds.Contains(_cauldronId) && !_skippedCauldronIds.Contains(_cauldronId))
+                            _rememberedCauldrons[_cauldronId] = _cauldronGridPos;
+                        ctx.Log($"[Augury] Switching en route to closer Cauldron id={closer.Id} ({closerDist:F0}g vs {dist:F0}g for id={_cauldronId})");
+                        _cauldron = closer;
+                        _cauldronId = closer.Id;
+                        _cauldronGridPos = closer.GridPosNum;
+                        AnchorGridPos = _cauldronGridPos;
+                        dist = closerDist;
+                        _phaseStartTime = DateTime.Now;
+                        if (ctx.Navigation.IsNavigating)
+                            ctx.Navigation.Stop(gc);
+                    }
+                }
+            }
 
             // Boss Arena AuguryBossObject: walk straight to it and activate it WITHOUT
             // fighting/orbiting the unactivated boss (keep flasks/vitals alive only).
@@ -602,52 +738,148 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
             }
 
-            // Fight monsters along the way — but NEVER let a chain of monsters drag us far away from
-            // the Cauldron (keep combat leash anchored toward the Cauldron while walking to it).
-            ctx.Combat.SuppressTargetedSkills = false;
-            ctx.Combat.Tick(ctx);
-            if (ctx.Combat.InCombat || ctx.Combat.NearbyMonsterCount > 0)
+            // Check LIVE hostiles & LIVE HP directly (never stale ctx.Combat, which only updates when Combat.Tick runs!).
+            // If Cauldron is already unlocked and no live hostile is within 38g and HP >= 78%, skip Combat.Tick so R
+            // channel doesn't lock BotInput.CanAct while clicking; otherwise immediately refresh & fight!
+            float liveMobDist = ComputeLiveThreatNearPlayer(gc, playerGrid, out float liveHpPct);
+            bool cauldronAlreadyReady = _cauldron != null && _cauldron.IsValid && IsCauldronReadyToClick(gc, _cauldron);
+            if (cauldronAlreadyReady && liveMobDist > 38f && liveHpPct >= 0.78f)
             {
-                if ((DateTime.Now - _encounterStartTime).TotalSeconds < MaxCombatExtensionSeconds)
-                    _phaseStartTime = DateTime.Now;
-                if (ctx.Combat.IsChanneling)
+                ctx.Combat.ForceReleaseChannel();
+                ctx.Combat.TickFlasks(gc, ctx.Settings.Build);
+                ctx.Navigation.ReserveInstantBlinkForCombat = isRanged;
+                ctx.Navigation.SuppressDashForSpeed = isRanged && liveMobDist <= 52f;
+                if (dist <= 36f)
                 {
                     if (ctx.Navigation.IsNavigating)
                         ctx.Navigation.Stop(gc);
+                    BotInput.StopMovement();
+                    SetPhase(AuguryPhase.ClickCauldron, "Cauldron ready in range — clicking immediately");
+                    return MechanicResult.InProgress;
                 }
-                else
+            }
+            else
+            {
+                if (liveMobDist <= 42f && !ctx.Combat.InCombat)
+                    ctx.Combat.InvalidateThreatScan();
+                // Fight monsters along the way while ALWAYS keeping LeashAnchor on the Cauldron so
+                // Ranged never kites backwards away from the Cauldron until the nav watchdog abandons it!
+                ctx.Combat.SuppressTargetedSkills = false;
+                ctx.Combat.SuppressPositioning = false;
+                var navPrevAnchor = ctx.Combat.Profile.LeashAnchor;
+                var navPrevRadius = ctx.Combat.Profile.LeashRadius;
+                ctx.Combat.Profile.LeashAnchor = _cauldronGridPos;
+                ctx.Combat.Profile.LeashRadius = Math.Max(65f, dist + 25f);
+                try { ctx.Combat.Tick(ctx); }
+                finally
                 {
-                    var target = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
-                    float targetDistFromPlayer = Vector2.Distance(playerGrid, target);
-                    float targetDistToCauldron = Vector2.Distance(target, _cauldronGridPos);
-                    // Only chase a monster if it's close OR lies roughly toward/near the Cauldron;
-                    // otherwise keep advancing toward the Cauldron while attacking in range.
-                    bool pullsAwayFromCauldron = targetDistToCauldron > dist + 35f && targetDistFromPlayer > 25f;
-                    if (pullsAwayFromCauldron)
-                    {
-                        NavigateToThrottled(ctx, _cauldronGridPos);
-                    }
-                    else if (targetDistFromPlayer > 20f)
-                    {
-                        MoveTowardCombatTarget(ctx, target);
-                    }
+                    ctx.Combat.Profile.LeashAnchor = navPrevAnchor;
+                    ctx.Combat.Profile.LeashRadius = navPrevRadius;
                 }
-                Status = $"[Nav+Combat] Clearing monsters ({ctx.Combat.NearbyMonsterCount} nearby, {dist:F0}g to Cauldron)";
-                return MechanicResult.InProgress;
+                float nearestMobNow = Math.Min(liveMobDist, ctx.Combat.NearestMonsterPos.HasValue
+                    ? Vector2.Distance(playerGrid, ctx.Combat.NearestMonsterPos.Value)
+                    : float.MaxValue);
+                ctx.Navigation.ReserveInstantBlinkForCombat = isRanged;
+                ctx.Navigation.SuppressDashForSpeed = isRanged && (ctx.Combat.InCombat || nearestMobNow <= 52f);
+
+                bool closeMobGuard = nearestMobNow <= (isRanged ? 36f : 30f);
+                bool shouldFightOnApproach =
+                    (ctx.Combat.InCombat || ctx.Combat.NearbyMonsterCount > 0 || closeMobGuard) &&
+                    (!cauldronAlreadyReady || nearestMobNow <= 32f || ctx.Combat.HpPercent < 0.72f);
+                if (shouldFightOnApproach)
+                {
+                    // Fighting/dodging along the way is NOT navigation stall — keep resetting the nav progress timer
+                    // so a 15-20s Rare fight doesn't instantly abandon the Cauldron on the first tick after combat!
+                    _navProgressAt = DateTime.Now;
+                    if ((DateTime.Now - _encounterStartTime).TotalSeconds < MaxCombatExtensionSeconds)
+                        _phaseStartTime = DateTime.Now;
+                    if (isRanged)
+                    {
+                        float maxShootRange = Math.Max(45f, ctx.Settings.Build.FightRange.Value * 1.1f);
+                        var target = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
+                        float targetDistFromPlayer = Vector2.Distance(playerGrid, target);
+                        float targetDistToCauldron = Vector2.Distance(target, _cauldronGridPos);
+                        bool canShoot = ctx.Combat.BestTarget != null && ctx.Combat.BestTargetHasLOS && targetDistFromPlayer <= maxShootRange;
+                        bool pullsAwayFromCauldron = targetDistToCauldron > dist + 35f && nearestMobNow > 24f;
+                        if (ctx.Combat.WantsToMove)
+                        {
+                            if (!ctx.Combat.BestTargetHasLOS && ctx.Combat.MoveTargetGrid != Vector2.Zero)
+                            {
+                                MoveTowardCombatTarget(ctx, ctx.Combat.MoveTargetGrid);
+                            }
+                            else if (ctx.Navigation.IsNavigating)
+                            {
+                                ctx.Navigation.ClearPath();
+                            }
+                        }
+                        else if (canShoot && !pullsAwayFromCauldron)
+                        {
+                            if (ctx.Navigation.IsNavigating)
+                                ctx.Navigation.Stop(gc);
+                        }
+                        else if (pullsAwayFromCauldron || nearestMobNow > 24f)
+                        {
+                            // Keep advancing smoothly toward the Cauldron instead of freezing or walking backward!
+                            NavigateToThrottled(ctx, _cauldronGridPos);
+                        }
+                        else
+                        {
+                            if (ctx.Navigation.IsNavigating)
+                                ctx.Navigation.Stop(gc);
+                        }
+                    }
+                    else if (ctx.Combat.IsChanneling)
+                    {
+                        if (ctx.Navigation.IsNavigating)
+                            ctx.Navigation.Stop(gc);
+                    }
+                    else
+                    {
+                        var target = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
+                        float targetDistFromPlayer = Vector2.Distance(playerGrid, target);
+                        float targetDistToCauldron = Vector2.Distance(target, _cauldronGridPos);
+                        // Only chase a monster if it's close OR lies roughly toward/near the Cauldron;
+                        // otherwise keep advancing toward the Cauldron while attacking in range.
+                        bool pullsAwayFromCauldron = targetDistToCauldron > dist + 35f && targetDistFromPlayer > 25f;
+                        if (pullsAwayFromCauldron)
+                        {
+                            NavigateToThrottled(ctx, _cauldronGridPos);
+                        }
+                        else if (targetDistFromPlayer > 20f)
+                        {
+                            MoveTowardCombatTarget(ctx, target);
+                        }
+                    }
+                    Status = $"[Nav+Combat] Clearing monsters ({ctx.Combat.NearbyMonsterCount} nearby, {dist:F0}g to Cauldron)";
+                    return MechanicResult.InProgress;
+                }
             }
 
             // Emergency survival: if HP drops sharply with no killable monsters seen,
             // defer and retry later rather than permanently giving up on the first spike.
+            // Never permanently blacklist a Boss Invoke altar on low HP — skipping it leaves the Map Boss frozen in stasis!
             if (ctx.Combat.HpPercent < 0.45f)
             {
-                ctx.Log($"[Augury] Heavy damage ({ctx.Combat.HpPercent:P0} HP, 0 mobs) walking to Cauldron {_cauldronId} — deferring");
-                if (_cauldronId != 0) RecordCauldronFailure(_cauldronId, "low HP on approach", ctx);
+                ctx.Log($"[Augury] Heavy damage ({ctx.Combat.HpPercent:P0} HP, 0 mobs) walking to {(_isBossInvocation ? "Boss Invoke" : "Cauldron")} {_cauldronId} — deferring");
+                if (_cauldronId != 0)
+                {
+                    if (_isBossInvocation)
+                        _deferredUntilById[_cauldronId] = DateTime.Now.AddSeconds(4);
+                    else
+                        RecordCauldronFailure(_cauldronId, "low HP on approach", ctx);
+                }
                 SetPhase(AuguryPhase.Abandoned, "Deferred dangerous Cauldron");
                 return MechanicResult.Abandoned;
             }
 
-            if (dist <= 30f)
+            if (dist <= 34f)
             {
+                // Brake IMMEDIATELY before switching phases so high-MS builds (Acceleration Shrine + Quicksilver)
+                // don't coast 60-80g past the Cauldron on held Move key!
+                if (ctx.Navigation.IsNavigating)
+                    ctx.Navigation.Stop(gc);
+                BotInput.StopMovement();
+
                 bool ready = IsCauldronReadyToClick(gc, _cauldron);
                 if (ready)
                     SetPhase(AuguryPhase.ClickCauldron, "In range — clicking Cauldron");
@@ -659,10 +891,37 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
             }
 
+            // No-progress navigation stall detector: if out of combat and distance to a non-boss
+            // Cauldron hasn't improved by >= 6g for 10s (e.g. behind cliff/partial path), defer for 12s
+            // so normal exploration routes around the obstacle instead of burning 30s×2 timeouts!
+            if (!_isBossInvocation && _cauldronId != 0 && dist > 34f)
+            {
+                if (_navProgressCauldronId != _cauldronId)
+                {
+                    _navProgressCauldronId = _cauldronId;
+                    _navProgressBestDist = dist;
+                    _navProgressAt = DateTime.Now;
+                }
+                else if (dist < _navProgressBestDist - 6f)
+                {
+                    _navProgressBestDist = dist;
+                    _navProgressAt = DateTime.Now;
+                }
+                else if ((DateTime.Now - _navProgressAt).TotalSeconds >= 14.0)
+                {
+                    ctx.Log($"[Augury] Cauldron {_cauldronId} nav stalled for 14s at dist={dist:F0}g — deferring");
+                    RecordCauldronFailure(_cauldronId, "nav stalled", ctx);
+                    _navProgressCauldronId = 0;
+                    SetPhase(AuguryPhase.Abandoned, "Cauldron nav stalled — deferring");
+                    return MechanicResult.Abandoned;
+                }
+            }
+
             if (!NavigateToThrottled(ctx, _cauldronGridPos))
             {
                 ctx.Log($"[Augury] Cauldron {_cauldronId} path failed — recording retry");
                 if (_cauldronId != 0) RecordCauldronFailure(_cauldronId, "unreachable", ctx);
+                _navProgressCauldronId = 0;
                 SetPhase(AuguryPhase.Abandoned, "Cauldron path failed");
                 return MechanicResult.Abandoned;
             }
@@ -684,13 +943,75 @@ namespace AutoExile.Mechanics
             }
 
             ctx.Combat.SuppressTargetedSkills = false;
-            ctx.Combat.Tick(ctx);
+            ctx.Combat.SuppressPositioning = false;
+            bool isRangedClear = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
+            ctx.Navigation.SuppressDashForSpeed = isRangedClear;
+            var clearPrevAnchor = ctx.Combat.Profile.LeashAnchor;
+            var clearPrevRadius = ctx.Combat.Profile.LeashRadius;
+            // Never pin Ranged builds to a tight 65g Cauldron leash while 20-35 coven monsters rush them!
+            if (isRangedClear)
+            {
+                ctx.Combat.Profile.LeashAnchor = null;
+                ctx.Combat.Profile.LeashRadius = 0f;
+            }
+            else
+            {
+                ctx.Combat.Profile.LeashAnchor = _cauldronGridPos;
+                ctx.Combat.Profile.LeashRadius = 65f;
+            }
+            try { ctx.Combat.Tick(ctx); }
+            finally
+            {
+                ctx.Combat.Profile.LeashAnchor = clearPrevAnchor;
+                ctx.Combat.Profile.LeashRadius = clearPrevRadius;
+            }
             if (ctx.Combat.InCombat || ctx.Combat.NearbyMonsterCount > 0)
             {
                 _lastCombatTime = DateTime.Now;
                 if ((DateTime.Now - _encounterStartTime).TotalSeconds < MaxCombatExtensionSeconds)
                     _phaseStartTime = DateTime.Now; // Bounded combat extension — never infinite
-                if (ctx.Combat.IsChanneling)
+                if (isRangedClear)
+                {
+                    var pGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+                    float maxShootRange = Math.Max(45f, ctx.Settings.Build.FightRange.Value * 1.1f);
+                    var target = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
+                    float targetDist = Vector2.Distance(pGrid, target);
+                    bool canShoot = ctx.Combat.BestTarget != null && ctx.Combat.BestTargetHasLOS && targetDist <= maxShootRange;
+                    if (ctx.Combat.WantsToMove)
+                    {
+                        if (!ctx.Combat.BestTargetHasLOS && ctx.Combat.MoveTargetGrid != Vector2.Zero)
+                        {
+                            MoveTowardCombatTarget(ctx, ctx.Combat.MoveTargetGrid);
+                        }
+                        else if (ctx.Navigation.IsNavigating)
+                        {
+                            ctx.Navigation.ClearPath();
+                        }
+                    }
+                    else if (canShoot)
+                    {
+                        if (ctx.Navigation.IsNavigating)
+                            ctx.Navigation.Stop(gc);
+                    }
+                    else
+                    {
+                        // Only hold ground if a Coven monster is dangerously close (<= 24g);
+                        // if blocked by terrain/dunes at 25-54g, flank toward target so we never stall!
+                        float nearestMobDistNow = ctx.Combat.NearestMonsterPos.HasValue
+                            ? Vector2.Distance(pGrid, ctx.Combat.NearestMonsterPos.Value)
+                            : float.MaxValue;
+                        if (nearestMobDistNow <= 24f)
+                        {
+                            if (ctx.Navigation.IsNavigating)
+                                ctx.Navigation.Stop(gc);
+                        }
+                        else
+                        {
+                            MoveTowardCombatTarget(ctx, target);
+                        }
+                    }
+                }
+                else if (ctx.Combat.IsChanneling)
                 {
                     if (ctx.Navigation.IsNavigating)
                         ctx.Navigation.Stop(gc);
@@ -820,21 +1141,96 @@ namespace AutoExile.Mechanics
             }
             else
             {
-                ctx.Combat.SuppressTargetedSkills = false;
-                ctx.Combat.Tick(ctx);
-                if (ctx.Combat.InCombat || ctx.Combat.NearbyMonsterCount > 0)
+                var clickPlayerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+                float liveMobDistForClick = ComputeLiveThreatNearPlayer(gc, clickPlayerGrid, out float liveHpClick);
+                bool closeStraggler = liveMobDistForClick <= 38f || liveHpClick < 0.78f;
+                if (!closeStraggler)
                 {
-                    if ((DateTime.Now - _encounterStartTime).TotalSeconds < MaxCombatExtensionSeconds)
-                        _phaseStartTime = DateTime.Now;
-                    if (!ctx.Combat.IsChanneling)
+                    // Unlocked Cauldron & no live close threat (>38g): skip Combat.Tick so R channel never
+                    // locks BotInput.CanAct while moving closer or clicking the Cauldron!
+                    ctx.Combat.ForceReleaseChannel();
+                    ctx.Combat.TickFlasks(gc, ctx.Settings.Build);
+                }
+                else
+                {
+                    if (!ctx.Combat.InCombat)
+                        ctx.Combat.InvalidateThreatScan();
+                    ctx.Combat.SuppressTargetedSkills = false;
+                    ctx.Combat.SuppressPositioning = false;
+                    bool isRangedClick = ctx.Combat.Profile.Positioning == CombatPositioning.Ranged;
+                    ctx.Navigation.SuppressDashForSpeed = isRangedClick;
+                    var prevAnchor = ctx.Combat.Profile.LeashAnchor;
+                    var prevRadius = ctx.Combat.Profile.LeashRadius;
+                    if (isRangedClick)
                     {
-                        var pGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
-                        var target = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
-                        if (Vector2.Distance(pGrid, target) > 22f)
-                            MoveTowardCombatTarget(ctx, target);
+                        ctx.Combat.Profile.LeashAnchor = null;
+                        ctx.Combat.Profile.LeashRadius = 0f;
                     }
-                    Status = $"[Click+Combat] Clearing stragglers ({ctx.Combat.NearbyMonsterCount} nearby)";
-                    return MechanicResult.InProgress;
+                    else
+                    {
+                        ctx.Combat.Profile.LeashAnchor = _cauldronGridPos;
+                        ctx.Combat.Profile.LeashRadius = 55f;
+                    }
+                    try { ctx.Combat.Tick(ctx); }
+                    finally
+                    {
+                        ctx.Combat.Profile.LeashAnchor = prevAnchor;
+                        ctx.Combat.Profile.LeashRadius = prevRadius;
+                    }
+                    float nearestMobForClick = Math.Min(liveMobDistForClick, ctx.Combat.NearestMonsterPos.HasValue
+                        ? Vector2.Distance(clickPlayerGrid, ctx.Combat.NearestMonsterPos.Value)
+                        : float.MaxValue);
+                    float clickThreatDist = isRangedClick ? 55f : 38f;
+                    bool stragglerThreatensClick =
+                        (ctx.Combat.InCombat || ctx.Combat.NearbyMonsterCount > 0 || liveMobDistForClick <= clickThreatDist) &&
+                        (nearestMobForClick <= clickThreatDist || liveHpClick < 0.78f);
+                    if (stragglerThreatensClick)
+                    {
+                        if ((DateTime.Now - _encounterStartTime).TotalSeconds < MaxCombatExtensionSeconds)
+                            _phaseStartTime = DateTime.Now;
+                        if (isRangedClick)
+                        {
+                            var pGrid = clickPlayerGrid;
+                            float maxShootRange = Math.Max(45f, ctx.Settings.Build.FightRange.Value * 1.1f);
+                            var target = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
+                            float targetDist = Vector2.Distance(pGrid, target);
+                            bool canShoot = ctx.Combat.BestTarget != null && ctx.Combat.BestTargetHasLOS && targetDist <= maxShootRange;
+                            if (ctx.Combat.WantsToMove)
+                            {
+                                if (!ctx.Combat.BestTargetHasLOS && ctx.Combat.MoveTargetGrid != Vector2.Zero)
+                                {
+                                    MoveTowardCombatTarget(ctx, ctx.Combat.MoveTargetGrid);
+                                }
+                                else if (ctx.Navigation.IsNavigating)
+                                {
+                                    ctx.Navigation.ClearPath();
+                                }
+                            }
+                            else if (canShoot)
+                            {
+                                if (ctx.Navigation.IsNavigating)
+                                    ctx.Navigation.Stop(gc);
+                            }
+                            else if (nearestMobForClick <= 22f)
+                            {
+                                if (ctx.Navigation.IsNavigating)
+                                    ctx.Navigation.Stop(gc);
+                            }
+                            else
+                            {
+                                MoveTowardCombatTarget(ctx, target);
+                            }
+                        }
+                        else if (!ctx.Combat.IsChanneling)
+                        {
+                            var pGrid = clickPlayerGrid;
+                            var target = ctx.Combat.BestTarget?.GridPosNum ?? ctx.Combat.DenseClusterCenter;
+                            if (Vector2.Distance(pGrid, target) > 22f)
+                                MoveTowardCombatTarget(ctx, target);
+                        }
+                        Status = $"[Click+Combat] Clearing close stragglers ({nearestMobForClick:F0}g)";
+                        return MechanicResult.InProgress;
+                    }
                 }
             }
 
@@ -850,6 +1246,15 @@ namespace AutoExile.Mechanics
 
             var playerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
             var dist = Vector2.Distance(playerGrid, _cauldron.GridPosNum);
+            if (dist > 75f && !_isBossInvocation && _navReturnCount < 2)
+            {
+                // Ranged kiting carried us far from the Cauldron — return to NavigateToCauldron (capped at 2x
+                // so high-MS overshoots can NEVER ping-pong endlessly!)
+                _navReturnCount++;
+                _cauldronGridPos = _cauldron.GridPosNum;
+                SetPhase(AuguryPhase.NavigateToCauldron, $"Returning to Cauldron ({dist:F0}g)");
+                return MechanicResult.InProgress;
+            }
             if (dist > 34f)
             {
                 NavigateToThrottled(ctx, _cauldron.GridPosNum);
@@ -873,7 +1278,8 @@ namespace AutoExile.Mechanics
 
             if (!CanClick()) return MechanicResult.InProgress;
 
-            if (_clickAttempts >= MaxClickAttempts)
+            int maxClicks = Math.Min(MaxClickAttempts, 5);
+            if (_clickAttempts >= maxClicks)
             {
                 ctx.Log($"[Augury] Failed to open Cauldron {_cauldronId} after {_clickAttempts} clicks");
                 if (_cauldronId != 0) _skippedCauldronIds.Add(_cauldronId);
@@ -886,6 +1292,11 @@ namespace AutoExile.Mechanics
             if (labelEl != null && labelEl.IsVisible)
             {
                 ClickRect(gc, labelEl.GetClientRectCache);
+            }
+            else if (!_cauldron.IsTargetable)
+            {
+                Status = _isBossInvocation ? "[BossInvoke] Waiting for targetable altar..." : "Waiting for targetable Cauldron...";
+                return MechanicResult.InProgress;
             }
             else if (!BotInput.ClickEntity(gc, _cauldron))
             {
@@ -997,6 +1408,11 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
             }
 
+            // Allow 350ms for PoE 3.30's Fate panel open animation to settle so the very first Ctrl+Click
+            // lands cleanly instead of triggering reselect/confirm retries.
+            if ((DateTime.Now - _phaseStartTime).TotalMilliseconds < 350)
+                return MechanicResult.InProgress;
+
             if (!CanClick()) return MechanicResult.InProgress;
 
             int areaLevel = gc.Area?.CurrentArea?.RealLevel ?? 78;
@@ -1028,6 +1444,10 @@ namespace AutoExile.Mechanics
 
             LastChosenFate = bestCard.Name;
             _wasConfirmingInvocation = false;
+            _cauldronReselectCount = 0;
+
+            // Ensure no attack/channel key is held when interacting with the Fate panel
+            ctx.Combat.ForceReleaseChannel();
 
             // Borrowed from AutoAugury (PoE 3.30.0.4):
             // - Ctrl+Click on an UNSELECTED offered card picks it immediately and closes the panel (no Confirm needed).
@@ -1053,7 +1473,10 @@ namespace AutoExile.Mechanics
             CtrlClickRect(gc, bestCard.Rect);
             _lastClickTime = DateTime.Now;
             var counterTag = TotalCauldronsInArea > 0 ? $", counter={CollectedFatesFromCounter}/{TotalCauldronsInArea}" : "";
-            ctx.Log($"[Augury] Ctrl-selected Fate '{bestCard.Name}' (score {bestScore:F1} from [{string.Join(", ", scoresLog)}], collection={panel.Collection.Count}{counterTag})");
+            var rewardTag = bestCard.Rewards.Count > 0
+                ? string.Join("+", bestCard.Rewards.Select(r => $"{(r.CopiesNeeded > 1 ? $"[{r.CopiesNeeded}x]" : "")}{ShortRewardLabel(r.Text)}({r.BaseWeight})"))
+                : "none";
+            ctx.Log($"[Augury] Ctrl-selected Fate '{bestCard.Name}' [{rewardTag}] (score {bestScore:F1} from [{string.Join(", ", scoresLog)}], collection={panel.Collection.Count}{counterTag})");
             SetPhase(AuguryPhase.ConfirmPanel, $"Selected '{bestCard.Name}' — confirming");
             return MechanicResult.InProgress;
         }
@@ -1086,12 +1509,21 @@ namespace AutoExile.Mechanics
             int maxSlots = panel.TotalTopSlots > 0 ? panel.TotalTopSlots : 3;
             var unplaced = panel.Collection.Where(c => !c.Placed).ToList();
 
-            // Stop slotting when top row is full or no unplaced cards left.
+            // Reset retry counter whenever a new card successfully landed in the top row
+            if (panel.Offered.Count != _invokeLastOfferedCount)
+            {
+                _invokeLastOfferedCount = panel.Offered.Count;
+                _invokeSlotRetries = 0;
+            }
+
+            // Stop slotting when top row is full, no unplaced cards left, or slotting stuck after retries.
             // CRITICAL (PoE 3.30 Covens of Umbra): The Map Boss stays trapped in STASIS (invulnerable)
             // until the Invoke/Confirm button is clicked — EVEN WITH 0 FATES! Always click ConfirmRect
             // whenever visible so the boss wakes up instead of staying invulnerable forever.
-            if (panel.Offered.Count >= maxSlots || unplaced.Count == 0)
+            if (panel.Offered.Count >= maxSlots || unplaced.Count == 0 || _invokeSlotRetries >= 5)
             {
+                if (_invokeSlotRetries >= 5)
+                    ctx.Log($"[Augury] Slotting did not advance after {_invokeSlotRetries} attempts (offered={panel.Offered.Count}/{maxSlots}, unplaced={unplaced.Count}) — proceeding to Confirm");
                 if (IsRectValid(panel.ConfirmRect))
                 {
                     _wasConfirmingInvocation = true;
@@ -1138,10 +1570,16 @@ namespace AutoExile.Mechanics
             if (best != null && IsRectValid(best.Rect))
             {
                 LastInvocationPlan = planSummary;
-                ClickRect(gc, best.Rect);
+                _invokeSlotRetries++;
+                // Plain Left-Click normally moves a collection card into the next top slot;
+                // if 2 plain clicks didn't advance the top row, alternate Ctrl+Click as fallback.
+                if (_invokeSlotRetries >= 3 && _invokeSlotRetries % 2 == 1)
+                    CtrlClickRect(gc, best.Rect);
+                else
+                    ClickRect(gc, best.Rect);
                 _lastClickTime = DateTime.Now;
                 _phaseStartTime = DateTime.Now;
-                ctx.Log($"[Augury] Slotting '{best.Name}' into slot {panel.Offered.Count + 1}/{maxSlots} (plan: {planSummary}, totalScore={bestScore:F1})");
+                ctx.Log($"[Augury] Slotting '{best.Name}' into slot {panel.Offered.Count + 1}/{maxSlots} (try {_invokeSlotRetries}, plan: {planSummary}, totalScore={bestScore:F1})");
                 Status = $"Slotting Fate '{best.Name}' ({panel.Offered.Count + 1}/{maxSlots})";
             }
 
@@ -1178,6 +1616,46 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
 
             if (!CanClick()) return MechanicResult.InProgress;
+            ctx.Combat.ForceReleaseChannel();
+
+            int maxConfirmAttempts = (_wasConfirmingInvocation || _isBossInvocation) ? MaxClickAttempts : 8;
+
+            // For normal Cauldron Fates: if no offered card is currently Selected, NEVER spam a disabled
+            // Confirm button — use direct Ctrl+Click on the target card (in PoE 3.30 Ctrl+Click on an
+            // unselected card selects & confirms atomically and closes the panel).
+            if (!_wasConfirmingInvocation && panel.Title == ChoosingTitle && panel.Offered.Count > 0)
+            {
+                var selectedCard = panel.Offered.FirstOrDefault(c => c.Selected);
+                var targetCard = panel.Offered.FirstOrDefault(c =>
+                    string.Equals(c.Name, LastChosenFate, StringComparison.OrdinalIgnoreCase)) ?? panel.Offered[0];
+
+                if (selectedCard == null && _cauldronReselectCount < 3)
+                {
+                    if (IsRectValid(targetCard.Rect))
+                    {
+                        _cauldronReselectCount++;
+                        CtrlClickRect(gc, targetCard.Rect);
+                        _lastClickTime = DateTime.Now.AddMilliseconds(100);
+                        ctx.Log($"[Augury] No Fate selected — Ctrl+Clicking '{targetCard.Name}' (try {_cauldronReselectCount}/3)");
+                        Status = $"Ctrl-selecting Fate '{targetCard.Name}'...";
+                        return MechanicResult.InProgress;
+                    }
+                }
+                else if (selectedCard != null && _clickAttempts == 2 && _cauldronReselectCount < 3)
+                {
+                    // Confirm button failed twice while a card is Selected — plain left-click to unselect it
+                    // so the next tick's atomic Ctrl+Click selects & confirms without needing ConfirmRect!
+                    if (IsRectValid(selectedCard.Rect))
+                    {
+                        _clickAttempts++;
+                        ClickRect(gc, selectedCard.Rect);
+                        _lastClickTime = DateTime.Now;
+                        ctx.Log($"[Augury] Confirm did not close panel after 2 clicks (ConfirmRect={panel.ConfirmRect.X:F0},{panel.ConfirmRect.Y:F0},{panel.ConfirmRect.Width:F0}x{panel.ConfirmRect.Height:F0}) — unselecting '{selectedCard.Name}' for Ctrl+Click");
+                        Status = $"Resetting Fate selection '{selectedCard.Name}'...";
+                        return MechanicResult.InProgress;
+                    }
+                }
+            }
 
             // Click Confirm button if visible & valid inside window
             if (IsRectValid(panel.ConfirmRect))
@@ -1185,7 +1663,7 @@ namespace AutoExile.Mechanics
                 ClickRect(gc, panel.ConfirmRect);
                 _lastClickTime = DateTime.Now;
                 _clickAttempts++;
-                Status = $"Confirming Fate ({LastChosenFate})... ({_clickAttempts}/{MaxClickAttempts})";
+                Status = $"Confirming Fate ({LastChosenFate})... ({_clickAttempts}/{maxConfirmAttempts})";
 
                 if (_clickAttempts == 2 && !_dumpedPanelDiag)
                 {
@@ -1194,10 +1672,14 @@ namespace AutoExile.Mechanics
                 }
 
                 // Guard against stuck confirm button
-                if (_clickAttempts >= MaxClickAttempts)
+                if (_clickAttempts >= maxConfirmAttempts)
                 {
                     if (_wasConfirmingInvocation || _isBossInvocation) _bossInvokeDoneThisMap = true;
-                    else if (_cauldronId != 0) RecordCauldronFailure(_cauldronId, "confirm button did not close panel", ctx);
+                    else
+                    {
+                        var failId = ResolveFailureCauldronId(gc);
+                        if (failId != 0) RecordCauldronFailure(failId, "confirm button did not close panel", ctx);
+                    }
                     BeginClosePanel(AuguryPhase.Failed, "Confirm button did not close panel — closing");
                     return MechanicResult.InProgress;
                 }
@@ -1213,11 +1695,15 @@ namespace AutoExile.Mechanics
                     DumpPanelDiagnostics(ctx, gc);
                 }
                 _clickAttempts++;
-                if (_clickAttempts >= MaxClickAttempts)
+                if (_clickAttempts >= maxConfirmAttempts)
                 {
                     ctx.Log($"[Augury] Confirm button unavailable after {_clickAttempts} attempts — closing panel cleanly");
                     if (_wasConfirmingInvocation || _isBossInvocation) _bossInvokeDoneThisMap = true;
-                    else if (_cauldronId != 0) RecordCauldronFailure(_cauldronId, "confirm button missing", ctx);
+                    else
+                    {
+                        var failId = ResolveFailureCauldronId(gc);
+                        if (failId != 0) RecordCauldronFailure(failId, "confirm button missing", ctx);
+                    }
                     BeginClosePanel(AuguryPhase.Failed, "Confirm button missing — closing");
                     return MechanicResult.InProgress;
                 }
@@ -1249,11 +1735,13 @@ namespace AutoExile.Mechanics
 
             if (CanClick())
             {
-                // Alternate between clicking X button and pressing Escape so panel ALWAYS closes
+                // Alternate X button and Space (CloseAllUI) — NEVER press Escape here!
+                // In PoE 3.30, pressing Escape right after X closes the panel opens the ESC Pause Menu
+                // and freezes the entire game instance until AFK disconnect.
                 if (_clickAttempts % 2 == 0 && IsRectValid(panel.CloseRect))
                     ClickRect(gc, panel.CloseRect);
                 else
-                    BotInput.PressKey(System.Windows.Forms.Keys.Escape);
+                    BotInput.PressKey(System.Windows.Forms.Keys.Space);
                 _clickAttempts++;
                 _lastClickTime = DateTime.Now;
             }
@@ -1283,46 +1771,83 @@ namespace AutoExile.Mechanics
             int existingCopies = collection.Count(c =>
                 string.Equals(c.Name, card.Name, StringComparison.OrdinalIgnoreCase));
 
+            // Count how many composite/combo reward icons of each normalized type we already hold across ALL cards
+            var existingComboCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in collection)
+            {
+                foreach (var r in c.Rewards)
+                {
+                    if (r.CopiesNeeded <= 1) continue;
+                    var key = NormalizeRewardKey(r.Text);
+                    if (!string.IsNullOrEmpty(key))
+                        existingComboCounts[key] = existingComboCounts.GetValueOrDefault(key) + 1;
+                }
+            }
+
             double singleSum = 0;
             double pairSum = 0;
             double tripleSum = 0;
+            double crossCardComboBonus = 0;
+            double futureScale = offersLeft > 0 ? Math.Min(1.0, offersLeft * 0.32) : 0.0;
 
             foreach (var r in card.Rewards)
             {
-                if (r.CopiesNeeded >= 3) tripleSum += r.BaseWeight;
-                else if (r.CopiesNeeded == 2) pairSum += r.BaseWeight;
-                else singleSum += r.BaseWeight;
+                if (r.CopiesNeeded >= 3)
+                {
+                    tripleSum += r.BaseWeight;
+                    var key = NormalizeRewardKey(r.Text);
+                    int held = string.IsNullOrEmpty(key) ? 0 : existingComboCounts.GetValueOrDefault(key);
+                    if (held >= 2)
+                        crossCardComboBonus += r.BaseWeight * 2.4; // Completes a 3-piece composite reward across cards!
+                    else if (held == 1 && offersLeft > 0)
+                        crossCardComboBonus += r.BaseWeight * (0.95 * futureScale);
+                }
+                else if (r.CopiesNeeded == 2)
+                {
+                    pairSum += r.BaseWeight;
+                    var key = NormalizeRewardKey(r.Text);
+                    int held = string.IsNullOrEmpty(key) ? 0 : existingComboCounts.GetValueOrDefault(key);
+                    if (held >= 1)
+                        crossCardComboBonus += r.BaseWeight * 1.85; // Completes a 2-piece composite reward across cards!
+                }
+                else
+                {
+                    singleSum += r.BaseWeight;
+                }
             }
 
             double fateBonus = GetFateNameModifier(card.Name, settings);
 
             if (!settings.PreferPairsAndTriples.Value)
-                return singleSum + pairSum * 0.25 + tripleSum * 0.10 + fateBonus;
+                return singleSum + crossCardComboBonus + pairSum * 0.25 + tripleSum * 0.10 + fateBonus;
 
             // If we already hold 1 or 2 copies of this Fate, estimate the marginal gain from
-            // duplicate tripling (strongest copy's rewards tripled on boss invocation).
-            double bestExistingSingle = 0;
+            // duplicate tripling (1st copy's rewards are tripled AND count as 3x pips toward its own
+            // 2-copy and 3-copy composite icons!).
+            double bestExistingEmpowered = 0;
             foreach (var c in collection)
             {
                 if (!string.Equals(c.Name, card.Name, StringComparison.OrdinalIgnoreCase)) continue;
-                double val = GetCardSingleAndPairValue(c);
-                if (val > bestExistingSingle) bestExistingSingle = val;
+                double val = EvalCardRewardsForCopyCount(c, 3);
+                if (val > bestExistingEmpowered) bestExistingEmpowered = val;
             }
+            double thisEmpowered = EvalCardRewardsForCopyCount(card, 3);
 
             // Completing a 3-copy triple (3.30.0b Hotfix 3: 1st AND 3rd copies are tripled!)
             if (existingCopies >= 2)
-                return Math.Max(singleSum, bestExistingSingle) * 3.0 + pairSum * 1.6 + tripleSum * 2.5 + fateBonus * 1.4 + 40.0;
+                return Math.Max(thisEmpowered, bestExistingEmpowered) * 3.0 + crossCardComboBonus * 0.5 + fateBonus * 1.4 + 40.0;
 
-            // Completing a 2-copy pair (stronger copy's rewards are tripled, weaker copy discarded!)
+            // Completing a 2-copy pair (stronger copy's rewards are tripled + 3x pips unlock both 2-copy & 3-copy combos!)
             if (existingCopies == 1)
             {
-                double peakPairVal = Math.Max(singleSum + pairSum, bestExistingSingle);
-                return peakPairVal * 2.2 + (offersLeft > 0 ? tripleSum * 0.45 : 0.0) + fateBonus * 1.2 + 18.0;
+                double peakEmpowered = Math.Max(thisEmpowered, bestExistingEmpowered);
+                // Only value the pair bonus proportionally to real profit (don't pair junk armor/weapon cards over Divine/Currency!)
+                double pairFlat = peakEmpowered >= 45.0 ? 22.0 : (peakEmpowered >= 25.0 ? 10.0 : 0.0);
+                return peakEmpowered * 2.4 + crossCardComboBonus * 0.4 + fateBonus * 1.1 + pairFlat;
             }
 
-            // New Fate: immediate 1-copy rewards + scaled future pair/triple potential
-            double futureScale = offersLeft > 0 ? Math.Min(1.0, offersLeft * 0.28) : 0.0;
-            return singleSum + pairSum * (0.40 * futureScale) + tripleSum * (0.20 * futureScale) + fateBonus;
+            // New Fate: immediate 1-copy rewards + cross-card composite completion + future pair/triple potential
+            return singleSum + crossCardComboBonus + pairSum * (0.45 * futureScale) + tripleSum * (0.30 * futureScale) + fateBonus;
         }
 
         /// <summary>
@@ -1416,6 +1941,33 @@ namespace AutoExile.Mechanics
             }
 
             int totalVisceraClaws = 0;
+            // Track composite/combo reward pips across ALL active (non-nullified) cards in the invocation:
+            // - Single card contributes 1 pip per reward icon
+            // - Empowered (tripled) copy in a pair (slot 1) or triple (slots 1 & 3) contributes 3 pips per reward icon!
+            // - Nullified 2nd copy contributes 0 pips.
+            var comboPips = new Dictionary<string, (int Pips, int Needed, int Weight)>(StringComparer.OrdinalIgnoreCase);
+
+            void AccumulateCard(FateCardInfo card, int multiplier)
+            {
+                foreach (var r in card.Rewards)
+                {
+                    if (r.CopiesNeeded <= 1)
+                    {
+                        total += r.BaseWeight * multiplier;
+                        if (r.Text.Contains("Viscera", StringComparison.OrdinalIgnoreCase))
+                            totalVisceraClaws += multiplier;
+                    }
+                    else
+                    {
+                        var key = NormalizeRewardKey(r.Text);
+                        if (string.IsNullOrEmpty(key)) continue;
+                        if (comboPips.TryGetValue(key, out var cur))
+                            comboPips[key] = (cur.Pips + multiplier, Math.Min(cur.Needed, r.CopiesNeeded), Math.Max(cur.Weight, r.BaseWeight));
+                        else
+                            comboPips[key] = (multiplier, r.CopiesNeeded, r.BaseWeight);
+                    }
+                }
+            }
 
             foreach (var (fateName, copies) in groups)
             {
@@ -1424,15 +1976,14 @@ namespace AutoExile.Mechanics
 
                 if (count == 1)
                 {
-                    total += EvalCardRewardsForCopyCount(copies[0], 1) * 1.0 + fateMod;
-                    totalVisceraClaws += CountVisceraClaws(copies[0], 1);
+                    AccumulateCard(copies[0], 1);
+                    total += fateMod;
                 }
                 else if (count == 2)
                 {
                     // PoE 3.30 duplicate rule:
                     // 1st copy gets rewards TRIPLED (x3); 2nd copy's rewards are DISCARDED (x0)!
-                    total += EvalCardRewardsForCopyCount(copies[0], 2) * 3.0;
-                    totalVisceraClaws += CountVisceraClaws(copies[0], 2) * 3;
+                    AccumulateCard(copies[0], 3);
                     // Small tiebreak so weaker copy is strictly preferred in discarded slot 2
                     total -= GetCardBaseValue(copies[1]) * 0.01;
                     total += fateMod * 1.4;
@@ -1441,11 +1992,22 @@ namespace AutoExile.Mechanics
                 {
                     // PoE 3.30.0b Hotfix 3 triple rule:
                     // 1st & 3rd copies get rewards TRIPLED (x3); 2nd copy's rewards are DISCARDED (x0)!
-                    total += EvalCardRewardsForCopyCount(copies[0], 3) * 3.0;
+                    AccumulateCard(copies[0], 3);
                     total -= GetCardBaseValue(copies[1]) * 0.01;
-                    total += EvalCardRewardsForCopyCount(copies[2], 3) * 3.0;
-                    totalVisceraClaws += (CountVisceraClaws(copies[0], 3) + CountVisceraClaws(copies[2], 3)) * 3;
+                    AccumulateCard(copies[2], 3);
                     total += fateMod * 1.8 + 25.0; // bonus for tier-3 merge
+                }
+            }
+
+            // Pay out completed composite (2-pip and 3-pip) rewards (excess pips roll over into extra payouts!)
+            foreach (var (key, info) in comboPips)
+            {
+                int completions = info.Pips / info.Needed;
+                if (completions > 0)
+                {
+                    total += completions * info.Weight * 1.35;
+                    if (key.Contains("Viscera", StringComparison.OrdinalIgnoreCase))
+                        totalVisceraClaws += completions * 2;
                 }
             }
 
@@ -1458,16 +2020,45 @@ namespace AutoExile.Mechanics
             return total;
         }
 
-        private static int CountVisceraClaws(FateCardInfo card, int copyCount)
+        private static string NormalizeRewardKey(string text)
         {
-            int claws = 0;
-            foreach (var r in card.Rewards)
+            if (string.IsNullOrWhiteSpace(text)) return "";
+            // Prefer exact bracketed PoE Outcome Id (e.g. "[AuguryRewardCurrency2]") when available
+            int lb = text.LastIndexOf('[');
+            int rb = text.LastIndexOf(']');
+            if (lb >= 0 && rb > lb + 1)
+                return text.Substring(lb + 1, rb - lb - 1).Trim();
+            return text.Trim();
+        }
+
+        private static string ShortRewardLabel(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return "?";
+            var clean = StripAuguryBoilerplate(text);
+            return clean.Length > 34 ? clean.Substring(0, 34) : clean;
+        }
+
+        private static string StripAuguryBoilerplate(string text)
+        {
+            var s = text.Replace("\r", " ").Replace("\n", " ").Trim();
+            string[] prefixes =
             {
-                if (r.CopiesNeeded <= copyCount &&
-                    r.Text.Contains("Viscera", StringComparison.OrdinalIgnoreCase))
-                    claws++;
+                "Empowered Monster will drop ",
+                "Empowered Boss will drop ",
+                "Empowered Monster drops ",
+                "Empowered Boss drops ",
+                "Empowered Monster has ",
+                "Empowered Boss has ",
+                "Empowered Monster ",
+                "Empowered Boss ",
+                "Empowered ",
+            };
+            foreach (var p in prefixes)
+            {
+                if (s.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+                    s = s.Substring(p.Length).Trim();
             }
-            return claws;
+            return s;
         }
 
         private static double EvalCardRewardsForCopyCount(FateCardInfo card, int copyCount)
@@ -1539,31 +2130,42 @@ namespace AutoExile.Mechanics
         {
             if (string.IsNullOrWhiteSpace(text)) return 1;
 
+            // Strip "Empowered Monster/Boss..." boilerplate FIRST so keywords like "Empower" NEVER
+            // false-match every single Fate reward description as Tier S!
+            var clean = StripAuguryBoilerplate(text);
+
+            // Explicitly demote generic non-chase gear (Rare Armour/Weapon/Ring/Amulet/Belt, basic Unique Armour/Weapon/Flask)
+            // unless it carries a high-tier chase tag (Gem-Modifier, League Unique, Divine, Currency, Rarity, etc.)
+            bool isChaseTag = ContainsAny(clean,
+                "Mirror", "Hinekora", "Fracturing", "Divine", "Reflective", "Reflecting",
+                "Annulment", "Exalted", "Sacred", "Exceptional", "Awakened", "Enlighten Support", "Empower Support", "Enhance Support",
+                "Gem-Modifier", "Currency", "Stacked Deck", "Divination", "Thread", "Rarity",
+                "Viscera", "Scarab", "Dreadmaiden", "Sacrament", "Ordered Fate", "Corpse Rose", "Vendigo", "Doedre", "Opulent");
+
             if (settings != null)
             {
-                if (MatchesCsvKeywords(text, settings.RewardTierS?.Value)) return 100;
-                if (MatchesCsvKeywords(text, settings.RewardTierA?.Value)) return 60;
-                if (MatchesCsvKeywords(text, settings.RewardTierB?.Value)) return 30;
-                if (MatchesCsvKeywords(text, settings.RewardTierC?.Value)) return 8;
+                if (MatchesCsvKeywords(clean, settings.RewardTierS?.Value)) return 120;
+                if (MatchesCsvKeywords(clean, settings.RewardTierA?.Value)) return 75;
+                if (MatchesCsvKeywords(clean, settings.RewardTierB?.Value)) return 42;
+                if (MatchesCsvKeywords(clean, settings.RewardTierC?.Value)) return 6;
             }
 
-            // Fallback built-in PoE 3.30.0c chase table (supports both tooltip text and PoEDB AuguryRewardIcon* IDs)
-            if (ContainsAny(text, "Mirror", "Hinekora", "Fracturing", "Divine Orb", "DivineOrb", "ReflectiveMist", "Reflective Mist", "Reflecting Mist", "Exalted Orb"))
-                return 100;
-            if (ContainsAny(text, "Opulent", "Exceptional", "Awakened", "Enlighten", "Empower", "Enhance", "SacredOrb", "Sacred Orb", "AnnulmentOrb", "Annulment Orb"))
-                return 80;
-            if (ContainsAny(text, "Valuable Currency", "Dreadmaiden", "Sacrament", "Stacked Deck", "Divination", "UniqueAuguryItem"))
-                return 60;
-            if (ContainsAny(text, "Unique Jewellery", "UniqueJewellery", "Unique Ring", "Unique Amulet", "Unique Belt", "Unique Jewel", "UniqueJewel"))
+            if (!isChaseTag && ContainsAny(clean, "Armour", "Weapon", "Helmet", "Gloves", "Boots", "Shield", "Quiver", "Flask", "Rare Item", "Fated Rare"))
+                return 2;
+
+            // Fallback built-in PoE 3.30.0d profit table (Currency, Rarity, Divination Cards, Threads, Chase Orbs)
+            if (ContainsAny(clean, "Mirror", "Hinekora", "Fracturing", "Divine Orb", "DivineOrb", "ReflectiveMist", "Reflective Mist", "Reflecting Mist", "Exalted Orb"))
+                return 120;
+            if (ContainsAny(clean, "Opulent", "Exceptional", "Awakened", "Enlighten Support", "Empower Support", "Enhance Support", "SacredOrb", "Sacred Orb", "AnnulmentOrb", "Annulment Orb"))
+                return 90;
+            if (ContainsAny(clean, "Valuable Currency", "Dreadmaiden", "Sacrament", "Stacked Deck", "Divination", "Threads of Creation", "Thread", "Item Rarity", "IncreasedRarity", "Rarity"))
+                return 75;
+            if (ContainsAny(clean, "Currency", "Viscera", "Scarab", "Ordered Fate", "Grim Fate", "Soul Core", "Eldritch"))
                 return 55;
-            if (ContainsAny(text, "Threads of Creation", "Thread", "Viscera", "Grim Fate", "Ordered Fate", "Soul Core", "Scarab", "Eldritch"))
-                return 45;
-            if (ContainsAny(text, "Currency", "Essence", "Fragment", "Catalyst", "Oil", "Fossil"))
-                return 32;
-            if (ContainsAny(text, "Unique Armour", "Unique Weapon", "Unique Flask", "UniqueFlask", "Unique", "Item Rarity", "IncreasedRarity", "Rare Map"))
-                return 22;
-            if (ContainsAny(text, "Quality", "Gem", "Map", "Gold"))
-                return 8;
+            if (ContainsAny(clean, "Unique Jewel", "UniqueJewel", "Fragment", "Essence", "Catalyst", "Oil", "Fossil", "Rare Map", "Map"))
+                return 25;
+            if (ContainsAny(clean, "Gold", "Quality", "Gem", "Unique", "Rare"))
+                return 5;
 
             return 2;
         }
@@ -1574,8 +2176,19 @@ namespace AutoExile.Mechanics
             var terms = csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             foreach (var term in terms)
             {
-                if (term.Length > 0 && text.Contains(term, StringComparison.OrdinalIgnoreCase))
-                    return true;
+                if (term.Length == 0) continue;
+                int idx = text.IndexOf(term, StringComparison.OrdinalIgnoreCase);
+                while (idx >= 0)
+                {
+                    // Guard against substring false positives like "Empower" inside "Empowered"
+                    bool leftOk = idx == 0 || !char.IsLetter(text[idx - 1]);
+                    int end = idx + term.Length;
+                    bool rightOk = end >= text.Length || !char.IsLetter(text[end]) ||
+                                   (term.Length >= 5 && (text[end] == 's' || text[end] == 'S'));
+                    if (leftOk && rightOk)
+                        return true;
+                    idx = text.IndexOf(term, idx + 1, StringComparison.OrdinalIgnoreCase);
+                }
             }
             return false;
         }
@@ -1632,19 +2245,28 @@ namespace AutoExile.Mechanics
                 List<FateCardInfo> collection;
                 int topSlots;
 
+                bool isInvoking = title == InvokingTitle;
                 var shapeRows = CardRowsOf(body);
                 if (shapeRows.Count > 0)
                 {
-                    (offered, topSlots) = ReadCardsRow(shapeRows[0], winRect, settings, allowUnnamedFallback: title == ChoosingTitle, isCollectionRow: false);
+                    (offered, topSlots) = ReadCardsRow(shapeRows[0], winRect, settings,
+                        allowUnnamedFallback: title == ChoosingTitle,
+                        requireCardPresent: isInvoking);
                     (collection, _) = shapeRows.Count > 1
-                        ? ReadCardsRow(shapeRows[1], winRect, settings, allowUnnamedFallback: false, isCollectionRow: true)
+                        ? ReadCardsRow(shapeRows[1], winRect, settings,
+                            allowUnnamedFallback: false,
+                            requireCardPresent: true)
                         : (new List<FateCardInfo>(), 0);
                 }
                 else
                 {
                     // Fallback for unexpected layouts: 3.30.0.4 indices [6,0]/[7,0], then structural scan
-                    (offered, topSlots) = ReadCardsRow(ChildAt(body, 6, 0), winRect, settings, allowUnnamedFallback: title == ChoosingTitle, isCollectionRow: false);
-                    (collection, _) = ReadCardsRow(ChildAt(body, 7, 0), winRect, settings, allowUnnamedFallback: false, isCollectionRow: true);
+                    (offered, topSlots) = ReadCardsRow(ChildAt(body, 6, 0), winRect, settings,
+                        allowUnnamedFallback: title == ChoosingTitle,
+                        requireCardPresent: isInvoking);
+                    (collection, _) = ReadCardsRow(ChildAt(body, 7, 0), winRect, settings,
+                        allowUnnamedFallback: false,
+                        requireCardPresent: true);
                     if (offered.Count == 0 && title == ChoosingTitle)
                     {
                         var fallbackRows = FindCardRowsByStructure(body, winRect, settings);
@@ -2025,9 +2647,10 @@ namespace AutoExile.Mechanics
             RectangleF winRect,
             BotSettings.AuguryMechanicSettings? settings,
             bool allowUnnamedFallback = false,
-            bool isCollectionRow = false)
+            bool requireCardPresent = false)
         {
             var cards = new List<FateCardInfo>();
+            var yOffsets = new List<float>();
             int slots = 0;
 
             if (row == null || !row.IsVisible) return (cards, slots);
@@ -2045,27 +2668,27 @@ namespace AutoExile.Mechanics
 
                 var (isPresent, typedCardId, typedRewards, isSelected) = TryReadTypedCardOverlay(cardEl, settings);
 
-                // Empty collection/invocation slots keep stale UI data in memory; trust IsCardPresent == false
-                // on the collection row so we never treat an empty bottom slot as a real Fate card.
-                if (isCollectionRow && isPresent == false)
+                // Empty collection & boss-invocation slots keep stale/garbage UI text in memory
+                // (e.g. "鬰뫹ѩ"). Trust IsCardPresent == false on BOTH the collection row AND
+                // the boss invocation top row so empty slots are never misread as placed Fates!
+                if (requireCardPresent && isPresent == false)
                     continue;
 
                 var content = ChildAt(cardEl, 0, 0) ?? cardEl;
                 var nameEl = ChildAt(content, 4);
                 string? name = (nameEl != null && nameEl.IsVisible) ? SafeGetText(nameEl)?.Trim() : null;
+                if (!IsPlausibleFateName(name))
+                    name = null;
 
                 // Fallback: if PoE UI child index shifted, scan visible child texts for card title
                 if (string.IsNullOrWhiteSpace(name))
-                    name = FindFirstCardTitleText(cardEl, maxDepth: 6);
-                if (string.IsNullOrWhiteSpace(name))
-                    name = typedCardId;
-                if (string.IsNullOrWhiteSpace(name))
                 {
-                    if (allowUnnamedFallback && cardRect.Width >= 45f && cardRect.Height >= 60f)
-                        name = $"Fate#{slots}";
-                    else
-                        continue;
+                    var fallbackName = FindFirstCardTitleText(cardEl, maxDepth: 6);
+                    if (IsPlausibleFateName(fallbackName))
+                        name = fallbackName;
                 }
+                if (string.IsNullOrWhiteSpace(name) && IsPlausibleFateName(typedCardId))
+                    name = typedCardId;
 
                 var rewards = typedRewards.Count > 0
                     ? typedRewards
@@ -2073,11 +2696,76 @@ namespace AutoExile.Mechanics
                 if (rewards.Count == 0)
                     rewards = ReadCardRewards(ChildAt(content, 8), settings);
 
+                // On empty invocation/collection slots, if typed card overlay couldn't confirm presence
+                // and we have neither a valid ASCII Fate name nor any rewards, treat the slot as empty!
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    if (allowUnnamedFallback && !requireCardPresent && cardRect.Width >= 45f && cardRect.Height >= 60f)
+                        name = $"Fate#{slots}";
+                    else
+                        continue;
+                }
+
+                // Record vertical offset for relative visual selection fallback after reading all cards.
+                float yOffset = 0f;
+                if (content != cardEl)
+                {
+                    var contentRect = content.GetClientRect();
+                    if (contentRect.Height > 40f)
+                        yOffset = contentRect.Y - cardRect.Y;
+                }
+
                 bool placed = !cardEl.IsActive;
                 cards.Add(new FateCardInfo(name, cardRect, rewards, placed, isSelected));
+                yOffsets.Add(yOffset);
+            }
+
+            // Fallback visual selection check (resolution-independent):
+            // At 800x600 all cards can share a baseline negative Y offset (~-5px).
+            // Only treat a card as visually selected if no card had typed IsSelected == true
+            // AND exactly one card is lifted noticeably higher than the rest.
+            if (cards.Count > 0 && !cards.Any(c => c.Selected))
+            {
+                if (cards.Count == 1)
+                {
+                    if (yOffsets[0] < -10f)
+                        cards[0] = cards[0] with { Selected = true };
+                }
+                else
+                {
+                    float baseline = yOffsets.Max();
+                    var lifted = new List<int>();
+                    for (int i = 0; i < yOffsets.Count; i++)
+                    {
+                        if (yOffsets[i] <= baseline - 10f)
+                            lifted.Add(i);
+                    }
+                    if (lifted.Count == 1)
+                    {
+                        int idx = lifted[0];
+                        cards[idx] = cards[idx] with { Selected = true };
+                    }
+                }
             }
 
             return (cards, slots);
+        }
+
+        private static bool IsPlausibleFateName(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            int asciiLetters = 0;
+            int weirdChars = 0;
+            foreach (char ch in text)
+            {
+                if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))
+                    asciiLetters++;
+                else if (ch > 0x7E || char.IsControl(ch))
+                    weirdChars++;
+            }
+            // Real English Fate names (e.g. "Alchemist", "Black Frost", "Crowkeeper") have >= 3 ASCII letters
+            // and zero UTF-16 garbage / CJK / control characters.
+            return asciiLetters >= 3 && weirdChars == 0;
         }
 
         private static List<FateRewardInfo> ReadCardRewards(
@@ -2204,10 +2892,10 @@ namespace AutoExile.Mechanics
                     }
                 }
 
-                // Scan BOTH visible AND full ground labels (borrowed from AutoAugury/CauldronTracker:
-                // waiting "Select a Fate" labels stay in ItemsOnGroundLabels even while off-screen).
+                // Scan ONLY visible ground labels — iterating the full off-screen ItemsOnGroundLabels
+                // list causes 500-1100ms main-thread freezes in dense maps; off-screen Augury objects are
+                // already tracked via Data.TileEntities & ServerData.MinimapIcons.
                 ScanLabels(ui.ItemsOnGroundLabelsVisible, requireVisible: true);
-                ScanLabels(ui.ItemsOnGroundLabels, requireVisible: false);
             }
             catch { }
             return (owed, invoke);
@@ -2304,6 +2992,50 @@ namespace AutoExile.Mechanics
                 if (_isBossInvocation || _wasConfirmingInvocation)
                     _skippedCauldronIds.Add(_cauldronId);
             }
+            if (!_isBossInvocation && !_wasConfirmingInvocation && _cauldronGridPos != Vector2.Zero)
+                PurgeCompletedCauldronArea(_cauldronGridPos);
+        }
+
+        private void PurgeCompletedCauldronArea(Vector2 completedPos)
+        {
+            if (completedPos.X <= 0f && completedPos.Y <= 0f) return;
+            bool alreadyRecorded = false;
+            foreach (var p in _completedCauldronPositions)
+            {
+                if (Vector2.Distance(p, completedPos) <= 20f) { alreadyRecorded = true; break; }
+            }
+            if (!alreadyRecorded)
+                _completedCauldronPositions.Add(completedPos);
+
+            // Also purge any duplicate radar IDs (e.g. ServerMinimapIcons vs TileEntities) at the same spot!
+            List<uint>? dupes = null;
+            foreach (var kv in _rememberedCauldrons)
+            {
+                if (Vector2.Distance(kv.Value, completedPos) <= 20f)
+                {
+                    _completedCauldronIds.Add(kv.Key);
+                    (dupes ??= new()).Add(kv.Key);
+                }
+            }
+            if (dupes != null)
+                foreach (var id in dupes)
+                    _rememberedCauldrons.Remove(id);
+        }
+
+        private bool IsNearCompletedCauldron(Vector2 pos)
+        {
+            foreach (var p in _completedCauldronPositions)
+                if (Vector2.Distance(p, pos) <= 20f)
+                    return true;
+            return false;
+        }
+
+        private bool IsNearRememberedCauldron(Vector2 pos, uint excludeId = 0)
+        {
+            foreach (var kv in _rememberedCauldrons)
+                if (kv.Key != excludeId && Vector2.Distance(kv.Value, pos) <= 20f)
+                    return true;
+            return false;
         }
 
         private static bool IsServerCauldronIcon(ServerDataMinimapIcon? icon)
@@ -2378,7 +3110,11 @@ namespace AutoExile.Mechanics
 
                     if (_skippedCauldronIds.Contains(entity.Id) || IsCauldronDone(entity))
                     {
-                        if (IsCauldronDone(entity)) _completedCauldronIds.Add(entity.Id);
+                        if (IsCauldronDone(entity))
+                        {
+                            _completedCauldronIds.Add(entity.Id);
+                            PurgeCompletedCauldronArea(new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y));
+                        }
                         _rememberedCauldrons.Remove(entity.Id);
                         continue;
                     }
@@ -2392,6 +3128,8 @@ namespace AutoExile.Mechanics
                     var pos = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
                     if (!_rememberedCauldrons.ContainsKey(entity.Id))
                     {
+                        if (!isOwed && (IsNearCompletedCauldron(pos) || IsNearRememberedCauldron(pos, entity.Id)))
+                            continue;
                         _rememberedCauldrons[entity.Id] = pos;
                         ctx.Log($"[Augury] Remembered Fate Cauldron id={entity.Id} at ({pos.X:F0},{pos.Y:F0}) [total remembered: {_rememberedCauldrons.Count}]");
                     }
@@ -2402,45 +3140,44 @@ namespace AutoExile.Mechanics
                 }
             }
 
-            // Long-range radar #1: TileEntities (~360-400g range — 2x network bubble!)
+            // Long-range radar #1: TileEntities (shared 2.5s snapshot cache)
             try
             {
-                var tileEntities = gc.IngameState?.Data?.TileEntities;
-                if (tileEntities != null)
+                var tileEntities = AutoExile.Modes.WaveFarm.Tasks.PassiveRadarService.GetCachedTileEntities(gc);
+                foreach (var te in tileEntities)
                 {
-                    foreach (var entity in tileEntities)
+                    var path = te.Path;
+                    var pos = te.GridPosNum;
+
+                    if (!_bossInvokeDoneThisMap && !_bossInvokeAltarConfirmedAbsent && FatesInvokedThisMap == 0 &&
+                        ctx.Settings.Mechanics.Augury.InvokeFatesAtBoss.Value &&
+                        path.Contains("AuguryBossObject", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (entity == null || entity.Id == 0 || string.IsNullOrEmpty(entity.Path)) continue;
-                        var path = entity.Path;
-                        var pos = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
-                        if (pos.X <= 0f && pos.Y <= 0f) continue;
+                        if (!_rememberedBossInvokePos.HasValue)
+                            ctx.Log($"[Augury] TileRadar spotted Boss Invoke altar at ({pos.X:F0},{pos.Y:F0})");
+                        _rememberedBossInvokePos = pos;
+                        continue;
+                    }
 
-                        if (!_bossInvokeDoneThisMap && FatesInvokedThisMap == 0 &&
-                            ctx.Settings.Mechanics.Augury.InvokeFatesAtBoss.Value &&
-                            path.Contains("AuguryBossObject", StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (!_rememberedBossInvokePos.HasValue)
-                                ctx.Log($"[Augury] TileRadar spotted Boss Invoke altar at ({pos.X:F0},{pos.Y:F0})");
-                            _rememberedBossInvokePos = pos;
-                            continue;
-                        }
+                    if (!path.Contains("AuguryCardObject", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (_skippedCauldronIds.Contains(te.Id) || _completedCauldronIds.Contains(te.Id))
+                        continue;
+                    var entity = te.Entity;
+                    if (entity != null && entity.IsValid && IsCauldronDone(entity))
+                    {
+                        _completedCauldronIds.Add(te.Id);
+                        PurgeCompletedCauldronArea(pos);
+                        _rememberedCauldrons.Remove(te.Id);
+                        continue;
+                    }
 
-                        if (!path.Contains("AuguryCardObject", StringComparison.OrdinalIgnoreCase))
+                    if (!_rememberedCauldrons.ContainsKey(te.Id))
+                    {
+                        if (IsNearCompletedCauldron(pos) || IsNearRememberedCauldron(pos, te.Id))
                             continue;
-                        if (_skippedCauldronIds.Contains(entity.Id) || _completedCauldronIds.Contains(entity.Id))
-                            continue;
-                        if (entity.IsValid && IsCauldronDone(entity))
-                        {
-                            _completedCauldronIds.Add(entity.Id);
-                            _rememberedCauldrons.Remove(entity.Id);
-                            continue;
-                        }
-
-                        if (!_rememberedCauldrons.ContainsKey(entity.Id))
-                        {
-                            _rememberedCauldrons[entity.Id] = pos;
-                            ctx.Log($"[Augury] TileRadar spotted Fate Cauldron id={entity.Id} at ({pos.X:F0},{pos.Y:F0}) [total remembered: {_rememberedCauldrons.Count}]");
-                        }
+                        _rememberedCauldrons[te.Id] = pos;
+                        ctx.Log($"[Augury] TileRadar spotted Fate Cauldron id={te.Id} at ({pos.X:F0},{pos.Y:F0}) [total remembered: {_rememberedCauldrons.Count}]");
                     }
                 }
             }
@@ -2466,7 +3203,7 @@ namespace AutoExile.Mechanics
                                           icon.MinimapIconIndex == MapIconsIndex.AuguryBossObject;
                         if (isBossIcon)
                         {
-                            if (!_bossInvokeDoneThisMap && FatesInvokedThisMap == 0 &&
+                            if (!_bossInvokeDoneThisMap && !_bossInvokeAltarConfirmedAbsent && FatesInvokedThisMap == 0 &&
                                 ctx.Settings.Mechanics.Augury.InvokeFatesAtBoss.Value &&
                                 (seenLiveIds.Contains(id) || !IsLeftOverServerIcon(id, grid)))
                             {
@@ -2491,6 +3228,8 @@ namespace AutoExile.Mechanics
 
                         if (!_rememberedCauldrons.ContainsKey(id))
                         {
+                            if (IsNearCompletedCauldron(grid) || IsNearRememberedCauldron(grid, id))
+                                continue;
                             _rememberedCauldrons[id] = grid;
                             ctx.Log($"[Augury] Radar spotted Fate Cauldron id={id} via ServerMinimapIcons at ({grid.X:F0},{grid.Y:F0}) [total remembered: {_rememberedCauldrons.Count}]");
                         }
@@ -2552,6 +3291,7 @@ namespace AutoExile.Mechanics
                 }
                 else if (Vector2.Distance(playerPos, pos) <= 55f)
                 {
+                    ctx.Log($"[Augury] Pruned absent remembered Cauldron id={id} at ({pos.X:F0},{pos.Y:F0}) (dist={Vector2.Distance(playerPos, pos):F0}g)");
                     _completedCauldronIds.Add(id);
                     toRemove.Add(id);
                     continue;
@@ -2573,6 +3313,38 @@ namespace AutoExile.Mechanics
         }
 
         /// <summary>
+        /// Reads LIVE nearest hostile distance and LIVE player HP directly from game memory so
+        /// TickNavigateToCauldron / TickClickCauldron never rely on stale ctx.Combat values
+        /// when Combat.Tick was skipped on previous frames.
+        /// </summary>
+        private static float ComputeLiveThreatNearPlayer(GameController gc, Vector2 playerGrid, out float liveHpPct)
+        {
+            liveHpPct = 1f;
+            var life = gc?.Player?.GetComponent<Life>();
+            if (life != null && life.MaxHP > 0)
+            {
+                float hp = life.HPPercentage;
+                float es = life.MaxES > 0 ? life.ESPercentage : 0f;
+                liveHpPct = life.MaxES > life.MaxHP * 0.5f ? Math.Max(hp, es) : hp;
+            }
+
+            float nearest = float.MaxValue;
+            var entities = gc?.EntityListWrapper?.OnlyValidEntities;
+            if (entities != null)
+            {
+                foreach (var m in entities)
+                {
+                    if (m == null || !m.IsValid || m.Type != EntityType.Monster) continue;
+                    if (!m.IsAlive || !m.IsHostile || !m.IsTargetable) continue;
+                    if (CombatSystem.IsMonsterInvulnerable(m)) continue;
+                    float d = Vector2.Distance(playerGrid, m.GridPosNum);
+                    if (d < nearest) nearest = d;
+                }
+            }
+            return nearest;
+        }
+
+        /// <summary>
         /// Retry a failed cauldron up to MaxCauldronRetries (3) times before permanently skipping it.
         /// </summary>
         private bool RecordCauldronFailure(uint id, string reason, BotContext ctx)
@@ -2588,8 +3360,8 @@ namespace AutoExile.Mechanics
                 ctx.Log($"[Augury] Permanently skipping cauldron id={id} after {fails}/{MaxCauldronRetries} failures ({reason})");
                 return true;
             }
-            _deferredUntilById[id] = DateTime.Now.AddSeconds(5);
-            ctx.Log($"[Augury] Cauldron id={id} attempt {fails}/{MaxCauldronRetries} failed ({reason}) — will retry");
+            _deferredUntilById[id] = DateTime.Now.AddSeconds(12);
+            ctx.Log($"[Augury] Cauldron id={id} attempt {fails}/{MaxCauldronRetries} failed ({reason}) — will retry in 12s");
             return false;
         }
 
@@ -2606,6 +3378,7 @@ namespace AutoExile.Mechanics
                 _trackedAreaHash = hash;
                 _skippedCauldronIds.Clear();
                 _completedCauldronIds.Clear();
+                _completedCauldronPositions.Clear();
                 _rememberedCauldrons.Clear();
                 _cauldronFailCounts.Clear();
                 _deferredUntilById.Clear();
@@ -2617,29 +3390,102 @@ namespace AutoExile.Mechanics
                 TotalCauldronsInArea = 0;
                 CollectedFatesFromCounter = 0;
                 _bossInvokeDoneThisMap = false;
+                _bossInvokeAltarConfirmedAbsent = false;
                 _rememberedBossInvokePos = null;
+                _navProgressCauldronId = 0;
                 IsCrowkeeperActive = false;
                 LastInvocationPlan = "";
             }
         }
 
+        private uint ResolveFailureCauldronId(GameController gc)
+        {
+            if (_cauldronId != 0) return _cauldronId;
+            var p = gc.Player;
+            if (p == null) return 0;
+            var pGrid = new Vector2(p.GridPosNum.X, p.GridPosNum.Y);
+            uint bestId = 0;
+            float bestDist = 55f;
+            foreach (var kv in _rememberedCauldrons)
+            {
+                if (_skippedCauldronIds.Contains(kv.Key) || _completedCauldronIds.Contains(kv.Key)) continue;
+                float d = Vector2.Distance(pGrid, kv.Value);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    bestId = kv.Key;
+                }
+            }
+            return bestId;
+        }
+
         private bool NavigateToThrottled(BotContext ctx, Vector2 targetGrid)
         {
             var gc = ctx.Game;
+            // Release Ranged hold-to-shoot (IsChanneling) so BotCore navigation actually moves!
+            ctx.Combat.ForceReleaseChannel();
+            var playerGrid = gc?.Player != null
+                ? new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y)
+                : targetGrid;
+            float distToTarget = Vector2.Distance(playerGrid, targetGrid);
             var currentDest = ctx.Navigation.Destination ?? Vector2.Zero;
-            bool destChanged = Vector2.Distance(currentDest, targetGrid) > 15f;
+            bool destChanged = !ctx.Navigation.Destination.HasValue || Vector2.Distance(currentDest, targetGrid) > 26f;
+
             if (!ctx.Navigation.IsNavigating || destChanged ||
-                (DateTime.Now - _lastNavIssuedAt).TotalMilliseconds >= 1500)
+                (DateTime.Now - _lastNavIssuedAt).TotalMilliseconds >= 1200)
             {
-                var navTarget = ctx.Navigation.FindNearestWalkable(gc, targetGrid, searchRadius: 18) ?? targetGrid;
-                bool ok = ctx.Navigation.NavigateTo(gc, navTarget);
+                var navTarget = ctx.Navigation.FindNearestWalkable(gc!, targetGrid, searchRadius: 18) ?? targetGrid;
+                bool ok = ctx.Navigation.NavigateTo(gc!, navTarget);
+
+                // If direct center cell is enclosed by Cauldron/Wicker decor, probe a ring around the Cauldron
+                // starting toward the player so A* lands on a genuinely reachable cell instead of failing!
+                if (!ok)
+                {
+                    var toPlayer = playerGrid - targetGrid;
+                    var baseDir = toPlayer.LengthSquared() > 1f
+                        ? Vector2.Normalize(toPlayer)
+                        : new Vector2(1f, 0f);
+                    ReadOnlySpan<float> angles = stackalloc float[] { 0f, 0.785f, -0.785f, 1.57f, -1.57f, 3.14f };
+                    ReadOnlySpan<float> radii = stackalloc float[] { 16f, 24f };
+                    for (int ri = 0; ri < radii.Length && !ok; ri++)
+                    {
+                        float r = radii[ri];
+                        for (int ai = 0; ai < angles.Length && !ok; ai++)
+                        {
+                            float c = MathF.Cos(angles[ai]);
+                            float s = MathF.Sin(angles[ai]);
+                            var dir = new Vector2(baseDir.X * c - baseDir.Y * s, baseDir.X * s + baseDir.Y * c);
+                            var probe = targetGrid + dir * r;
+                            var walkable = ctx.Navigation.FindNearestWalkable(gc!, probe, searchRadius: 8);
+                            if (walkable.HasValue && ctx.Navigation.NavigateTo(gc!, walkable.Value))
+                                ok = true;
+                        }
+                    }
+                }
+
                 _lastNavIssuedAt = DateTime.Now;
                 if (!ok)
                 {
+                    // CRITICAL: Never keep ticking a stale Explore path pointing away from the Cauldron!
+                    if (ctx.Navigation.IsNavigating)
+                        ctx.Navigation.Stop(gc!);
+                    if (distToTarget <= 58f)
+                    {
+                        ctx.Navigation.MoveToward(gc!, targetGrid);
+                        return true;
+                    }
                     _navFailCount++;
                     return _navFailCount < 3;
                 }
                 _navFailCount = 0;
+            }
+
+            // Only tick navigation when its destination actually belongs to this Cauldron
+            if (ctx.Navigation.IsNavigating &&
+                ctx.Navigation.Destination.HasValue &&
+                Vector2.Distance(ctx.Navigation.Destination.Value, targetGrid) <= 34f)
+            {
+                ctx.Navigation.Tick(gc!);
             }
             return true;
         }
@@ -2647,6 +3493,7 @@ namespace AutoExile.Mechanics
         private void MoveTowardCombatTarget(BotContext ctx, Vector2 targetGrid)
         {
             var gc = ctx.Game;
+            ctx.Combat.ForceReleaseChannel();
             var playerGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
             var pfGrid = gc.IngameState?.Data?.RawFramePathfindingData;
             if (pfGrid == null || Pathfinding.HasLineOfSight(pfGrid, playerGrid, targetGrid))
@@ -2786,7 +3633,7 @@ namespace AutoExile.Mechanics
                     if (IsRectValid(panel.CloseRect) && BotInput.CanAct)
                         ClickRect(gc, panel.CloseRect);
                     else
-                        BotInput.PressKey(System.Windows.Forms.Keys.Escape);
+                        BotInput.PressKey(System.Windows.Forms.Keys.Space);
                 }
             }
             catch { }

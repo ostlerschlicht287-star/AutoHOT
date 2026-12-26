@@ -592,17 +592,13 @@ namespace AutoExile.Modes
                 var retryDelay = _companionClickAttempts == 0 ? 0.5 : 3.0;
                 if (timeSinceClick > retryDelay)
                 {
-                    var sent = BotInput.PressKey(settings.CompanionInteractKey);
+                    var sent = BotInput.PressKey(settings.CompanionInteractKey.Value.Key);
                     if (sent)
                     {
                         _lastCompanionClickTime = DateTime.Now;
                         _companionClickAttempts++;
                     }
                 }
-
-                // Reset wait timer periodically so timeout doesn't fire while still retrying
-                if (elapsed > settings.CompanionRetryDelay.Value)
-                    _companionWaitStart = DateTime.Now;
             }
 
             // Timeout
@@ -685,13 +681,10 @@ namespace AutoExile.Modes
                 var retryDelay = _companionClickAttempts == 0 ? 0.5 : 3.0;
                 if (timeSinceClick > retryDelay)
                 {
-                    var sent = BotInput.PressKey(settings.CompanionInteractKey);
+                    var sent = BotInput.PressKey(settings.CompanionInteractKey.Value.Key);
                     if (sent) _lastCompanionClickTime = DateTime.Now;
                     _companionClickAttempts++;
                 }
-
-                if (elapsed > settings.CompanionRetryDelay.Value)
-                    _companionWaitStart = DateTime.Now;
             }
             else if (heistLocked <= 0 && !ctx.Interaction.IsBusy)
             {
@@ -935,7 +928,7 @@ namespace AutoExile.Modes
             else if (door.DistancePlayer < 40)
             {
                 // Press V — TickAtDoor will verify it was accepted via heist_locked state
-                var sent = BotInput.PressKey(ctx.Settings.Heist.CompanionInteractKey);
+                var sent = BotInput.PressKey(ctx.Settings.Heist.CompanionInteractKey.Value.Key);
                 if (sent)
                     _lastCompanionClickTime = DateTime.Now;
                 // If not sent (input gate blocked), _lastCompanionClickTime stays at MinValue
@@ -961,7 +954,7 @@ namespace AutoExile.Modes
             var heistLocked = HeistState.GetStateValue(sm, "heist_locked");
             if (heistLocked > 0 && chest.DistancePlayer < 40)
             {
-                var sent = BotInput.PressKey(ctx.Settings.Heist.CompanionInteractKey);
+                var sent = BotInput.PressKey(ctx.Settings.Heist.CompanionInteractKey.Value.Key);
                 if (sent)
                     _lastCompanionClickTime = DateTime.Now;
             }

@@ -50,6 +50,56 @@ namespace AutoExile.WebServer
         /// <summary>Delegate to read live debug diagnostics (inventory, flasks, shortcuts, UI). Set by BotCore.</summary>
         public Func<object>? GetDebugState { get; set; }
 
+        /// <summary>Delegate to execute settings/profile mutations safely on the main bot tick thread. Set by BotCore.</summary>
+        public Func<Func<object>, Task<object>>? RunOnTick { get; set; }
+
+        private async Task<(bool Ok, T Result)> ExecuteOnTickAsync<T>(HttpListenerResponse resp, Func<T> action)
+        {
+            var runner = RunOnTick;
+            if (runner == null)
+            {
+                resp.StatusCode = 503;
+                await ServeJson(resp, new { error = "Bot tick loop unavailable" });
+                return (false, default!);
+            }
+
+            try
+            {
+                var res = await runner(() => action()!);
+                return (true, (T)res);
+            }
+            catch (TimeoutException)
+            {
+                resp.StatusCode = 503;
+                await ServeJson(resp, new { error = "Bot tick timeout" });
+                return (false, default!);
+            }
+        }
+
+        private static bool IsAllowedOrigin(string? origin, string? requestHost)
+        {
+            if (string.IsNullOrWhiteSpace(origin))
+                return true; // Non-browser local client (e.g. curl) — Content-Type check still applies for POST
+
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri))
+                return false;
+
+            var host = uri.Host;
+            return host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                || host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                || host.Equals("::1", StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrEmpty(requestHost) && host.Equals(requestHost, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool IsJsonContentType(string? contentType)
+        {
+            if (string.IsNullOrWhiteSpace(contentType))
+                return false;
+            var trimmed = contentType.Trim();
+            return trimmed.Equals("application/json", StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith("application/json;", StringComparison.OrdinalIgnoreCase);
+        }
+
         // Cached terrain data — pushed from BotCore on area change
         private volatile MapTerrainData? _cachedTerrain;
         private long _cachedTerrainAreaHash;
@@ -247,23 +297,42 @@ namespace AutoExile.WebServer
 
             try
             {
-                // WebSocket upgrade
+                // WebSocket upgrade — reject cross-site origins
                 if (req.IsWebSocketRequest && path == "/api/ws")
                 {
+                    if (!IsAllowedOrigin(req.Headers["Origin"], req.Url?.Host))
+                    {
+                        resp.StatusCode = 403;
+                        await WriteString(resp, "Forbidden origin");
+                        return;
+                    }
                     await HandleWebSocket(ctx, ct);
                     return;
                 }
 
-                // CORS headers
-                resp.Headers.Add("Access-Control-Allow-Origin", "*");
-                resp.Headers.Add("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-                resp.Headers.Add("Access-Control-Allow-Headers", "Content-Type");
-
-                if (method == "OPTIONS")
+                // Security: no wildcard CORS. Reject cross-origin non-GET requests and non-JSON POSTs.
+                if (method != "GET" && method != "HEAD")
                 {
-                    resp.StatusCode = 204;
-                    resp.Close();
-                    return;
+                    if (!IsAllowedOrigin(req.Headers["Origin"], req.Url?.Host))
+                    {
+                        resp.StatusCode = 403;
+                        await ServeJson(resp, new { error = "Доступ запрещён: чужой источник запроса (Origin)" });
+                        return;
+                    }
+
+                    if (method == "OPTIONS")
+                    {
+                        resp.StatusCode = 204;
+                        resp.Close();
+                        return;
+                    }
+
+                    if (method == "POST" && !IsJsonContentType(req.ContentType))
+                    {
+                        resp.StatusCode = 415;
+                        await ServeJson(resp, new { error = "Требуется заголовок Content-Type: application/json" });
+                        return;
+                    }
                 }
 
                 // Route dispatch
@@ -286,6 +355,9 @@ namespace AutoExile.WebServer
                     // Settings
                     case "/api/settings" when method == "GET":
                         await HandleGetSettings(resp);
+                        break;
+                    case "/api/settings/groups" when method == "GET":
+                        await HandleGetSettingsGroups(resp);
                         break;
                     case "/api/settings" when method == "POST":
                         await HandleSetSettings(req, resp);
@@ -325,9 +397,15 @@ namespace AutoExile.WebServer
                         await HandleSetAltarMod(req, resp);
                         break;
                     case "/api/loot/reset" when method == "POST":
-                        LootTracker?.ResetSession();
-                        await ServeJson(resp, new { ok = true });
+                    {
+                        var (ok, _) = await ExecuteOnTickAsync(resp, () =>
+                        {
+                            LootTracker?.ResetSession();
+                            return true;
+                        });
+                        if (ok) await ServeJson(resp, new { ok = true });
                         break;
+                    }
                     case "/api/lab/gems" when method == "GET":
                         await HandleLabGemValuation(resp);
                         break;
@@ -427,9 +505,14 @@ namespace AutoExile.WebServer
                 await ServeJson(resp, new { error = "Invalid name" });
                 return;
             }
-            var ok = ProfileManager.SwitchProfile(Settings, name);
-            if (!ok) { resp.StatusCode = 404; await ServeJson(resp, new { error = "Profile not found" }); return; }
-            await ServeJson(resp, new { ok = true, active = ProfileManager.ActiveProfileName });
+            var (dispatched, result) = await ExecuteOnTickAsync(resp, () =>
+            {
+                var switched = ProfileManager.SwitchProfile(Settings, name);
+                return (switched, ProfileManager.ActiveProfileName);
+            });
+            if (!dispatched) return;
+            if (!result.switched) { resp.StatusCode = 404; await ServeJson(resp, new { error = "Profile not found" }); return; }
+            await ServeJson(resp, new { ok = true, active = result.ActiveProfileName });
         }
 
         private async Task HandleProfileCreate(HttpListenerRequest req, HttpListenerResponse resp)
@@ -444,9 +527,14 @@ namespace AutoExile.WebServer
                 await ServeJson(resp, new { error = "Invalid name" });
                 return;
             }
-            var ok = ProfileManager.CreateProfile(Settings, name, switchTo);
-            if (!ok) { resp.StatusCode = 409; await ServeJson(resp, new { error = "Profile already exists or invalid name" }); return; }
-            await ServeJson(resp, new { ok = true, active = ProfileManager.ActiveProfileName });
+            var (dispatched, result) = await ExecuteOnTickAsync(resp, () =>
+            {
+                var created = ProfileManager.CreateProfile(Settings, name, switchTo);
+                return (created, ProfileManager.ActiveProfileName);
+            });
+            if (!dispatched) return;
+            if (!result.created) { resp.StatusCode = 409; await ServeJson(resp, new { error = "Profile already exists or invalid name" }); return; }
+            await ServeJson(resp, new { ok = true, active = result.ActiveProfileName });
         }
 
         private async Task HandleProfileRename(HttpListenerRequest req, HttpListenerResponse resp)
@@ -618,8 +706,23 @@ namespace AutoExile.WebServer
                 return;
             }
 
-            var flat = SettingsApi.SerializeFlat(Settings);
+            var (dispatched, flat) = await ExecuteOnTickAsync(resp, () => SettingsApi.SerializeFlat(Settings));
+            if (!dispatched) return;
             await ServeJson(resp, flat, pretty: true);
+        }
+
+        private async Task HandleGetSettingsGroups(HttpListenerResponse resp)
+        {
+            if (Settings == null)
+            {
+                resp.StatusCode = 503;
+                await ServeJson(resp, new { error = "Настройки временно недоступны" });
+                return;
+            }
+
+            var (dispatched, groups) = await ExecuteOnTickAsync(resp, () => SettingsApi.Serialize(Settings));
+            if (!dispatched) return;
+            await ServeJson(resp, groups!, pretty: true);
         }
 
         private async Task HandleSetSettings(HttpListenerRequest req, HttpListenerResponse resp)
@@ -627,32 +730,43 @@ namespace AutoExile.WebServer
             if (Settings == null)
             {
                 resp.StatusCode = 503;
-                await ServeJson(resp, new { error = "Settings not available" });
+                await ServeJson(resp, new { error = "Настройки временно недоступны" });
                 return;
             }
 
             var body = await ReadBody(req);
-            using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-
-            if (!root.TryGetProperty("key", out var keyEl) || !root.TryGetProperty("value", out var valueEl))
+            string key;
+            JsonElement clonedValue;
+            using (var doc = JsonDocument.Parse(body))
             {
-                resp.StatusCode = 400;
-                await ServeJson(resp, new { error = "Missing 'key' and/or 'value' fields" });
-                return;
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("key", out var keyEl) || !root.TryGetProperty("value", out var valueEl))
+                {
+                    resp.StatusCode = 400;
+                    await ServeJson(resp, new { error = "Отсутствуют поля 'key' и/или 'value'" });
+                    return;
+                }
+                key = keyEl.GetString()!;
+                clonedValue = valueEl.Clone();
             }
 
-            var (success, error) = SettingsApi.Apply(Settings, keyEl.GetString()!, valueEl);
-            if (success)
+            var (dispatched, result) = await ExecuteOnTickAsync(resp, () =>
             {
-                // Persist to our config file
-                ProfileManager?.SaveActive(Settings);
+                var applyResult = SettingsApi.Apply(Settings, key, clonedValue);
+                if (applyResult.Success)
+                    ProfileManager?.SaveActive(Settings);
+                return applyResult;
+            });
+            if (!dispatched) return;
+
+            if (result.Success)
+            {
                 await ServeJson(resp, new { ok = true });
             }
             else
             {
                 resp.StatusCode = 400;
-                await ServeJson(resp, new { error });
+                await ServeJson(resp, new { error = result.Error });
             }
         }
 
@@ -702,54 +816,58 @@ namespace AutoExile.WebServer
         {
             if (Settings == null) { resp.StatusCode = 503; await ServeJson(resp, new { error = "not ready" }); return; }
 
-            var overrides = Settings.Mechanics.Ultimatum.ModRanking.DangerOverrides;
-
-            // Build mod list from game files (authoritative), falling back to defaults + overrides
-            var modEntries = new Dictionary<string, string>(); // id → display name
-            try
+            var (dispatched, result) = await ExecuteOnTickAsync(resp, () =>
             {
-                var fileMods = ExileCore.PoEMemory.RemoteMemoryObject.pTheGame?.Files?.UltimatumModifiers?.EntriesList;
-                if (fileMods != null)
+                var overrides = Settings.Mechanics.Ultimatum.ModRanking.DangerOverrides;
+
+                // Build mod list from game files (authoritative), falling back to defaults + overrides
+                var modEntries = new Dictionary<string, string>(); // id → display name
+                try
                 {
-                    foreach (var m in fileMods)
+                    var fileMods = ExileCore.PoEMemory.RemoteMemoryObject.pTheGame?.Files?.UltimatumModifiers?.EntriesList;
+                    if (fileMods != null)
                     {
-                        if (string.IsNullOrEmpty(m.Id)) continue;
-                        // Skip internal mods: wave scaling, spawners, empty names with no defaults
-                        if (m.Id.StartsWith("UltimatumWave")) continue;
-                        if (m.Id == "EnableFaridunModifiers") continue;
-                        if (string.IsNullOrWhiteSpace(m.Name) && m.Id.EndsWith("Spawner")) continue;
-                        var display = string.IsNullOrWhiteSpace(m.Name) ? m.Id : m.Name;
-                        modEntries[m.Id] = display;
+                        foreach (var m in fileMods)
+                        {
+                            if (string.IsNullOrEmpty(m.Id)) continue;
+                            // Skip internal mods: wave scaling, spawners, empty names with no defaults
+                            if (m.Id.StartsWith("UltimatumWave")) continue;
+                            if (m.Id == "EnableFaridunModifiers") continue;
+                            if (string.IsNullOrWhiteSpace(m.Name) && m.Id.EndsWith("Spawner")) continue;
+                            var display = string.IsNullOrWhiteSpace(m.Name) ? m.Id : m.Name;
+                            modEntries[m.Id] = display;
+                        }
                     }
                 }
-            }
-            catch { }
+                catch { }
 
-            // Fallback if game files unavailable: use defaults + overrides
-            if (modEntries.Count == 0)
-            {
-                foreach (var k in Mechanics.UltimatumModDanger.Defaults.Keys)
-                    modEntries[k] = k;
-                foreach (var k in overrides.Keys)
-                    if (!modEntries.ContainsKey(k)) modEntries[k] = k;
-            }
-
-            var result = modEntries.OrderBy(kv => kv.Value).Select(kv =>
-            {
-                var id = kv.Key;
-                var defaultDanger = Mechanics.UltimatumModDanger.Defaults.TryGetValue(id, out var d) ? d : Mechanics.UltimatumModDanger.DefaultDanger;
-                var currentDanger = Mechanics.UltimatumModDanger.GetDanger(id, overrides);
-                var isOverridden = overrides.ContainsKey(id);
-
-                return new
+                // Fallback if game files unavailable: use defaults + overrides
+                if (modEntries.Count == 0)
                 {
-                    id,
-                    name = kv.Value,
-                    defaultDanger,
-                    currentDanger,
-                    isOverridden,
-                };
-            }).ToList();
+                    foreach (var k in Mechanics.UltimatumModDanger.Defaults.Keys)
+                        modEntries[k] = k;
+                    foreach (var k in overrides.Keys)
+                        if (!modEntries.ContainsKey(k)) modEntries[k] = k;
+                }
+
+                return modEntries.OrderBy(kv => kv.Value).Select(kv =>
+                {
+                    var id = kv.Key;
+                    var defaultDanger = Mechanics.UltimatumModDanger.Defaults.TryGetValue(id, out var d) ? d : Mechanics.UltimatumModDanger.DefaultDanger;
+                    var currentDanger = Mechanics.UltimatumModDanger.GetDanger(id, overrides);
+                    var isOverridden = overrides.ContainsKey(id);
+
+                    return new
+                    {
+                        id,
+                        name = kv.Value,
+                        defaultDanger,
+                        currentDanger,
+                        isOverridden,
+                    };
+                }).ToList();
+            });
+            if (!dispatched) return;
 
             await ServeJson(resp, result, pretty: true);
         }
@@ -759,28 +877,37 @@ namespace AutoExile.WebServer
             if (Settings == null) { resp.StatusCode = 503; await ServeJson(resp, new { error = "not ready" }); return; }
 
             var body = await ReadBody(req);
-            var doc = System.Text.Json.JsonDocument.Parse(body);
-            var root = doc.RootElement;
-
-            if (!root.TryGetProperty("id", out var idEl) || !root.TryGetProperty("danger", out var dangerEl))
+            string modId;
+            int danger;
+            using (var doc = System.Text.Json.JsonDocument.Parse(body))
             {
-                resp.StatusCode = 400;
-                await ServeJson(resp, new { error = "requires 'id' and 'danger'" });
-                return;
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("id", out var idEl) || !root.TryGetProperty("danger", out var dangerEl))
+                {
+                    resp.StatusCode = 400;
+                    await ServeJson(resp, new { error = "requires 'id' and 'danger'" });
+                    return;
+                }
+                modId = idEl.GetString() ?? "";
+                danger = dangerEl.GetInt32();
             }
 
-            var modId = idEl.GetString() ?? "";
-            var danger = dangerEl.GetInt32();
-            var overrides = Settings.Mechanics.Ultimatum.ModRanking.DangerOverrides;
+            var (dispatched, _) = await ExecuteOnTickAsync(resp, () =>
+            {
+                var overrides = Settings.Mechanics.Ultimatum.ModRanking.DangerOverrides;
 
-            // If setting back to default, remove the override
-            if (Mechanics.UltimatumModDanger.Defaults.TryGetValue(modId, out var def) && danger == def)
-                overrides.Remove(modId);
-            else
-                overrides[modId] = danger;
+                // If setting back to default, remove the override
+                if (Mechanics.UltimatumModDanger.Defaults.TryGetValue(modId, out var def) && danger == def)
+                    overrides.Remove(modId);
+                else
+                    overrides[modId] = danger;
 
-            // Persist
-            ProfileManager?.SaveActive(Settings);
+                // Persist
+                ProfileManager?.SaveActive(Settings);
+                return true;
+            });
+            if (!dispatched) return;
+
             await ServeJson(resp, new { ok = true, id = modId, danger });
         }
 
@@ -788,25 +915,29 @@ namespace AutoExile.WebServer
         {
             if (Settings == null) { resp.StatusCode = 503; await ServeJson(resp, new { error = "not ready" }); return; }
 
-            var userWeights = Settings.Mechanics.EldritchAltar.ModWeights;
-            var allMods = Mechanics.EldritchAltarHandler.AllKnownMods;
+            var (dispatched, result) = await ExecuteOnTickAsync(resp, () =>
+            {
+                var userWeights = Settings.Mechanics.EldritchAltar.ModWeights;
+                var allMods = Mechanics.EldritchAltarHandler.AllKnownMods;
 
-            var result = allMods
-                .OrderByDescending(kv => kv.Value.Weight) // positive first, then negative
-                .Select(kv =>
-                {
-                    var key = kv.Key;
-                    var defaultWeight = kv.Value.Weight;
-                    var currentWeight = userWeights.TryGetValue(key, out var uw) ? uw : defaultWeight;
-                    return new
+                return allMods
+                    .OrderByDescending(kv => kv.Value.Weight) // positive first, then negative
+                    .Select(kv =>
                     {
-                        id = key,
-                        name = kv.Value.Display,
-                        defaultWeight,
-                        currentWeight,
-                        isOverridden = userWeights.ContainsKey(key),
-                    };
-                }).ToList();
+                        var key = kv.Key;
+                        var defaultWeight = kv.Value.Weight;
+                        var currentWeight = userWeights.TryGetValue(key, out var uw) ? uw : defaultWeight;
+                        return new
+                        {
+                            id = key,
+                            name = kv.Value.Display,
+                            defaultWeight,
+                            currentWeight,
+                            isOverridden = userWeights.ContainsKey(key),
+                        };
+                    }).ToList();
+            });
+            if (!dispatched) return;
 
             await ServeJson(resp, result, pretty: true);
         }
@@ -816,27 +947,36 @@ namespace AutoExile.WebServer
             if (Settings == null) { resp.StatusCode = 503; await ServeJson(resp, new { error = "not ready" }); return; }
 
             var body = await ReadBody(req);
-            var doc = System.Text.Json.JsonDocument.Parse(body);
-            var root = doc.RootElement;
-
-            if (!root.TryGetProperty("id", out var idEl) || !root.TryGetProperty("weight", out var weightEl))
+            string modId;
+            int weight;
+            using (var doc = System.Text.Json.JsonDocument.Parse(body))
             {
-                resp.StatusCode = 400;
-                await ServeJson(resp, new { error = "requires 'id' and 'weight'" });
-                return;
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("id", out var idEl) || !root.TryGetProperty("weight", out var weightEl))
+                {
+                    resp.StatusCode = 400;
+                    await ServeJson(resp, new { error = "requires 'id' and 'weight'" });
+                    return;
+                }
+                modId = idEl.GetString() ?? "";
+                weight = weightEl.GetInt32();
             }
 
-            var modId = idEl.GetString() ?? "";
-            var weight = weightEl.GetInt32();
-            var userWeights = Settings.Mechanics.EldritchAltar.ModWeights;
+            var (dispatched, _) = await ExecuteOnTickAsync(resp, () =>
+            {
+                var userWeights = Settings.Mechanics.EldritchAltar.ModWeights;
 
-            // If setting back to default, remove the override
-            if (Mechanics.EldritchAltarHandler.AllKnownMods.TryGetValue(modId, out var known) && weight == known.Weight)
-                userWeights.Remove(modId);
-            else
-                userWeights[modId] = weight;
+                // If setting back to default, remove the override
+                if (Mechanics.EldritchAltarHandler.AllKnownMods.TryGetValue(modId, out var known) && weight == known.Weight)
+                    userWeights.Remove(modId);
+                else
+                    userWeights[modId] = weight;
 
-            ProfileManager?.SaveActive(Settings);
+                ProfileManager?.SaveActive(Settings);
+                return true;
+            });
+            if (!dispatched) return;
+
             await ServeJson(resp, new { ok = true, id = modId, weight });
         }
 
@@ -966,8 +1106,11 @@ namespace AutoExile.WebServer
         private async Task HandleCapturePosition(HttpListenerRequest req, HttpListenerResponse resp)
         {
             var body = await ReadBody(req);
-            var doc = JsonDocument.Parse(body);
-            var settingKey = doc.RootElement.GetProperty("setting").GetString() ?? "";
+            string settingKey;
+            using (var doc = JsonDocument.Parse(body))
+            {
+                settingKey = doc.RootElement.GetProperty("setting").GetString() ?? "";
+            }
 
             if (Settings == null)
             {
@@ -986,12 +1129,22 @@ namespace AutoExile.WebServer
 
             var posStr = $"{status.PlayerGridX:F0},{status.PlayerGridY:F0}";
 
-            // Find the TextNode by setting key path and set its value
-            var node = SettingsApi.FindNode(Settings, settingKey);
-            if (node is TextNode textNode)
+            var (dispatched, found) = await ExecuteOnTickAsync(resp, () =>
             {
-                textNode.Value = posStr;
-                ProfileManager?.SaveActive(Settings);
+                // Find the TextNode by setting key path and set its value
+                var node = SettingsApi.FindNode(Settings, settingKey);
+                if (node is TextNode textNode)
+                {
+                    textNode.Value = posStr;
+                    ProfileManager?.SaveActive(Settings);
+                    return true;
+                }
+                return false;
+            });
+            if (!dispatched) return;
+
+            if (found)
+            {
                 await ServeJson(resp, new { ok = true, position = posStr });
             }
             else
@@ -1009,7 +1162,12 @@ namespace AutoExile.WebServer
                 await ServeJson(resp, new { error = "Runtime tracker not available" });
                 return;
             }
-            Runtime.Reset();
+            var (dispatched, _) = await ExecuteOnTickAsync(resp, () =>
+            {
+                Runtime.Reset();
+                return true;
+            });
+            if (!dispatched) return;
             await ServeJson(resp, new { ok = true });
         }
 

@@ -12,23 +12,26 @@ namespace AutoExile.Modes.Shared
         private long _pendingEntityId;
         private string _pendingItemName = "";
         private double _pendingValue;
+        private bool _pendingAlwaysBacktrack;
         private int _pickupCount;
 
         public bool HasPending => _pendingEntityId != 0;
         public long PendingEntityId => _pendingEntityId;
         public string PendingItemName => _pendingItemName;
         public double PendingChaosValue => _pendingValue;
+        public bool PendingAlwaysBacktrack => _pendingAlwaysBacktrack;
         public int PickupCount => _pickupCount;
 
 
         /// <summary>
         /// Called after starting a pickup via InteractionSystem.
         /// </summary>
-        public void SetPending(long entityId, string itemName, double chaosValue)
+        public void SetPending(long entityId, string itemName, double chaosValue, bool alwaysBacktrack = false)
         {
             _pendingEntityId = entityId;
             _pendingItemName = itemName;
             _pendingValue = chaosValue;
+            _pendingAlwaysBacktrack = alwaysBacktrack;
         }
 
         /// <summary>
@@ -60,6 +63,7 @@ namespace AutoExile.Modes.Shared
                 _pendingEntityId = 0;
                 _pendingItemName = "";
                 _pendingValue = 0;
+                _pendingAlwaysBacktrack = false;
             }
         }
 
@@ -71,6 +75,7 @@ namespace AutoExile.Modes.Shared
             _pendingEntityId = 0;
             _pendingItemName = "";
             _pendingValue = 0;
+            _pendingAlwaysBacktrack = false;
             _pickupCount = 0;
         }
 

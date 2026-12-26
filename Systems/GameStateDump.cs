@@ -645,7 +645,7 @@ namespace AutoExile.Systems
 
                 if (snapshot.Combat != null)
                 {
-                    data["combat"] = new Dictionary<string, object>
+                    data["combat"] = new Dictionary<string, object?>
                     {
                         ["inCombat"] = snapshot.Combat.InCombat,
                         ["nearbyMonsterCount"] = snapshot.Combat.NearbyMonsterCount,

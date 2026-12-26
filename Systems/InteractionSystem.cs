@@ -16,12 +16,12 @@ namespace AutoExile.Systems
     /// </summary>
     public class InteractionSystem
     {
-        // Minimum time between any interaction clicks
-        private const int ClickCooldownMs = 300;
+        // Minimum time between any interaction clicks (snappy loot chaining)
+        private const int ClickCooldownMs = 45;
         // After clicking a world entity, gate ALL bot actions for this long.
         // Gives transitions/waypoints/doors time to open UI or load screens
         // before anything else fires. Prevents rapid re-click toggling.
-        private const int EntityClickGateMs = 700;
+        private const int EntityClickGateMs = 550;
         private DateTime _lastClickTime = DateTime.MinValue;
 
         // Track current interaction
@@ -31,6 +31,11 @@ namespace AutoExile.Systems
         private int _clickAttempts;
         private float _goldBestDist = float.MaxValue;
         private DateTime _goldProgressAt = DateTime.MinValue;
+        private float _navBestDist = float.MaxValue;
+        private DateTime _navProgressAt = DateTime.MinValue;
+        private bool _navIssuedForTarget;
+        private int _uiNudgeAttempts;
+        private DateTime _uiNudgeUntil = DateTime.MinValue;
         /// <summary>Max click retry attempts. Synced from settings.</summary>
         public int MaxClickAttempts { get; set; } = 5;
         /// <summary>
@@ -41,8 +46,8 @@ namespace AutoExile.Systems
         /// <summary>Extra seconds added to all server-response timeouts. Synced from settings.</summary>
         public float ExtraLatencySec { get; set; }
         private const float TimeoutDirect = 6f; // seconds — short timeout for range clicks
-        private const float TimeoutClickBuffer = 7f; // seconds added on top of travel estimate (FPS-drop resilient)
-        private const float MinTimeoutNavigate = 12f; // minimum navigate timeout
+        private const float TimeoutClickBuffer = 9f; // seconds added on top of travel estimate (wall detour & FPS-drop resilient)
+        private const float MinTimeoutNavigate = 18f; // minimum navigate timeout
         private const float MaxTimeoutNavigate = 60f; // hard cap
         private const float EstGridUnitsPerSecond = 25f; // conservative walk speed estimate
 
@@ -51,6 +56,8 @@ namespace AutoExile.Systems
 
         // State
         public bool IsBusy => _currentTarget != null;
+        public int ClickAttempts => _clickAttempts;
+        public DateTime LastClickTime => _lastClickTime;
         public string Status { get; private set; } = "";
 
         /// <summary>
@@ -70,19 +77,30 @@ namespace AutoExile.Systems
             if (_currentTarget != null)
                 return false;
 
+            // Strongboxes: walk right up to 12g BEFORE clicking (rock fallback still applies if obstructed)
+            // so the click triggers immediately and pre-stutter Q escape fires 45ms later BEFORE PoE freezes!
+            float entityInteractRange = entity.Type == EntityType.Chest
+                ? 12f
+                : Math.Max(InteractRadius, 30f);
+
             _currentTarget = new InteractionTarget
             {
                 EntityId = entity.Id,
                 TargetType = InteractionTargetType.WorldEntity,
                 InitialState = CaptureEntityState(entity),
                 RequireProximity = requireProximity,
-                InteractRange = InteractRadius,
+                InteractRange = entityInteractRange,
                 Nav = nav,
                 Phase = requireProximity ? InteractionPhase.Navigating : InteractionPhase.Clicking,
                 EntityGridPos = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y),
             };
             _clickAttempts = 0;
             _navStoppedAt = DateTime.MinValue;
+            _navBestDist = entity.DistancePlayer;
+            _navProgressAt = DateTime.Now;
+            _navIssuedForTarget = false;
+            _uiNudgeAttempts = 0;
+            _uiNudgeUntil = DateTime.MinValue;
             _interactionStartTime = DateTime.Now;
             _currentTimeout = ComputeTimeout(requireProximity, entity.DistancePlayer);
             Status = $"Interacting: {entity.RenderName ?? entity.Path}";
@@ -104,7 +122,7 @@ namespace AutoExile.Systems
                 EntityId = itemEntity.Id,
                 TargetType = InteractionTargetType.GroundItem,
                 RequireProximity = requireProximity,
-                InteractRange = InteractRadius,
+                InteractRange = Math.Max(InteractRadius, 30f),
                 Nav = nav,
                 Phase = requireProximity ? InteractionPhase.Navigating : InteractionPhase.Clicking,
                 EntityGridPos = new Vector2(itemEntity.GridPosNum.X, itemEntity.GridPosNum.Y),
@@ -112,6 +130,11 @@ namespace AutoExile.Systems
             _clickAttempts = 0;
             _navStoppedAt = DateTime.MinValue;
             _labelMissingAt = DateTime.MinValue;
+            _navBestDist = itemEntity.DistancePlayer;
+            _navProgressAt = DateTime.Now;
+            _navIssuedForTarget = false;
+            _uiNudgeAttempts = 0;
+            _uiNudgeUntil = DateTime.MinValue;
             _interactionStartTime = DateTime.Now;
             _currentTimeout = ComputeTimeout(requireProximity, itemEntity.DistancePlayer);
             Status = $"Picking up item (id={itemEntity.Id})";
@@ -145,6 +168,7 @@ namespace AutoExile.Systems
             _interactionStartTime = DateTime.Now;
             _goldBestDist = dist;
             _goldProgressAt = DateTime.Now;
+            _navIssuedForTarget = false;
             _currentTimeout = Math.Clamp(dist / 24f + 2.2f, 4.0f, 6.5f);
             Status = "Collecting gold";
             return true;
@@ -161,6 +185,9 @@ namespace AutoExile.Systems
             _labelMissingAt = DateTime.MinValue;
             _goldBestDist = float.MaxValue;
             _goldProgressAt = DateTime.MinValue;
+            _navBestDist = float.MaxValue;
+            _navProgressAt = DateTime.MinValue;
+            _navIssuedForTarget = false;
             BotInput.Cancel();
             Status = "";
         }
@@ -168,7 +195,7 @@ namespace AutoExile.Systems
         /// <summary>
         /// Process the current interaction. Call every tick.
         /// </summary>
-        public InteractionResult Tick(GameController gc)
+        public InteractionResult Tick(GameController gc, bool combatPaused = false)
         {
             if (_currentTarget == null)
                 return InteractionResult.None;
@@ -176,10 +203,13 @@ namespace AutoExile.Systems
             if (_currentTarget.TargetType == InteractionTargetType.GoldWalkOver)
                 return TickGoldWalkOver(gc);
 
-            if ((DateTime.Now - _interactionStartTime).TotalSeconds > _currentTimeout)
+            double effectiveTimeout = _currentTarget.TargetType == InteractionTargetType.GroundItem
+                ? Math.Min(_currentTimeout, 12.0)
+                : _currentTimeout;
+            if ((DateTime.Now - _interactionStartTime).TotalSeconds > effectiveTimeout)
             {
-                Status = $"Interaction timed out ({_currentTimeout:F0}s)";
-                LastFailReason = $"timeout ({_currentTimeout:F0}s, {_clickAttempts} clicks)";
+                Status = $"Interaction timed out ({effectiveTimeout:F0}s)";
+                LastFailReason = $"timeout ({effectiveTimeout:F0}s, {_clickAttempts} clicks)";
                 Cancel(gc);
                 return InteractionResult.Failed;
             }
@@ -191,7 +221,7 @@ namespace AutoExile.Systems
 
             return _currentTarget.Phase switch
             {
-                InteractionPhase.Navigating => TickNavigating(gc),
+                InteractionPhase.Navigating => TickNavigating(gc, combatPaused),
                 InteractionPhase.Clicking => _currentTarget.TargetType == InteractionTargetType.GroundItem
                     ? TickGroundItem(gc)
                     : TickWorldEntity(gc),
@@ -274,7 +304,11 @@ namespace AutoExile.Systems
 
             if (target.Nav != null)
             {
-                if (!target.Nav.IsNavigating)
+                var navDest = target.Nav.Destination ?? Vector2.Zero;
+                bool needFreshGoldPath = !_navIssuedForTarget ||
+                                         !target.Nav.IsNavigating ||
+                                         Vector2.Distance(navDest, target.EntityGridPos) > 6f;
+                if (needFreshGoldPath)
                 {
                     if (!target.Nav.NavigateTo(gc, target.EntityGridPos))
                     {
@@ -283,6 +317,7 @@ namespace AutoExile.Systems
                         _currentTarget = null;
                         return InteractionResult.Failed;
                     }
+                    _navIssuedForTarget = true;
                 }
                 // NavigationSystem.Tick() is driven once per frame by BotCore — do not double-tick here.
                 Status = $"Walking to gold ({dist:F0}g)";
@@ -296,7 +331,7 @@ namespace AutoExile.Systems
 
         // --- Navigation phase ---
 
-        private InteractionResult TickNavigating(GameController gc)
+        private InteractionResult TickNavigating(GameController gc, bool combatPaused = false)
         {
             var target = _currentTarget!;
             var playerGridPos = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
@@ -308,8 +343,13 @@ namespace AutoExile.Systems
 
             var dist = Vector2.Distance(playerGridPos, target.EntityGridPos);
 
-            // Close enough — switch to clicking
-            if (dist <= target.InteractRange)
+            // Close enough — switch to clicking.
+            // Also switch to Clicking if Navigation already finished its path as close as terrain allows
+            // (e.g. Shrine/item next to a rock where FinalWaypointGrid=14g + rock offset leaves dist=28-40g):
+            // PoE walks the final steps automatically on click, avoiding false "nav stuck / unreachable"!
+            bool navArrivedNear = _navIssuedForTarget && target.Nav != null && !target.Nav.IsNavigating &&
+                                  dist <= target.InteractRange + 14f;
+            if (dist <= target.InteractRange || navArrivedNear)
             {
                 target.Nav?.Stop(gc);
                 target.Phase = InteractionPhase.Clicking;
@@ -317,31 +357,88 @@ namespace AutoExile.Systems
                 return InteractionResult.InProgress;
             }
 
-            // Entity gone while navigating — could mean picked up, or just out of entity range
-            // (ground item labels are visible beyond the ~180 grid network bubble).
-            // Only count as Succeeded if we already clicked (entity vanished after click).
-            // Otherwise fail so the item gets blacklisted and we don't loop forever.
-            if (entity == null && target.TargetType == InteractionTargetType.GroundItem)
+            // Fast stuck/no-progress detection so unreachable items never stall until the 30-60s cap.
+            // Pause no-progress timer while the character is actively shooting/kiting a pack (e.g. Shrine guards)
+            // or yielding mouse to the user — otherwise Ranged builds falsely abort Shrines in 3.5s while clearing!
+            bool pausedByCombatOrInput = combatPaused || BotInput.HasHeldKeys || BotInput.IsUserMouseYielding;
+            bool worldActivelyDetouring = target.TargetType == InteractionTargetType.WorldEntity &&
+                                          target.Nav != null && target.Nav.IsNavigating && target.Nav.StuckRecoveries == 0;
+            double noProgressLimitSec = target.TargetType == InteractionTargetType.WorldEntity
+                ? (worldActivelyDetouring ? 8.5 : 6.5)
+                : 4.0;
+            int stuckLimit = target.TargetType == InteractionTargetType.WorldEntity ? 4 : 3;
+            double minStuckElapsedSec = target.TargetType == InteractionTargetType.WorldEntity ? 4.5 : 3.0;
+            if (pausedByCombatOrInput)
+            {
+                _navProgressAt = DateTime.Now;
+            }
+            else if (dist < _navBestDist - 2.5f)
+            {
+                _navBestDist = dist;
+                _navProgressAt = DateTime.Now;
+            }
+            else if (dist > target.InteractRange + 3f &&
+                ((target.Nav != null && target.Nav.IsNavigating && target.Nav.StuckRecoveries >= stuckLimit &&
+                  (DateTime.Now - _interactionStartTime).TotalSeconds >= minStuckElapsedSec) ||
+                 (_navProgressAt != DateTime.MinValue && (DateTime.Now - _navProgressAt).TotalSeconds >= noProgressLimitSec)))
             {
                 target.Nav?.Stop(gc);
-                if (_clickAttempts > 0)
-                {
-                    Status = "Item gone after click — collected";
-                    _currentTarget = null;
-                    return InteractionResult.Succeeded;
-                }
-                Status = "Item not in entity list — skipping";
-                LastFailReason = "entity gone before click";
+                LastFailReason = "nav stuck / unreachable";
+                Status = $"Target unreachable ({dist:F0}g, no progress)";
                 _currentTarget = null;
                 return InteractionResult.Failed;
             }
 
-            // Start or update navigation
+            // Entity gone while navigating — could mean picked up, or transiently unloaded from
+            // OnlyValidEntities while still > 45g away or during an FPS stutter.
+            // We ALREADY know target.EntityGridPos: if we are still far (> 45g) OR the visible ground
+            // label still exists, keep walking to target.EntityGridPos so the WorldItem reloads into
+            // OnlyValidEntities instead of falsely failing with "entity gone before click" (120s ban)!
+            if (entity == null && target.TargetType == InteractionTargetType.GroundItem)
+            {
+                if (_clickAttempts > 0)
+                {
+                    target.Nav?.Stop(gc);
+                    Status = "Item gone after click — collected";
+                    _currentTarget = null;
+                    return InteractionResult.Succeeded;
+                }
+
+                var (labelStillVisible, _) = FindGroundItemLabel(gc, target.EntityId);
+                if (!labelStillVisible && dist <= 45f)
+                {
+                    if (_labelMissingAt == DateTime.MinValue)
+                        _labelMissingAt = DateTime.Now;
+                    if ((DateTime.Now - _labelMissingAt).TotalMilliseconds >= 450)
+                    {
+                        target.Nav?.Stop(gc);
+                        Status = "Item not in entity list — skipping";
+                        LastFailReason = "entity gone before click";
+                        _currentTarget = null;
+                        return InteractionResult.Failed;
+                    }
+                }
+                else
+                {
+                    _labelMissingAt = DateTime.MinValue;
+                }
+            }
+            else
+            {
+                _labelMissingAt = DateTime.MinValue;
+            }
+
+            // Start or update navigation — ALWAYS issue fresh path for this target on first tick
+            // or if the active nav destination differs from the target by > 6g (prevents walking
+            // past a Shrine/Chest/Item along an old explore path that happened to be within 50g!).
             if (target.Nav != null)
             {
-                if (!target.Nav.IsNavigating)
+                var navDest = target.Nav.Destination ?? Vector2.Zero;
+                bool needFreshPath = !_navIssuedForTarget ||
+                                     !target.Nav.IsNavigating ||
+                                     Vector2.Distance(navDest, target.EntityGridPos) > 6f;
+                if (needFreshPath)
                 {
-                    // Not navigating yet, or arrived but not close enough — start path
                     var success = target.Nav.NavigateTo(gc, target.EntityGridPos);
                     if (!success)
                     {
@@ -350,16 +447,11 @@ namespace AutoExile.Systems
                         _currentTarget = null;
                         return InteractionResult.Failed;
                     }
+                    _navIssuedForTarget = true;
                     Status = $"Navigating to target (dist: {dist:F0})";
                 }
                 else
                 {
-                    // Check if destination is stale (entity moved significantly)
-                    var navDest = target.Nav.Destination ?? Vector2.Zero;
-                    if (Vector2.Distance(navDest, target.EntityGridPos) > target.InteractRange * 2)
-                    {
-                        target.Nav.NavigateTo(gc, target.EntityGridPos);
-                    }
                     Status = $"Navigating (dist: {dist:F0})";
                 }
             }
@@ -381,7 +473,7 @@ namespace AutoExile.Systems
         // inertia and needs a few frames to fully stop, otherwise label positions shift mid-click.
         private DateTime _navStoppedAt = DateTime.MinValue;
         private DateTime _labelMissingAt = DateTime.MinValue;
-        private const int NavSettleMs = 140;
+        private const int NavSettleMs = 15;
 
         private InteractionResult TickGroundItem(GameController gc)
         {
@@ -425,7 +517,7 @@ namespace AutoExile.Systems
                     _labelMissingAt = DateTime.Now;
 
                 var missingMs = (DateTime.Now - _labelMissingAt).TotalMilliseconds;
-                if (missingMs > 1500)
+                if (missingMs > 700)
                 {
                     _labelMissingAt = DateTime.MinValue;
                     Status = "Label vanished while item still on ground";
@@ -440,13 +532,15 @@ namespace AutoExile.Systems
 
             _labelMissingAt = DateTime.MinValue;
 
-            if (labelDesc.Label == null || !labelDesc.Label.IsVisible)
+            if (labelDesc?.Label == null || !labelDesc.Label.IsVisible)
             {
-                // Label found but not visible — might need to get closer
-                if (target.RequireProximity && target.Nav != null)
+                // Label found but not visible — shrink approach radius or fail after retries to prevent Navigating <-> Clicking ping-pong
+                if (target.RequireProximity && target.Nav != null && _clickAttempts < MaxClickAttempts)
                 {
+                    _clickAttempts++;
+                    target.InteractRange = Math.Max(8f, target.InteractRange - 6f);
                     target.Phase = InteractionPhase.Navigating;
-                    Status = "Label not visible — moving closer";
+                    Status = $"Label not visible — moving closer (r={target.InteractRange:F0})";
                     return InteractionResult.InProgress;
                 }
                 Status = "Item label not visible";
@@ -466,8 +560,40 @@ namespace AutoExile.Systems
             var labelRect = labelDesc.ClientRect;
             var clickCenter = new Vector2(labelRect.X + labelRect.Width / 2, labelRect.Y + labelRect.Height / 2);
 
+            if (_uiNudgeUntil > DateTime.Now)
+            {
+                Status = "Shifting camera for UI-blocked label...";
+                return InteractionResult.InProgress;
+            }
+
             if (IsBlockedByUI(gc, clickCenter))
             {
+                // Instead of immediately dropping valuable loot (e.g. Legion Thread / Lacquered Helmet) when its label
+                // sits under the minimap or HUD bar, take up to 3 isometric camera-shift steps first!
+                if (_uiNudgeAttempts < 3 && target.Nav != null && gc.Player != null)
+                {
+                    _uiNudgeAttempts++;
+                    var winRect = gc.Window.GetWindowRectangle();
+                    var screenCenter = new Vector2(winRect.Width * 0.5f, winRect.Height * 0.5f);
+                    // Convert screen direction to PoE isometric grid direction (+sx -> +gx,-gy; +sy -> -gx,-gy)
+                    var dirScreen = clickCenter - screenCenter;
+                    if (dirScreen.LengthSquared() < 1f) dirScreen = new Vector2(1f, 0f);
+                    dirScreen = Vector2.Normalize(dirScreen);
+                    if (_uiNudgeAttempts == 2)
+                        dirScreen = new Vector2(-dirScreen.Y, dirScreen.X);
+                    else if (_uiNudgeAttempts == 3)
+                        dirScreen = new Vector2(dirScreen.Y, -dirScreen.X);
+                    var isoGridDir = new Vector2(dirScreen.X - dirScreen.Y, -dirScreen.X - dirScreen.Y);
+                    if (isoGridDir.LengthSquared() > 0.001f)
+                        isoGridDir = Vector2.Normalize(isoGridDir);
+                    var pGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+                    var nudgeGrid = pGrid + isoGridDir * 32f;
+                    target.Nav.MoveToward(gc, nudgeGrid);
+                    _uiNudgeUntil = DateTime.Now.AddMilliseconds(520);
+                    Status = $"Label blocked by UI — nudging camera ({_uiNudgeAttempts}/3)";
+                    return InteractionResult.InProgress;
+                }
+
                 Status = "Label blocked by UI";
                 LastFailReason = "blocked by UI";
                 _currentTarget = null;
@@ -484,11 +610,11 @@ namespace AutoExile.Systems
                 return InteractionResult.Succeeded;
             }
 
-            // Check if the loot item is near a portal/exit — clicking could activate
-            // the portal instead of picking up the item (PoE prioritizes world entities over labels).
-            if (IsNearPortal(worldEntity))
+            // Check if the loot item is near a portal/exit or overlaps a Labyrinth Trial banner —
+            // clicking could activate the portal/Trial instead of picking up the item (PoE prioritizes portals).
+            if (IsNearPortal(worldEntity) || OverlapsTrialBanner(gc, labelRect))
             {
-                Status = "Item near portal — skipping";
+                Status = "Item near portal/Trial — skipping";
                 LastFailReason = "near portal";
                 _currentTarget = null;
                 return InteractionResult.Failed;
@@ -498,15 +624,48 @@ namespace AutoExile.Systems
             // During cursor interpolation + settle (~100-150ms), the player character
             // continues sliding from movement momentum, shifting all screen-space positions.
             // The callback provides fresh coordinates for a final cursor snap before click.
+            //
+            // If 2+ hover-verified attempts failed (e.g. stacked ground labels sitting directly over an
+            // Augury Cauldron's 3D hitbox), first take 1 short sidestep to shift the isometric camera
+            // angle, and on the final attempts allow dead-center label fallback click (safe because
+            // IsBlockedByUI and IsNearPortal already passed above).
+            if (_clickAttempts == 2 && !BotInput.LastClickWasVerified && _uiNudgeAttempts == 0 &&
+                target.Nav != null && gc.Player != null)
+            {
+                _uiNudgeAttempts++;
+                var pGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+                var toItem = target.EntityGridPos - pGrid;
+                var dir = toItem.LengthSquared() > 1f ? Vector2.Normalize(toItem) : new Vector2(1f, 0f);
+                var perp = new Vector2(-dir.Y, dir.X);
+                target.Nav.MoveToward(gc, pGrid + perp * 10f);
+                _uiNudgeUntil = DateTime.Now.AddMilliseconds(280);
+                Status = "Shifting camera for overlapped ground label...";
+                return InteractionResult.InProgress;
+            }
+
             var entityId = target.EntityId;
             Func<SharpDX.RectangleF?> rectProvider = () =>
             {
                 var (f, desc) = FindGroundItemLabel(gc, entityId);
                 return f && desc?.Label?.IsVisible == true ? desc?.ClientRect : null;
             };
-            var sent = BotInput.ClickLabelVerified(gc, labelRect, worldEntity, rectProvider);
+            bool noLabelOverlap = FindOverlappingLabel(gc, entityId, labelRect) == null;
+            bool allowFallbackClick = noLabelOverlap || _clickAttempts >= 1;
+            var sent = BotInput.ClickLabelVerified(gc, labelRect, worldEntity, rectProvider,
+                fallbackClickIfUnverified: allowFallbackClick);
             if (!sent)
             {
+                // If CanAct is true, ClickLabelVerified returned false because the label rect is
+                // off-screen (!IsRectOnScreen). Move closer so the label slides onto screen instead
+                // of stalling in "Gate blocked" until timeout!
+                if (BotInput.CanAct && target.RequireProximity && target.Nav != null && _clickAttempts < MaxClickAttempts)
+                {
+                    _clickAttempts++;
+                    target.InteractRange = Math.Max(8f, target.InteractRange - 6f);
+                    target.Phase = InteractionPhase.Navigating;
+                    Status = $"Label off-screen — moving closer (r={target.InteractRange:F0})";
+                    return InteractionResult.InProgress;
+                }
                 Status = "Gate blocked";
                 return InteractionResult.InProgress;
             }
@@ -522,20 +681,14 @@ namespace AutoExile.Systems
         {
             var target = _currentTarget!;
 
-            // Stop navigation and let camera slide inertia settle briefly before clicking portals/doors/altars
+            // Stop navigation and let camera slide inertia settle briefly before clicking portals/doors/altars.
+            // Shrines & Strongboxes use a snappy 15ms settle for click-on-the-run responsiveness.
             if (target.Nav != null && target.Nav.IsNavigating)
             {
                 target.Nav.Stop(gc);
                 if (_navStoppedAt == DateTime.MinValue)
                     _navStoppedAt = DateTime.Now;
             }
-            if (_navStoppedAt != DateTime.MinValue &&
-                (DateTime.Now - _navStoppedAt).TotalMilliseconds < 90)
-            {
-                Status = "Settling before clicking entity...";
-                return InteractionResult.InProgress;
-            }
-
             var entity = FindEntity(gc, target.EntityId);
             if (entity == null)
             {
@@ -543,9 +696,19 @@ namespace AutoExile.Systems
                 _currentTarget = null;
                 return InteractionResult.Succeeded;
             }
+            int settleMs = (entity.Type == EntityType.Shrine || entity.Type == EntityType.Chest) ? 15 : 40;
+            if (_navStoppedAt != DateTime.MinValue &&
+                (DateTime.Now - _navStoppedAt).TotalMilliseconds < settleMs)
+            {
+                Status = "Settling before clicking entity...";
+                return InteractionResult.InProgress;
+            }
 
             if (HasEntityStateChanged(entity, target.InitialState))
             {
+                // Release post-click gate immediately when a Chest/Strongbox opens/locks so post-open escape fires with 0ms delay!
+                if (entity.Type == EntityType.Chest && BotInput.NextActionAt > DateTime.Now)
+                    BotInput.NextActionAt = DateTime.Now;
                 Status = "Interaction succeeded";
                 _currentTarget = null;
                 return InteractionResult.Succeeded;
@@ -558,25 +721,32 @@ namespace AutoExile.Systems
                 return InteractionResult.Failed;
             }
 
-            // For portals and AreaTransitions (Stairs, Boss Arena doors), the 3D mesh is often
-            // recessed behind walls/pillars while the floating nameplate label is cleanly clickable.
-            // Alternate clicking the visible nameplate label (dead-center) and the 3D world entity!
-            bool isTransitionOrPortal =
+            // For portals, AreaTransitions (Stairs, Boss Arena doors), Shrines, and Strongboxes,
+            // the 3D mesh is often recessed behind pillars/monsters while the floating nameplate
+            // label is cleanly clickable. Alternate clicking the visible nameplate label and 3D entity!
+            bool preferLabelClick =
                 entity.Type == EntityType.AreaTransition ||
                 entity.Type == EntityType.TownPortal ||
+                entity.Type == EntityType.Shrine ||
+                entity.Type == EntityType.Chest ||
                 (entity.Path?.Contains("AreaTransition", StringComparison.OrdinalIgnoreCase) == true) ||
                 (entity.Path?.Contains("Portal", StringComparison.OrdinalIgnoreCase) == true);
 
             bool sent = false;
-            if (isTransitionOrPortal && _clickAttempts % 2 == 0)
+            bool tryLabelNow = preferLabelClick &&
+                ((entity.Type == EntityType.Shrine || entity.Type == EntityType.Chest)
+                    ? _clickAttempts < 2 || _clickAttempts % 2 == 0
+                    : _clickAttempts % 2 == 0);
+            if (tryLabelNow)
             {
                 var labelRect = FindWorldEntityLabelRect(gc, entity.Id);
                 if (labelRect.HasValue)
                 {
                     var targetEntityId = entity.Id;
                     Func<SharpDX.RectangleF?> rectProvider = () => FindWorldEntityLabelRect(gc, targetEntityId);
+                    int hoverBudget = entity.Type == EntityType.Shrine ? 1 : 0;
                     sent = BotInput.ClickLabelVerified(gc, labelRect.Value, entity, rectProvider,
-                        fallbackClickIfUnverified: true);
+                        fallbackClickIfUnverified: true, maxHoverAttempts: hoverBudget);
                 }
             }
             if (!sent)
@@ -607,9 +777,12 @@ namespace AutoExile.Systems
             Status = $"Clicking entity (attempt {_clickAttempts})";
 
             // Gate the entire bot after clicking a world entity.
-            // Transitions (waypoints, doors, portals) need time for UI/loading screens
-            // to appear. Without this, rapid re-clicks toggle UI open/closed.
-            var gateUntil = DateTime.Now.AddMilliseconds(EntityClickGateMs);
+            // Transitions (waypoints, doors, portals) need 550ms for UI/loading screens to appear.
+            // Strongboxes (60ms) need near-zero lock so instant Q-retreat fires BEFORE Ice Nova / Corpse Detonate!
+            int gateMs = entity.Type == EntityType.Chest ? 45
+                       : entity.Type == EntityType.Shrine ? 60
+                       : EntityClickGateMs;
+            var gateUntil = DateTime.Now.AddMilliseconds(gateMs);
             if (gateUntil > BotInput.NextActionAt)
                 BotInput.NextActionAt = gateUntil;
 
@@ -628,7 +801,9 @@ namespace AutoExile.Systems
                         lbl.ItemOnGround.Id == entityId &&
                         lbl.Label?.IsVisible == true)
                     {
-                        var r = lbl.Label.GetClientRectCache;
+                        var r = lbl.Label.GetClientRect();
+                        if (r.Width <= 8f || r.Height <= 8f)
+                            r = lbl.Label.GetClientRectCache;
                         if (r.Width > 8f && r.Height > 8f)
                             return r;
                     }
@@ -738,18 +913,70 @@ namespace AutoExile.Systems
         public List<Vector2> DangerZones { get; } = new(4);
 
         /// <summary>
+        /// Global map-farming blacklist for Labyrinth Ascendancy Trials (portals &amp; plaques)
+        /// so the bot NEVER clicks, approaches, or accidentally enters a Trial of Ascendancy.
+        /// </summary>
+        public static bool IsBlacklistedTrialEntity(Entity? entity)
+        {
+            if (entity == null) return false;
+            var path = entity.Path ?? "";
+            if (path.Contains("LabyrinthTrial", StringComparison.OrdinalIgnoreCase) ||
+                path.Contains("Ascendancy", StringComparison.OrdinalIgnoreCase) ||
+                path.Contains("Labyrinth/Plaque", StringComparison.OrdinalIgnoreCase) ||
+                path.Contains("TrialPlaque", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            var name = entity.RenderName ?? "";
+            if (name.StartsWith("Trial of ", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("Ascendancy Plaque", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("Offering to the Goddess", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+
+        /// <summary>
+        /// Checks whether a screen label rectangle overlaps a visible Labyrinth Trial portal banner
+        /// or Ascendancy Plaque label (which are huge and swallow loot clicks in PoE).
+        /// </summary>
+        public static bool OverlapsTrialBanner(GameController gc, SharpDX.RectangleF targetRect, float marginPx = 12f)
+        {
+            try
+            {
+                var labels = gc.IngameState?.IngameUi?.ItemsOnGroundLabelsVisible;
+                if (labels == null) return false;
+                for (int i = 0; i < labels.Count; i++)
+                {
+                    var lbl = labels[i];
+                    if (lbl?.Label?.IsVisible != true) continue;
+                    if (!IsBlacklistedTrialEntity(lbl.ItemOnGround)) continue;
+                    var r = lbl.Label.GetClientRect();
+                    if (r.Width < 2f || r.Height < 2f) continue;
+                    bool overlaps = targetRect.X < r.X + r.Width + marginPx &&
+                                    targetRect.X + targetRect.Width > r.X - marginPx &&
+                                    targetRect.Y < r.Y + r.Height + marginPx &&
+                                    targetRect.Y + targetRect.Height > r.Y - marginPx;
+                    if (overlaps) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>
         /// Check if a loot entity is physically close to a portal, area-transition,
-        /// or mode-specified danger zone. Prevents accidental portal activation.
+        /// Labyrinth Trial portal, or mode-specified danger zone. Prevents accidental portal activation.
         /// </summary>
         public bool IsNearPortal(Entity lootEntity, float radius = 15f)
         {
             var lootPos = lootEntity.GridPosNum;
             float radiusSq = radius * radius;
+            const float trialRadiusSq = 34f * 34f; // Trial statue + huge banner needs a wider exclusion ring
 
-            // Check mode-specified danger zones (e.g., SekhemaPortal position)
+            // Check mode-specified danger zones (e.g., SekhemaPortal or LabyrinthTrialPortal position)
             foreach (var dz in DangerZones)
             {
-                if (Vector2.DistanceSquared(lootPos, dz) < radiusSq)
+                if (Vector2.DistanceSquared(lootPos, dz) < trialRadiusSq)
                     return true;
             }
 
@@ -763,7 +990,8 @@ namespace AutoExile.Systems
             }
             foreach (var transition in Cache.AreaTransitions)
             {
-                if (Vector2.DistanceSquared(lootPos, transition.GridPosNum) < radiusSq)
+                float limitSq = IsBlacklistedTrialEntity(transition) ? trialRadiusSq : radiusSq;
+                if (Vector2.DistanceSquared(lootPos, transition.GridPosNum) < limitSq)
                     return true;
             }
 
@@ -845,18 +1073,33 @@ namespace AutoExile.Systems
             return null;
         }
 
+        private static bool TryGetChestLocked(Entity entity)
+        {
+            if (entity.Type != EntityType.Chest) return false;
+            try
+            {
+                if (entity.TryGetComponent<ExileCore.PoEMemory.Components.Chest>(out var chest) && chest != null)
+                    return chest.IsLocked;
+            }
+            catch { }
+            return false;
+        }
+
         private EntityState CaptureEntityState(Entity entity)
         {
             return new EntityState
             {
                 IsTargetable = entity.IsTargetable,
                 IsOpened = entity.IsOpened,
+                IsLocked = TryGetChestLocked(entity),
             };
         }
 
         private bool HasEntityStateChanged(Entity entity, EntityState initialState)
         {
             if (!initialState.IsOpened && entity.IsOpened)
+                return true;
+            if (!initialState.IsLocked && TryGetChestLocked(entity))
                 return true;
             if (initialState.IsTargetable && !entity.IsTargetable)
                 return true;
@@ -901,5 +1144,6 @@ namespace AutoExile.Systems
     {
         public bool IsTargetable;
         public bool IsOpened;
+        public bool IsLocked;
     }
 }

@@ -53,11 +53,24 @@ namespace AutoExile.Systems
             // Status ailment — dangerous for ailment builds
             ["MapMonsterStatusAilmentThreshold"] = "Reduced Ailment Effect",
             ["MapPoisoning"] = "Poisoning (players take poison damage)",
+            ["MapAvoidPoison"] = "Monsters Avoid Poison",
+            ["MapLessFlaskCharges"] = "Reduced Flask Charges Gained",
+
+            // Ground Degens (PoE 3.30 Mirage / Covens)
+            ["MapBurningGround"] = "Patches of Burning Ground",
+            ["MapDesecratedGround"] = "Patches of Desecrated Ground",
 
             // Monster power — general danger
+            ["MapMonsterAreaOfEffect"] = "Increased Monster Area of Effect",
             ["MapBloodlinesModOnMagics"] = "Bloodlines (dangerous magic packs)",
             ["MapMonstersStealChargesOnHit"] = "Monsters Steal Charges",
             ["MapMonstersCritChance"] = "Monsters Crit Chance",
+
+            // Nightmare / T17 map hazards
+            ["MapDrowningOrbs"] = "Drowning Orbs (T17)",
+            ["MapExarchRunes"] = "Searing Exarch Runes (T17)",
+            ["MapSawblades"] = "Bloodstained Sawblades (T17)",
+            ["MapVolatileCores"] = "Volatile Cores (T17)",
         };
 
         private readonly HashSet<string> _dangerousGroups;
@@ -161,6 +174,113 @@ namespace AutoExile.Systems
                      translation.Contains("cannot leech", StringComparison.OrdinalIgnoreCase) ||
                      translation.Contains("cannot be leeched", StringComparison.OrdinalIgnoreCase)))
                     return danger;
+
+                if (danger.Equals("MapBurningGround", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("BurningGround", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("GroundFire", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("burning ground", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapDesecratedGround", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("DesecratedGround", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("GroundDesecration", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("desecrated ground", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapReducedRecovery", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("LessRecovery", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("ReducedRecovery", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("less recovery rate", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapPlayerMaxResists", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("MaxRes", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("maximum player resistances", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("maximum resistances", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapMonsterAreaOfEffect", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("AreaOfEffect", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("increased monster area of effect", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapMonstersCritChance", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("CritChance", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("CriticalStrike", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("critical strike chance", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("critical strike multiplier", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapMonsterMultipleProjectiles", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("MultipleProjectiles", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("AdditionalProjectiles", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("additional projectiles", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapMonsterElementalPenetration", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("ElementalPenetration", StringComparison.OrdinalIgnoreCase) ||
+                     (translation.Contains("penetrate", StringComparison.OrdinalIgnoreCase) &&
+                      translation.Contains("elemental resistance", StringComparison.OrdinalIgnoreCase))))
+                    return danger;
+
+                if (danger.Equals("MapMonsterSpeedAndDamage", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("MonsterSpeed", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("AttackAndCastSpeed", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("increased monster movement speed", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("increased monster attack speed", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapMonsterDamage", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("MonsterDamage", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("increased monster damage", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapMonstersExtraElemental", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("AdditionalDamage", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("ExtraFire", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("ExtraCold", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("ExtraLightning", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("extra physical damage as", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapPlayerCursed", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("Curse", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("players are cursed with enfeeble", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("players are cursed with vulnerability", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("players are cursed with elemental weakness", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("players are cursed with temporal chains", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapAvoidPoison", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("AvoidPoison", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("ChanceToAvoidPoison", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("avoid poison", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("avoid being poisoned", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapLessFlaskCharges", StringComparison.OrdinalIgnoreCase) &&
+                    (raw.Contains("FlaskCharges", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("LessFlaskCharges", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("reduced flask charges", StringComparison.OrdinalIgnoreCase) ||
+                     translation.Contains("less flask charges", StringComparison.OrdinalIgnoreCase)))
+                    return danger;
+
+                if (danger.Equals("MapDrowningOrbs", StringComparison.OrdinalIgnoreCase) &&
+                    translation.Contains("drowning orb", StringComparison.OrdinalIgnoreCase))
+                    return danger;
+
+                if (danger.Equals("MapExarchRunes", StringComparison.OrdinalIgnoreCase) &&
+                    translation.Contains("searing exarch", StringComparison.OrdinalIgnoreCase) &&
+                    translation.Contains("rune", StringComparison.OrdinalIgnoreCase))
+                    return danger;
+
+                if (danger.Equals("MapSawblades", StringComparison.OrdinalIgnoreCase) &&
+                    translation.Contains("sawblade", StringComparison.OrdinalIgnoreCase))
+                    return danger;
+
+                if (danger.Equals("MapVolatileCores", StringComparison.OrdinalIgnoreCase) &&
+                    translation.Contains("volatile core", StringComparison.OrdinalIgnoreCase))
+                    return danger;
             }
 
             return null;
@@ -175,7 +295,7 @@ namespace AutoExile.Systems
         }
 
         private static readonly Regex HumanQtyRegex = new(
-            @"(?:Item Quantity:\s*\+?(\d+)%|\+?(\d+)%\s+(?:increased\s+)?Quantity of Items)",
+            @"(?:(?:Item Quantity|Atlas Drops):\s*\+?(\d+)%|\+?(\d+)%\s+(?:increased\s+)?Quantity of Items)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         /// <summary>

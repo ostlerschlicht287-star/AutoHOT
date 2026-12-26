@@ -54,8 +54,8 @@ namespace AutoExile.Systems
             TotalItems = 0;
             foreach (var (item, pos, weight) in items)
             {
-                int cx = ((int)pos.X - _offsetX) / CellSize;
-                int cy = ((int)pos.Y - _offsetY) / CellSize;
+                int cx = (int)MathF.Floor((pos.X - _offsetX) / CellSize);
+                int cy = (int)MathF.Floor((pos.Y - _offsetY) / CellSize);
                 if (cx < 0 || cx >= _cols || cy < 0 || cy >= _rows) continue;
 
                 int idx = cy * _cols + cx;
@@ -123,10 +123,10 @@ namespace AutoExile.Systems
             float radiusSq = radius * radius;
             float total = 0;
 
-            int minCx = ((int)(center.X - radius) - _offsetX) / CellSize;
-            int maxCx = ((int)(center.X + radius) - _offsetX) / CellSize;
-            int minCy = ((int)(center.Y - radius) - _offsetY) / CellSize;
-            int maxCy = ((int)(center.Y + radius) - _offsetY) / CellSize;
+            int minCx = (int)MathF.Floor((center.X - radius - _offsetX) / CellSize);
+            int maxCx = (int)MathF.Floor((center.X + radius - _offsetX) / CellSize);
+            int minCy = (int)MathF.Floor((center.Y - radius - _offsetY) / CellSize);
+            int maxCy = (int)MathF.Floor((center.Y + radius - _offsetY) / CellSize);
 
             for (int cy = Math.Max(0, minCy); cy <= Math.Min(_rows - 1, maxCy); cy++)
             {
@@ -152,10 +152,10 @@ namespace AutoExile.Systems
             _queryBuffer.Clear();
             float radiusSq = radius * radius;
 
-            int minCx = ((int)(center.X - radius) - _offsetX) / CellSize;
-            int maxCx = ((int)(center.X + radius) - _offsetX) / CellSize;
-            int minCy = ((int)(center.Y - radius) - _offsetY) / CellSize;
-            int maxCy = ((int)(center.Y + radius) - _offsetY) / CellSize;
+            int minCx = (int)MathF.Floor((center.X - radius - _offsetX) / CellSize);
+            int maxCx = (int)MathF.Floor((center.X + radius - _offsetX) / CellSize);
+            int minCy = (int)MathF.Floor((center.Y - radius - _offsetY) / CellSize);
+            int maxCy = (int)MathF.Floor((center.Y + radius - _offsetY) / CellSize);
 
             for (int cy = Math.Max(0, minCy); cy <= Math.Min(_rows - 1, maxCy); cy++)
             {
@@ -182,10 +182,10 @@ namespace AutoExile.Systems
             int ahead = 0, behind = 0;
             float radiusSq = radius * radius;
 
-            int minCx = ((int)(playerPos.X - radius) - _offsetX) / CellSize;
-            int maxCx = ((int)(playerPos.X + radius) - _offsetX) / CellSize;
-            int minCy = ((int)(playerPos.Y - radius) - _offsetY) / CellSize;
-            int maxCy = ((int)(playerPos.Y + radius) - _offsetY) / CellSize;
+            int minCx = (int)MathF.Floor((playerPos.X - radius - _offsetX) / CellSize);
+            int maxCx = (int)MathF.Floor((playerPos.X + radius - _offsetX) / CellSize);
+            int minCy = (int)MathF.Floor((playerPos.Y - radius - _offsetY) / CellSize);
+            int maxCy = (int)MathF.Floor((playerPos.Y + radius - _offsetY) / CellSize);
 
             for (int cy = Math.Max(0, minCy); cy <= Math.Min(_rows - 1, maxCy); cy++)
             {

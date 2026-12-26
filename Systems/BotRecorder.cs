@@ -248,20 +248,26 @@ namespace AutoExile.Systems
                     Timestamp = DateTime.Now.ToString("o"),
                     TickCount = snapshots.Count,
                     DurationSeconds = snapshots.Count > 1
-                        ? snapshots.Sum(s => s.DeltaTime)
+                        ? snapshots.Sum(s => s.DeltaTime) / 1000f
                         : 0,
                     Snapshots = snapshots
                 };
 
-                var json = JsonSerializer.Serialize(dump, new JsonSerializerOptions
-                {
-                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-                    WriteIndented = false,
-                    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault
-                });
-
                 var count = snapshots.Count;
-                Task.Run(() => { try { File.WriteAllText(path, json); } catch { } });
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        var json = JsonSerializer.Serialize(dump, new JsonSerializerOptions
+                        {
+                            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                            WriteIndented = false,
+                            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault
+                        });
+                        File.WriteAllText(path, json);
+                    }
+                    catch { }
+                });
                 _lastDumpStatus = $"Dumped {count} ticks to {filename} ({reason})";
             }
             catch (Exception ex)

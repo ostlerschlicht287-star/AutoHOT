@@ -59,6 +59,7 @@ namespace AutoExile.Systems
             { NinjaPriceCategory.Fragment, "Fragment" },
             { NinjaPriceCategory.DivinationCard, "DivinationCard" },
             { NinjaPriceCategory.Essence, "Essence" },
+            { NinjaPriceCategory.Scarab, "Scarab" },
             { NinjaPriceCategory.Thread, "Thread" },
             { NinjaPriceCategory.Oil, "Oil" },
             { NinjaPriceCategory.Fossil, "Fossil" },

@@ -171,7 +171,27 @@ namespace AutoExile.Systems
                 return;
             }
 
-            if (tracked.Status == MonsterStatus.Dead) return; // already counted
+            if (tracked.Status == MonsterStatus.Dead)
+            {
+                if (!entity.IsAlive) return; // confirmed dead
+
+                // Monster re-entered bubble alive after being marked dead (e.g. resurrection or premature cleanup)
+                tracked.Status = MonsterStatus.Alive;
+                tracked.GridPos = entity.GridPosNum;
+                _tracked[entity.Id] = tracked;
+
+                if (tracked.ChunkIndex >= 0 && _chunks != null)
+                {
+                    var chunk = _chunks[tracked.ChunkIndex];
+                    chunk.AliveCount++;
+                    chunk.AliveWeight += tracked.Weight;
+                    chunk.DeadCount = Math.Max(0, chunk.DeadCount - 1);
+                }
+
+                TotalAlive++;
+                TotalDead = Math.Max(0, TotalDead - 1);
+                return;
+            }
 
             if (!entity.IsAlive)
             {
@@ -184,6 +204,7 @@ namespace AutoExile.Systems
                 if (tracked.Status == MonsterStatus.LeftRange)
                 {
                     tracked.Status = MonsterStatus.Alive;
+                    tracked.GridPos = entity.GridPosNum;
                     _tracked[entity.Id] = tracked;
                 }
             }
@@ -243,13 +264,14 @@ namespace AutoExile.Systems
         }
 
         /// <summary>
-        /// Reconcile ALL chunks regardless of distance to player.
-        /// Call when coverage is high and remaining alive counts are suspected stale.
-        /// More expensive than Reconcile() but cleans up distant LeftRange ghosts.
+        /// Reconcile ALL chunks for stale in-bubble ghosts while preserving distant LeftRange monsters
+        /// outside the network bubble so uncleared regions of large maps (e.g. Dunes) aren't wiped.
         /// </summary>
-        public void ReconcileAll(EntityCache entities)
+        public void ReconcileAll(EntityCache entities, Vector2? playerPos = null)
         {
             if (!IsInitialized || _chunks == null) return;
+
+            float bubbleSq = Pathfinding.NetworkBubbleRadius * Pathfinding.NetworkBubbleRadius;
 
             foreach (var chunk in _chunks)
             {
@@ -262,8 +284,21 @@ namespace AutoExile.Systems
                     if (tracked.Status == MonsterStatus.Dead) continue;
 
                     var entity = entities.Get(entityId);
-                    if (entity == null || !entity.IsAlive)
+                    if (entity != null)
                     {
+                        if (!entity.IsAlive)
+                            MarkDead(entityId, tracked);
+                    }
+                    else if (tracked.Status == MonsterStatus.Alive)
+                    {
+                        // Marked Alive but missing from EntityCache — stale ghost
+                        MarkDead(entityId, tracked);
+                    }
+                    else if (tracked.Status == MonsterStatus.LeftRange &&
+                             playerPos.HasValue &&
+                             Vector2.DistanceSquared(playerPos.Value, tracked.GridPos) <= bubbleSq)
+                    {
+                        // Player is strictly inside network bubble of last known position and entity didn't reappear
                         MarkDead(entityId, tracked);
                     }
                 }
