@@ -59,10 +59,10 @@ namespace AutoExile.Modes.WaveFarm.Tasks
             // - Shrines & Eldritch Altars grab IMMEDIATELY on sight (never blocked by normal nearby mobs!)
             // - Strongboxes only pause if mobs are directly crowding the box (<= 24g)
             // - Loot pauses only for real close threats (<= 28g) instead of screen-edge stragglers
-            float nearbyRange = isRanged ? 48f : 32f;
-            float boxClearRange = isRanged ? 38f : 22f;
-            float closeRange = isRanged ? 38f : 18f;
-            float meleeAmbushRange = isRanged ? 30f : 14f;
+            float nearbyRange = isRanged ? 48f : 26f;
+            float boxClearRange = isRanged ? 38f : 20f;
+            float closeRange = isRanged ? 38f : 12f;
+            float meleeAmbushRange = isRanged ? 30f : 9f;
 
             bool hasNearby = false;
             bool hasBoxThreat = false;
@@ -140,28 +140,35 @@ namespace AutoExile.Modes.WaveFarm.Tasks
                 (!ctx.Threat.IsPassiveMapGroundMod || hp < 0.68f);
             bool groundUnsafe = groundDegenDangerous || ctx.Threat.IsPointInHazard(playerPos, 2f);
             bool postDodgeCooldown = (DateTime.Now - lastDodgeTime).TotalSeconds < 0.45;
+            bool postDodgeLootCooldown = (DateTime.Now - lastDodgeTime).TotalSeconds < 0.18;
 
             bool hpOkQuick = hp >= 0.62f;
             bool hpOkWorld = hp >= (isRanged ? 0.76f : 0.68f);
-            bool hpOkLoot = hp >= (isRanged ? 0.78f : 0.68f);
+            bool hpOkLoot = hp >= (isRanged ? 0.78f : 0.72f);
 
             // Shrines & Eldritch Altars are instant 1-click buffs — ALWAYS grab them immediately on sight
             // unless standing in lethal ground hazard, mid-dodge, or critically low HP (<62%).
-            // Shrines ALWAYS spawn surrounded by monsters, so blocking on nearby mobs causes skipping!
             bool safeQuick = !groundUnsafe && !dodgeUrgent && hpOkQuick;
             bool safeWorld = !hasBoxThreat && !groundUnsafe && !postDodgeCooldown && !dodgeUrgent && hpOkWorld;
             bool ignitedUnsafe = ctx.Threat.IsIgnited && hp < 0.88f;
-            bool safeLoot = !hasNearby && !groundUnsafe && !ignitedUnsafe && !postDodgeCooldown && !dodgeUrgent && hpOkLoot;
+            bool lootHostilesUnsafe = isRanged
+                ? (nearestDist <= 36f)
+                : (hostileCount >= 3 && nearestDist <= 22f);
+            bool safeLoot = !hasAmbush && !lootHostilesUnsafe && !groundUnsafe && !ignitedUnsafe && !postDodgeLootCooldown && !dodgeUrgent && hpOkLoot;
 
-            bool abortQuick = groundUnsafe || dodgeUrgent || hp < 0.54f;
+            // Shrines & Eldritch Altars are instant 1-click buffs — NEVER cancel them mid-click
+            // at healthy HP (>= 72%) just because a distant Volatile/AoE pulsed dodgeUrgent;
+            // only abort when HP actually drops dangerously low or ground degen is lethal.
+            bool abortQuick = (groundUnsafe && hp < 0.72f) || (dodgeUrgent && hp < 0.72f) || hp < 0.54f;
 
             bool abortWorld = hasAmbush || hasClose || groundUnsafe || dodgeUrgent ||
                               (isRanged && hp < 0.72f) ||
                               (!isRanged && hp < 0.65f);
 
-            bool abortLoot = hasAmbush || hasClose || groundUnsafe || ignitedUnsafe || dodgeUrgent ||
-                             (isRanged && hp < 0.75f) ||
-                             (!isRanged && (hp < 0.65f || hostileCount >= 2));
+            bool abortLoot = hasAmbush || ignitedUnsafe || dodgeUrgent ||
+                             (groundUnsafe && (hp < 0.85f || nearestDist < 30f || groundDegenDangerous)) ||
+                             (isRanged && (hasClose || hp < 0.75f)) ||
+                             (!isRanged && (hp < 0.65f || (hasClose && hp < 0.85f) || (hostileCount >= 4 && nearestDist <= 16f)));
 
             return new WorldThreatSnapshot
             {

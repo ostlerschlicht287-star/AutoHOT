@@ -25,9 +25,9 @@ namespace AutoExile.Systems
     {
         private const string FaustusPath = "Metadata/NPC/League/Kalguur/VillageFaustusHideout";
 
-        private const int ClickCooldownMs = 380;
+        private const int ClickCooldownMs = 115;
         private const float StateTimeoutSeconds = 16f;
-        private const int MaxTradesPerVisit = 6;
+        private const int MaxTradesPerVisit = 8;
         private const double MinTradeChaosValue = 8.0;
 
         // ── Hardcoded NEVER-SELL high-value / essential items ──
@@ -56,13 +56,15 @@ namespace AutoExile.Systems
             "Scroll of Wisdom",
             "Portal Scroll",
             "Chaos Orb", // Chaos is handled exclusively via the dedicated Chaos -> Divine rule
+            "Simulacrum",
+            "Simulacrum Splinter", // User sells assembled Simulacrums manually
         };
 
         // ── Crafting / mapping reserves to ALWAYS keep untouched ──
         private static readonly Dictionary<string, int> KeepReserves = new(StringComparer.OrdinalIgnoreCase)
         {
-            ["Orb of Alchemy"]        = 60,
-            ["Orb of Scouring"]       = 60,
+            ["Orb of Alchemy"]        = 100,
+            ["Orb of Scouring"]       = 150,
             ["Orb of Alteration"]     = 60,
             ["Orb of Transmutation"]  = 40,
             ["Orb of Augmentation"]   = 40,
@@ -121,7 +123,23 @@ namespace AutoExile.Systems
             "Grand Eldritch Ember",
             "Exceptional Eldritch Ember",
             "Stacked Deck",
-            "Simulacrum Splinter",
+            "Refracting Fog",
+            "Diviner's Delirium Orb",
+            "Skittering Delirium Orb",
+            "Fine Delirium Orb",
+            "Cartographer's Delirium Orb",
+            "Threaded Delirium Orb",
+            "Fossilised Delirium Orb",
+            "Blighted Delirium Orb",
+            "Singular Delirium Orb",
+            "Whispering Delirium Orb",
+            "Foreboding Delirium Orb",
+            "Thaumaturge's Delirium Orb",
+            "Imperial Delirium Orb",
+            "Obscured Delirium Orb",
+            "Fragmented Delirium Orb",
+            "Timeless Delirium Orb",
+            "Abyssal Delirium Orb",
         };
 
         private sealed class ExchangeTrade
@@ -155,6 +173,7 @@ namespace AutoExile.Systems
         private bool _restockCraftRequested;
         private bool _needChaosRequested;
         private string _missingCraftOrb = "";
+        private readonly Dictionary<string, DateTime> _safetySkipCooldowns = new(StringComparer.OrdinalIgnoreCase);
         private readonly Queue<ExchangeTrade> _tradeQueue = new();
         private ExchangeTrade? _activeTrade;
         private bool _searchTypedForPicker;
@@ -170,10 +189,13 @@ namespace AutoExile.Systems
         private int _claimClicksDone;
         private bool _didPostTradeClaim;
         private int _dialogRetries;
+        private int _wrongNpcRetries;
         private bool _panelLayoutLogged;
         private bool _ordersDiagLogged;
         private bool _loggedRatioDiag;
         private int _placeOrderAttempts;
+        private int _ratioRefillRetries;
+        private bool _loggedPopupDiag;
         private DateTime _placeClickSentAt = DateTime.MinValue;
         private int _slotsBeforePlace = -1;
         private int _ordersBeforePlace = -1;
@@ -193,6 +215,8 @@ namespace AutoExile.Systems
             _quantity = quantity;
             _payCurrencyBaseName = payCurrencyBaseName;
             _ordersPlaced = 0;
+            _dialogRetries = 0;
+            _wrongNpcRetries = 0;
             _wantItemPicked = false;
             _payItemPicked = false;
             TradesExecutedLastRun = 0;
@@ -213,6 +237,8 @@ namespace AutoExile.Systems
             _missingCraftOrb = missingCraftOrb ?? "";
             _tradeQueue.Clear();
             _activeTrade = null;
+            _dialogRetries = 0;
+            _wrongNpcRetries = 0;
             _wantItemPicked = false;
             _payItemPicked = false;
             _searchTypedForPicker = false;
@@ -231,6 +257,8 @@ namespace AutoExile.Systems
             _ordersDiagLogged = false;
             _loggedRatioDiag = false;
             _placeOrderAttempts = 0;
+            _ratioRefillRetries = 0;
+            _loggedPopupDiag = false;
             _placeClickSentAt = DateTime.MinValue;
             _slotsBeforePlace = -1;
             _ordersBeforePlace = -1;
@@ -248,6 +276,8 @@ namespace AutoExile.Systems
                 nav.Stop(gc);
             _tradeQueue.Clear();
             _activeTrade = null;
+            _dialogRetries = 0;
+            _wrongNpcRetries = 0;
             SetState(FaustusState.Idle);
         }
 
@@ -309,6 +339,18 @@ namespace AutoExile.Systems
                 return FaustusResult.InProgress;
             }
 
+            // Close any lingering Stash / Inventory / MapDevice window so it never blocks clicking Faustus!
+            var ui = gc.IngameState.IngameUi;
+            if (ui.StashElement?.IsVisible == true || ui.InventoryPanel?.IsVisible == true || ui.MapDeviceWindow?.IsVisible == true)
+            {
+                if (CanClick() && BotInput.PressKey(Keys.Escape))
+                {
+                    _lastClickAt = DateTime.Now;
+                    Status = "Faustus: closing open stash/UI before talking to NPC";
+                }
+                return FaustusResult.InProgress;
+            }
+
             // Let previous Stash-close Escape/Space settle before opening Faustus dialog
             if ((DateTime.Now - _stateEnteredAt).TotalMilliseconds < 700)
                 return FaustusResult.InProgress;
@@ -334,6 +376,44 @@ namespace AutoExile.Systems
                     return FaustusResult.Failed;
                 }
                 return FaustusResult.InProgress;
+            }
+
+            // Prefer clicking Faustus's exact ground nameplate label (or Ctrl+Click) when close so an adjacent NPC
+            // like Lilly Roth never intercepts the click!
+            float distToFaustus = Vector2.Distance(gc.Player.GridPosNum, faustus.GridPosNum);
+            if (!ctx.Interaction.IsBusy && distToFaustus <= 32f)
+            {
+                var labelPos = FindFaustusLabelScreenPos(gc, faustus);
+                if (labelPos.HasValue && CanClick())
+                {
+                    ctx.Navigation.Stop(gc);
+                    // Ctrl+LeftClick on Faustus opens Currency Exchange directly in PoE 3.30; fallback to plain click on odd retries
+                    bool ok = (_wrongNpcRetries % 2 == 0)
+                        ? BotInput.CtrlClick(labelPos.Value)
+                        : BotInput.Click(labelPos.Value);
+                    if (ok)
+                    {
+                        _lastClickAt = DateTime.Now;
+                        Status = "Faustus: clicking nameplate label";
+                        SetState(FaustusState.WaitingForDialog);
+                        return FaustusResult.InProgress;
+                    }
+                }
+                else if (_wrongNpcRetries > 0 && distToFaustus <= 24f && CanClick())
+                {
+                    // Fallback if nameplate isn't visible: aim at Faustus's upper torso/head (offset Y) with Ctrl+Click
+                    var scr = gc.IngameState.Camera.WorldToScreen(faustus.BoundsCenterPosNum);
+                    var win = gc.Window.GetWindowRectangle();
+                    float yOff = _wrongNpcRetries switch { 1 => -24f, 2 => -40f, _ => 8f };
+                    var pt = new Vector2(win.X + scr.X, win.Y + scr.Y + yOff);
+                    if (BotInput.CtrlClick(pt))
+                    {
+                        _lastClickAt = DateTime.Now;
+                        Status = $"Faustus: direct Ctrl+Click retry #{_wrongNpcRetries}";
+                        SetState(FaustusState.WaitingForDialog);
+                        return FaustusResult.InProgress;
+                    }
+                }
             }
 
             if (ctx.Interaction.IsBusy)
@@ -477,8 +557,20 @@ namespace AutoExile.Systems
                 }
             }
 
-            Status = "Faustus: looking for Currency Exchange option";
-            return FaustusResult.InProgress;
+            var lineTexts = string.Join(" | ", lines.Select(l => (l?.Text ?? "").Trim()).Where(t => t.Length > 0).Take(8));
+            if (_wrongNpcRetries < 4)
+            {
+                _wrongNpcRetries++;
+                ctx.Log($"[Faustus] Wrong NPC dialog opened ([{lineTexts}]) — closing with Esc and retrying Faustus ({_wrongNpcRetries}/4)");
+                BotInput.PressKey(Keys.Escape);
+                _lastClickAt = DateTime.Now;
+                SetState(FaustusState.WalkingToFaustus);
+                return FaustusResult.InProgress;
+            }
+            ctx.Log($"[Faustus] Wrong NPC dialog persisted after 4 retries ([{lineTexts}]) — aborting cleanly");
+            BotInput.PressKey(Keys.Escape);
+            SetState(FaustusState.Failed);
+            return FaustusResult.Failed;
         }
 
         private FaustusResult TickWaitingForPanel(BotContext ctx)
@@ -551,7 +643,7 @@ namespace AutoExile.Systems
             }
 
             // Wait after panel opens or after a trade for PoE server order elements / instant fills to sync
-            int settleMs = _didPostTradeClaim ? 1400 : 400;
+            int settleMs = _didPostTradeClaim ? 750 : 220;
             if ((DateTime.Now - _stateEnteredAt).TotalMilliseconds < settleMs)
                 return FaustusResult.InProgress;
 
@@ -562,19 +654,26 @@ namespace AutoExile.Systems
                 _ordersDiagLogged = LogOrdersDiagIfAny(ctx, panel);
             }
 
+            // Debounce claims so PoE has time to clear completed order slots after Ctrl+RightClick ALL
+            if ((DateTime.Now - _lastClickAt).TotalMilliseconds < 420)
+                return FaustusResult.InProgress;
+
             var claimable = FindClaimableOrderElement(panel);
-            if (claimable != null && _claimClicksDone < 16)
+            if (claimable != null && _claimClicksDone < 8)
             {
                 var clickTarget = FindOrderClaimSlot(claimable, _claimClicksDone) ?? claimable;
                 var rect = clickTarget.GetClientRect();
                 var center = new Vector2(rect.X + rect.Width * 0.5f, rect.Y + rect.Height * 0.5f);
-                if (BotInput.CtrlClick(ToAbsolutePos(gc, center)))
+                // PoE Currency Exchange shortcut: Ctrl+RightClick claims ALL stacks that fit into inventory at once!
+                // Fall back to Ctrl+LeftClick on every 4th retry only in case a partial slot needs a single-stack pull.
+                bool useCtrlRightClick = (_claimClicksDone % 4) != 3;
+                if (BotInput.CtrlClickUiFast(ToAbsolutePos(gc, center), rightClick: useCtrlRightClick))
                 {
                     _lastClickAt = DateTime.Now;
                     _claimClicksDone++;
                     OrdersClaimedLastRun++;
-                    Status = $"Faustus: claiming completed order #{OrdersClaimedLastRun}";
-                    ctx.Log($"[Faustus] Claiming completed order #{OrdersClaimedLastRun} at ({rect.Center.X:F0},{rect.Center.Y:F0})");
+                    Status = $"Faustus: claiming all stacks #{OrdersClaimedLastRun}";
+                    ctx.Log($"[Faustus] Claiming completed order #{OrdersClaimedLastRun} ({(useCtrlRightClick ? "Ctrl+RightClick ALL" : "Ctrl+LeftClick")}) at ({rect.Center.X:F0},{rect.Center.Y:F0})");
                 }
                 return FaustusResult.InProgress;
             }
@@ -627,6 +726,23 @@ namespace AutoExile.Systems
                     ClickElement(gc, haveBtn);
                     Status = "Faustus: opening I Have picker to scan stash stock";
                 }
+                return FaustusResult.InProgress;
+            }
+
+            // Before scanning/queuing new orders, enforce PoE's 10 active orders limit!
+            var (slotsUsedScan, slotsMaxScan) = ReadOrderSlotCapacity(panel);
+            if (slotsUsedScan >= slotsMaxScan)
+            {
+                if (FindClaimableOrderElement(panel) != null)
+                {
+                    ctx.Log($"[Faustus] Order slots full ({slotsUsedScan}/{slotsMaxScan}) with claimable orders — claiming first");
+                    _claimClicksDone = 0;
+                    SetState(FaustusState.ClaimingOrders);
+                    return FaustusResult.InProgress;
+                }
+                ctx.Log($"[Faustus] Active order limit reached ({slotsUsedScan}/{slotsMaxScan}) and 0 claimable orders — closing panel cleanly");
+                SetState(FaustusState.ClosingPanel);
+                Status = $"Faustus: {slotsUsedScan}/{slotsMaxScan} orders full — closing";
                 return FaustusResult.InProgress;
             }
 
@@ -704,21 +820,27 @@ namespace AutoExile.Systems
 
             var candidates = new List<(double PriorityScore, ExchangeTrade Trade)>();
 
-            // 0. Emergency Chaos liquidity: if MapTrade ran out of Chaos Orbs (or Chaos < 50),
-            // sell 1 Divine Orb -> Chaos Orb first (instant ~210c = 30+ T16 maps!),
+            // 0. Emergency Chaos liquidity: if MapTrade ran out of Chaos Orbs (or Chaos is too low for map batch),
+            // sell Divine Orb -> Chaos Orb first (for Delirium 30-map batches, sell enough Divines to cover ~batch*maxChaos!),
             // falling back to Harvest Lifeforce if no Divine Orb is available.
-            if (_needChaosRequested || chaosOwned < 50)
+            bool deliAutoBuy = ctx.Settings.MapRolling.RequireDeliriumMirror.Value && ctx.Settings.MapRolling.AutoBuyMapsWhenEmpty.Value;
+            int desiredChaosBuffer = deliAutoBuy
+                ? Math.Clamp(ctx.Settings.MapRolling.AutoBuyBatchCount.Value * Math.Min(ctx.Settings.MapRolling.AutoBuyMaxChaosPerMap.Value, 35), 250, 900)
+                : 50;
+            if (_needChaosRequested || chaosOwned < (deliAutoBuy ? 180 : 50))
             {
                 bool queuedChaosSource = false;
                 if (divineChaos > 20 &&
                     ownedStock.TryGetValue("Divine Orb", out var divEntry) &&
                     divEntry.Stock >= 1)
                 {
+                    int chaosDeficit = Math.Max((int)Math.Ceiling(divineChaos), desiredChaosBuffer - chaosOwned);
+                    int divsToSell = Math.Clamp((int)Math.Ceiling(chaosDeficit / divineChaos), 1, Math.Min(divEntry.Stock, 4));
                     candidates.Add((200000.0, new ExchangeTrade
                     {
                         WantBaseName = "Chaos Orb",
                         HaveBaseName = "Divine Orb",
-                        MaxSellQty = 1,
+                        MaxSellQty = divsToSell,
                         KeepReserve = 0,
                         ExpectedHaveUnitChaos = divineChaos,
                         ExpectedWantUnitChaos = 1.0,
@@ -760,36 +882,85 @@ namespace AutoExile.Systems
                 }
             }
 
-            // 1. Unified restock rule (< 10 in stash/inventory -> buy 40) for essential consumables:
-            //    Exalted Orb, Vaal Orb, Orb of Alchemy, Portal Scroll, Scroll of Wisdom, plus Orb of Scouring (Harvest).
-            //    Chaos Orb itself is restocked above via Step 0 (selling 1 Divine Orb or Lifeforce when < 10 or needChaos).
-            string[] unifiedRestockOrbs = !string.IsNullOrEmpty(_missingCraftOrb)
-                ? new[] { _missingCraftOrb, "Orb of Alchemy", "Vaal Orb", "Exalted Orb", "Portal Scroll", "Scroll of Wisdom", "Orb of Scouring" }
-                : new[] { "Orb of Alchemy", "Vaal Orb", "Exalted Orb", "Portal Scroll", "Scroll of Wisdom", "Orb of Scouring" };
+            // 1. Unified restock rule for essential & Harvest crafting consumables:
+            //    Respects Harvest configured targets (WisdomStock, ScouringStock, AlchemyStock, ChaosStock)
+            //    so Harvest NEVER runs dry even when total stash+inventory stock sits between 10 and target!
+            var harvestCfg = ctx.Settings.Mechanics.Harvest;
+            bool harvestCraftOn = !string.Equals(harvestCfg.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase)
+                                  && harvestCfg.CraftSacredFlora.Value;
+            string configuredThread = (ctx.Settings.MapDevice.ThreadName.Value ?? "").Trim();
+            bool threadRestockOn = !string.IsNullOrEmpty(configuredThread) && ctx.Settings.MapDevice.ThreadCount.Value > 0;
+            bool exaltFocusOn = ctx.Settings.MapRolling.UseExaltedOrbs.Value && ctx.Settings.MapRolling.PreserveExistingMapMods.Value;
+            int maxExaltPrice = ctx.Settings.MapRolling.MaxExaltPriceChaos.Value;
+            double liveExaltChaos = ctx.NinjaPrice.GetPrice("Exalted Orb", NinjaPriceCategory.Currency).MinChaosValue;
+            bool exaltPriceOk = maxExaltPrice <= 0 || liveExaltChaos <= 0 || liveExaltChaos <= maxExaltPrice;
+            bool selfRollDeliriumOn = ctx.Settings.MapRolling.RequireDeliriumMirror.Value &&
+                !ctx.Settings.MapRolling.PreserveExistingMapMods.Value;
+            var orbMinThreshold = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Orb of Alchemy"]        = selfRollDeliriumOn ? 120 : (harvestCraftOn ? Math.Max(20, harvestCfg.AlchemyStock.Value) : 15),
+                ["Orb of Scouring"]       = selfRollDeliriumOn ? 120 : (harvestCraftOn ? Math.Max(25, harvestCfg.ScouringStock.Value) : 15),
+                ["Scroll of Wisdom"]      = harvestCraftOn ? Math.Max(40, harvestCfg.WisdomStock.Value) : 20,
+                ["Portal Scroll"]         = 20,
+                ["Vaal Orb"]              = 12,
+                ["Cartographer's Chisel"] = 20,
+            };
+            if (exaltPriceOk)
+                orbMinThreshold["Exalted Orb"] = (exaltFocusOn || selfRollDeliriumOn) ? 25 : 10;
+            else if (exaltFocusOn)
+                ctx.Log($"[Faustus] Skipping Exalted Orb restock: live price {liveExaltChaos:F1}c > MaxExaltPriceChaos ({maxExaltPrice}c)");
+            int knownThreadStock = ctx.MapDevice.GetKnownThreadStock(configuredThread);
+            bool threadKnownLow = knownThreadStock >= 0 && knownThreadStock < (threadRestockOn ? Math.Max(30, ctx.Settings.MapDevice.ThreadCount.Value * 30) : 0);
+            if (threadRestockOn && (knownThreadStock < 0 || threadKnownLow))
+                orbMinThreshold[configuredThread] = Math.Max(30, ctx.Settings.MapDevice.ThreadCount.Value * 30);
 
-            bool anyEssentialLow = unifiedRestockOrbs.Any(n =>
-                !string.IsNullOrWhiteSpace(n) &&
-                (ownedStock.TryGetValue(n, out var st) ? st.Stock : 0) < 10);
+            var restockList = new List<string>();
+            if (threadRestockOn && (knownThreadStock < 0 || threadKnownLow))
+                restockList.Add(configuredThread);
+            if (!string.IsNullOrEmpty(_missingCraftOrb))
+                restockList.Add(_missingCraftOrb);
+            foreach (var m in ctx.Stash.GetExternalMissingCraftingOrbsSnapshot())
+            {
+                if (!string.IsNullOrWhiteSpace(m))
+                    restockList.Add(m);
+            }
+            restockList.AddRange(new[]
+            {
+                "Orb of Scouring",
+                "Orb of Alchemy",
+                "Scroll of Wisdom",
+                "Portal Scroll",
+                "Vaal Orb",
+                "Exalted Orb",
+            });
+
+            bool anyEssentialLow = restockList.Any(n =>
+            {
+                if (string.IsNullOrWhiteSpace(n) || !orbMinThreshold.TryGetValue(n, out int minStock))
+                    return false;
+                int haveStock = ownedStock.TryGetValue(n, out var st) ? st.Stock : 0;
+                return haveStock < minStock;
+            });
 
             if (cfg.AutoRestockCraftingCurrency.Value && (_restockCraftRequested || anyEssentialLow) && chaosOwned >= 15)
             {
                 int remainingChaosBudget = Math.Max(0, chaosOwned - 10);
                 var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 double priority = 100000.0;
-                foreach (var orbName in unifiedRestockOrbs)
+                foreach (var orbName in restockList)
                 {
                     if (string.IsNullOrWhiteSpace(orbName) || !tried.Add(orbName)) continue;
-                    if (!orbName.Equals("Exalted Orb", StringComparison.OrdinalIgnoreCase) &&
-                        !orbName.Equals("Vaal Orb", StringComparison.OrdinalIgnoreCase) &&
-                        !orbName.Equals("Orb of Alchemy", StringComparison.OrdinalIgnoreCase) &&
-                        !orbName.Equals("Portal Scroll", StringComparison.OrdinalIgnoreCase) &&
-                        !orbName.Equals("Scroll of Wisdom", StringComparison.OrdinalIgnoreCase) &&
-                        !orbName.Equals("Orb of Scouring", StringComparison.OrdinalIgnoreCase) &&
-                        !orbName.Equals("Cartographer's Chisel", StringComparison.OrdinalIgnoreCase))
+                    if (!orbMinThreshold.TryGetValue(orbName, out int minThreshold))
                         continue;
 
                     int curCraft = ownedStock.TryGetValue(orbName, out var cr) ? cr.Stock : 0;
-                    if (curCraft >= 10) continue;
+                    // For Threads stored inside Map Device Storage, honor the real stock read from Map Device!
+                    if (orbName.Contains("Thread", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int mdStock = ctx.MapDevice.GetKnownThreadStock(orbName);
+                        if (mdStock >= 0) curCraft = Math.Max(curCraft, mdStock);
+                    }
+                    if (curCraft >= minThreshold) continue;
 
                     double unitC = ctx.NinjaPrice.GetPrice(orbName, NinjaPriceCategory.Currency).MinChaosValue;
                     if (unitC <= 0)
@@ -799,8 +970,18 @@ namespace AutoExile.Systems
                             ? 0.02
                             : orbName.Equals("Exalted Orb", StringComparison.OrdinalIgnoreCase) ? 10.0 : 0.35;
                     }
-                    const int buyQty = 40;
-                    int estCap = Math.Max(10, (int)Math.Ceiling(buyQty * unitC * 1.25));
+                    // Buy enough to cover multiple maps cleanly (2x target, capped safely per currency type)
+                    int desiredTopUp = orbName.Equals("Scroll of Wisdom", StringComparison.OrdinalIgnoreCase) ||
+                                       orbName.Equals("Portal Scroll", StringComparison.OrdinalIgnoreCase)
+                        ? Math.Clamp(minThreshold * 2, 60, 120)
+                        : orbName.Contains("Thread", StringComparison.OrdinalIgnoreCase)
+                            ? Math.Clamp(minThreshold + 30, 50, 100)
+                        : orbName.Equals("Exalted Orb", StringComparison.OrdinalIgnoreCase) ||
+                          orbName.Equals("Vaal Orb", StringComparison.OrdinalIgnoreCase)
+                            ? 30
+                            : Math.Clamp(minThreshold * 2, 40, 80);
+                    int buyQty = Math.Max(20, desiredTopUp - curCraft);
+                    int estCap = Math.Max(10, (int)Math.Ceiling(buyQty * unitC * 1.35));
                     int maxPayChaos = Math.Min(remainingChaosBudget, estCap);
                     if (maxPayChaos >= 3)
                     {
@@ -854,10 +1035,17 @@ namespace AutoExile.Systems
                 string meta = kv.Value.Meta;
 
                 if (NeverSellBaseNames.Contains(name)) continue;
+                if (_safetySkipCooldowns.TryGetValue(name, out var skipUntil) && DateTime.Now < skipUntil) continue;
 
                 bool isScarab = name.Contains("Scarab", StringComparison.OrdinalIgnoreCase) ||
                                 meta.Contains("Scarab", StringComparison.OrdinalIgnoreCase);
                 bool isSmallCurr = LiquidatableSmallCurrencies.Contains(name);
+
+                // Never liquidate essential Harvest crafting orbs during a craft-restock visit
+                if (_restockCraftRequested &&
+                    (string.Equals(name, "Orb of Alchemy", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(name, "Orb of Scouring", StringComparison.OrdinalIgnoreCase)))
+                    continue;
 
                 if (isScarab && !cfg.LiquidateCheapScarabs.Value) continue;
                 if (!isScarab && (!isSmallCurr || !cfg.LiquidateSmallCurrency.Value)) continue;
@@ -917,6 +1105,8 @@ namespace AutoExile.Systems
             _loggedRatioDiag = false;
             _ratioWaitSince = DateTime.MinValue;
             _placeOrderAttempts = 0;
+            _ratioRefillRetries = 0;
+            _loggedPopupDiag = false;
             _placeClickSentAt = DateTime.MinValue;
             _slotsBeforePlace = -1;
             _ordersBeforePlace = -1;
@@ -938,6 +1128,16 @@ namespace AutoExile.Systems
 
             if (BotInput.IsBatchRunning)
                 return FaustusResult.InProgress;
+
+            // Dismiss any stray confirmation/warning popup from a previous trade so it never blocks picker clicks
+            var (_, strayCancel, _) = FindConfirmationDialogButtons(gc, panel);
+            if (strayCancel != null && strayCancel.IsVisible && CanClick())
+            {
+                var rCancel = strayCancel.GetClientRect();
+                BotInput.ClickUiFast(ToAbsolutePos(gc, new Vector2(rCancel.X + rCancel.Width / 2f, rCancel.Y + rCancel.Height / 2f)));
+                _lastClickAt = DateTime.Now;
+                return FaustusResult.InProgress;
+            }
 
             var picker = panel.CurrencyPicker;
             string? curHave = SafeGetBaseName(() => panel.OfferedItemType?.BaseName);
@@ -981,7 +1181,7 @@ namespace AutoExile.Systems
 
             if (picker != null && picker.IsVisible && !picker.IsPickingWantedCurrency)
             {
-                if (_searchTypedForPicker && (DateTime.Now - _searchTypedAt).TotalMilliseconds < 400)
+                if (_searchTypedForPicker && (DateTime.Now - _searchTypedAt).TotalMilliseconds < 220)
                     return FaustusResult.InProgress;
                 if (!CanClick()) return FaustusResult.InProgress;
 
@@ -990,11 +1190,14 @@ namespace AutoExile.Systems
                 var opt = FindPickerOption(picker, null, _activeTrade.HaveBaseName);
                 bool insideViewport = opt != null && IsOptionInsidePickerViewport(gc, pickerEl, searchBar, opt);
 
-                // If previous attempt missed OR option is outside visible viewport/other category -> filter via SearchBar first!
-                if (!_searchTypedForPicker && (!insideViewport || _pickClickAttempts > 0) && searchBar != null)
+                // If previous attempt missed OR option is in a tall/multi-category group (e.g. Eldritch)
+                // OR outside visible viewport -> filter via SearchBar first!
+                bool preferSearchFirst = _activeTrade.HaveBaseName.Contains("Eldritch", StringComparison.OrdinalIgnoreCase) ||
+                                         _activeTrade.HaveBaseName.Contains("Divine", StringComparison.OrdinalIgnoreCase);
+                if (!_searchTypedForPicker && (preferSearchFirst || !insideViewport || _pickClickAttempts > 0) && searchBar != null)
                 {
                     var r = searchBar.GetClientRect();
-                    if (BotInput.ClickAndTypeText(ToAbsolutePos(gc, new Vector2(r.Center.X, r.Center.Y)), _activeTrade.HaveBaseName))
+                    if (BotInput.ClickAndTypeTextFast(ToAbsolutePos(gc, new Vector2(r.Center.X, r.Center.Y)), _activeTrade.HaveBaseName))
                     {
                         _searchTypedForPicker = true;
                         _searchTypedAt = DateTime.Now;
@@ -1048,6 +1251,16 @@ namespace AutoExile.Systems
             if (BotInput.IsBatchRunning)
                 return FaustusResult.InProgress;
 
+            // Dismiss any stray confirmation/warning popup from a previous trade so it never blocks picker clicks
+            var (_, strayCancel, _) = FindConfirmationDialogButtons(gc, panel);
+            if (strayCancel != null && strayCancel.IsVisible && CanClick())
+            {
+                var rCancel = strayCancel.GetClientRect();
+                BotInput.ClickUiFast(ToAbsolutePos(gc, new Vector2(rCancel.X + rCancel.Width / 2f, rCancel.Y + rCancel.Height / 2f)));
+                _lastClickAt = DateTime.Now;
+                return FaustusResult.InProgress;
+            }
+
             var picker = panel.CurrencyPicker;
             string? curWant = SafeGetBaseName(() => panel.WantedItemType?.BaseName);
             if (!_wantItemPicked &&
@@ -1099,7 +1312,7 @@ namespace AutoExile.Systems
 
             if (picker != null && picker.IsVisible && picker.IsPickingWantedCurrency)
             {
-                if (_searchTypedForPicker && (DateTime.Now - _searchTypedAt).TotalMilliseconds < 400)
+                if (_searchTypedForPicker && (DateTime.Now - _searchTypedAt).TotalMilliseconds < 220)
                     return FaustusResult.InProgress;
                 if (!CanClick()) return FaustusResult.InProgress;
 
@@ -1108,10 +1321,12 @@ namespace AutoExile.Systems
                 var opt = FindPickerOption(picker, null, _activeTrade.WantBaseName);
                 bool insideViewport = opt != null && IsOptionInsidePickerViewport(gc, pickerEl, searchBar, opt);
 
-                if (!_searchTypedForPicker && (!insideViewport || _pickClickAttempts > 0) && searchBar != null)
+                bool preferSearchFirstWant = _activeTrade.WantBaseName.Contains("Eldritch", StringComparison.OrdinalIgnoreCase) ||
+                                             _activeTrade.WantBaseName.Contains("Divine", StringComparison.OrdinalIgnoreCase);
+                if (!_searchTypedForPicker && (preferSearchFirstWant || !insideViewport || _pickClickAttempts > 0) && searchBar != null)
                 {
                     var r = searchBar.GetClientRect();
-                    if (BotInput.ClickAndTypeText(ToAbsolutePos(gc, new Vector2(r.Center.X, r.Center.Y)), _activeTrade.WantBaseName))
+                    if (BotInput.ClickAndTypeTextFast(ToAbsolutePos(gc, new Vector2(r.Center.X, r.Center.Y)), _activeTrade.WantBaseName))
                     {
                         _searchTypedForPicker = true;
                         _searchTypedAt = DateTime.Now;
@@ -1168,7 +1383,7 @@ namespace AutoExile.Systems
             // Step 0: Compute planned sell & want quantities ONCE from live market ratio
             if (_plannedSellQty <= 0 || _plannedWantQty <= 0)
             {
-                if ((DateTime.Now - _ratioWaitSince).TotalMilliseconds < 550)
+                if ((DateTime.Now - _ratioWaitSince).TotalMilliseconds < 280)
                     return FaustusResult.InProgress;
 
                 if (!TryReadLiveMarketRatio(panel, out int wantedRatio, out int offeredRatio, _lastAttemptedWantQty, _lastAttemptedSellQty) ||
@@ -1213,7 +1428,16 @@ namespace AutoExile.Systems
                 }
                 if (liveValueRatio < minAcceptable)
                 {
-                    ctx.Log($"[Faustus] SAFETY SKIP {_activeTrade.Label}: live ratio {wantedRatio}:{offeredRatio} is {(1.0 - liveValueRatio) * 100:F0}% below poe.ninja (max {(1.0 - minAcceptable) * 100:F0}%)");
+                    // Wait up to 2.5s for PoE's Market Ratio element to finish refreshing after picking Have/Want
+                    // (otherwise a stale/truncated rate causes a false SAFETY SKIP!).
+                    string rawMr = SafeGetBaseName(() => TryGetChild(panel, 14)?.TextNoTags ?? TryGetChild(panel, 14)?.Text) ?? "";
+                    bool ratioLooksIncomplete = !rawMr.Contains(':') && !rawMr.Any(char.IsDigit);
+                    double waitLimit = ratioLooksIncomplete ? 2.6 : 2.0;
+                    if ((DateTime.Now - _ratioWaitSince).TotalSeconds < waitLimit)
+                        return FaustusResult.InProgress;
+                    ctx.Log($"[Faustus] SAFETY SKIP {_activeTrade.Label}: live ratio {wantedRatio}:{offeredRatio} is {(1.0 - liveValueRatio) * 100:F0}% below poe.ninja (max {(1.0 - minAcceptable) * 100:F0}%, raw='{rawMr.Replace("\n", " ")}') — cooling down 30m");
+                    if (!_activeTrade.IsCraftRestock)
+                        _safetySkipCooldowns[_activeTrade.HaveBaseName] = DateTime.Now.AddMinutes(30);
                     if (!AdvanceToNextTrade(ctx))
                         SetState(FaustusState.ClosingPanel);
                     return FaustusResult.InProgress;
@@ -1243,9 +1467,17 @@ namespace AutoExile.Systems
                     return FaustusResult.InProgress;
                 }
 
-                // Avoid overpaying fractional dust: compute exact minimum Have units needed for finalWantQty at market rate.
-                // Do NOT blindly add +1c overpay (triggers PoE's confirmation popup and blocks subsequent trades).
+                // Compute exact minimum Have units needed AND re-align finalWantQty UP to match market rate!
+                // CRITICAL: if ratio is 11:1 and DesiredBuyQty=26, Ceiling(26/11)=3 Chaos; we MUST ask for
+                // 3*11 = 33 Alchemy (NOT 26!), otherwise 3->26 is 22% worse than market and triggers PoE's
+                // "worse than market ratio" confirmation popup!
                 int finalSellQty = Math.Min(availToSell, Math.Max(1, (int)Math.Ceiling(finalWantQty / wantPerHave)));
+                if (_activeTrade.IsCraftRestock || _activeTrade.DesiredBuyQty > 0)
+                {
+                    int alignedWant = (int)Math.Floor(finalSellQty * wantPerHave);
+                    if (alignedWant > finalWantQty)
+                        finalWantQty = alignedWant;
+                }
                 if (finalSellQty <= 0 || finalWantQty <= 0)
                 {
                     if (!AdvanceToNextTrade(ctx))
@@ -1286,12 +1518,12 @@ namespace AutoExile.Systems
                 return FaustusResult.InProgress;
             }
 
-            // Step 1: Type I Have quantity (OfferedItemCountInput)
+            // Step 1: Type I Have quantity (OfferedItemCountInput) without moving OS mouse
             if (!_haveQtyTyped)
             {
                 if (!CanClick()) return FaustusResult.InProgress;
                 var r = haveInput.GetClientRect();
-                if (BotInput.ClickAndTypeText(ToAbsolutePos(gc, new Vector2(r.Center.X, r.Center.Y)), _plannedSellQty.ToString()))
+                if (BotInput.ClickAndTypeTextFast(ToAbsolutePos(gc, new Vector2(r.Center.X, r.Center.Y)), _plannedSellQty.ToString()))
                 {
                     _haveQtyTyped = true;
                     _lastClickAt = DateTime.Now;
@@ -1304,7 +1536,7 @@ namespace AutoExile.Systems
             {
                 if (!CanClick()) return FaustusResult.InProgress;
                 var r = wantInput.GetClientRect();
-                if (BotInput.ClickAndTypeText(ToAbsolutePos(gc, new Vector2(r.Center.X, r.Center.Y)), _plannedWantQty.ToString()))
+                if (BotInput.ClickAndTypeTextFast(ToAbsolutePos(gc, new Vector2(r.Center.X, r.Center.Y)), _plannedWantQty.ToString()))
                 {
                     _wantQtyTyped = true;
                     _lastClickAt = DateTime.Now;
@@ -1313,7 +1545,7 @@ namespace AutoExile.Systems
             }
 
             // Step 3: Verify BOTH boxes contain our exact planned integers before placing order!
-            if ((DateTime.Now - _lastClickAt).TotalMilliseconds < 320)
+            if ((DateTime.Now - _lastClickAt).TotalMilliseconds < 180)
                 return FaustusResult.InProgress;
 
             int readHave = ParsePositiveInt(haveInput.TextNoTags ?? haveInput.Text);
@@ -1349,7 +1581,7 @@ namespace AutoExile.Systems
             }
 
             // Let typed quantity finish & PoE recalculate deal gold cost (observed 15g -> 780g lag)
-            if (BotInput.IsBatchRunning || (DateTime.Now - _stateEnteredAt).TotalMilliseconds < 750)
+            if (BotInput.IsBatchRunning || (DateTime.Now - _stateEnteredAt).TotalMilliseconds < 380)
                 return FaustusResult.InProgress;
 
             if (!CanClick() || !BotInput.CanAct) return FaustusResult.InProgress;
@@ -1365,6 +1597,26 @@ namespace AutoExile.Systems
                 return FaustusResult.InProgress;
             }
 
+            // Hard 10 active orders limit check right before placing a new order!
+            if (_placeOrderAttempts == 0)
+            {
+                var (usedSlots, maxSlots) = ReadOrderSlotCapacity(panel);
+                if (usedSlots >= maxSlots)
+                {
+                    if (FindClaimableOrderElement(panel) != null)
+                    {
+                        ctx.Log($"[Faustus] Order slots full ({usedSlots}/{maxSlots}) before placing {_activeTrade.Label} — claiming completed orders first");
+                        _didPostTradeClaim = false;
+                        _claimClicksDone = 0;
+                        SetState(FaustusState.ClaimingOrders);
+                        return FaustusResult.InProgress;
+                    }
+                    ctx.Log($"[Faustus] Active order limit reached ({usedSlots}/{maxSlots}) — stopping new placements");
+                    SetState(FaustusState.ClosingPanel);
+                    return FaustusResult.InProgress;
+                }
+            }
+
             var placeBtn = FindPlaceOrderButton(panel);
             if (placeBtn == null || !placeBtn.IsVisible)
             {
@@ -1372,20 +1624,62 @@ namespace AutoExile.Systems
                 return FaustusResult.InProgress;
             }
 
-            // If we already clicked Place Order, handle any separate confirmation popup AND verify server accepted it
+            // If we already clicked Place Order, handle price-change / ratio warning popups AND verify acceptance
             if (_placeOrderAttempts > 0)
             {
-                var confirmBtn = FindConfirmationDialogButton(gc, panel);
-                if (confirmBtn != null && confirmBtn.IsVisible && (DateTime.Now - _placeClickSentAt).TotalMilliseconds >= 350)
+                var (confirmBtn, cancelBtn, popupSummary) = FindConfirmationDialogButtons(gc, panel);
+                if ((confirmBtn != null || cancelBtn != null) && (DateTime.Now - _placeClickSentAt).TotalMilliseconds >= 220)
                 {
-                    var cmr = confirmBtn.GetClientRect();
-                    var cmAbs = ToAbsolutePos(gc, new Vector2(cmr.X + cmr.Width / 2f, cmr.Y + cmr.Height / 2f));
-                    if (BotInput.Click(cmAbs))
+                    if (!_loggedPopupDiag)
                     {
-                        _lastClickAt = DateTime.Now;
-                        _placeClickSentAt = DateTime.Now;
-                        ctx.Log($"[Faustus] Clicked confirmation popup button at ({cmAbs.X:F0},{cmAbs.Y:F0})");
+                        _loggedPopupDiag = true;
+                        ctx.Log($"[Faustus] Confirmation/warning popup detected: '{popupSummary}'");
                     }
+
+                    // Re-verify live market ratio against poe.ninja before confirming a price/ratio warning!
+                    bool ratioSafeToConfirm = true;
+                    if (TryReadLiveMarketRatio(panel, out int liveW, out int liveO) && liveW > 0 && liveO > 0)
+                    {
+                        double liveValRatio = ((double)liveW * _activeTrade.ExpectedWantUnitChaos) /
+                                              ((double)liveO * Math.Max(0.0001, _activeTrade.ExpectedHaveUnitChaos));
+                        double minOk = _activeTrade.IsCraftRestock
+                            ? 0.35
+                            : 1.0 - (ctx.Settings.Faustus.MaxPriceDeviationPercent.Value / 100.0);
+                        double maxOk = _activeTrade.IsCraftRestock ? 3.5 : 2.0;
+                        if (liveValRatio < minOk || liveValRatio > maxOk)
+                        {
+                            ratioSafeToConfirm = false;
+                            ctx.Log($"[Faustus] Popup SAFETY CANCEL for {_activeTrade.Label}: live ratio {liveW}:{liveO} ({liveValRatio:F2}x poe.ninja) outside safe bounds");
+                        }
+                    }
+
+                    if (ratioSafeToConfirm && confirmBtn != null && confirmBtn.IsVisible)
+                    {
+                        var cmr = confirmBtn.GetClientRect();
+                        var cmAbs = ToAbsolutePos(gc, new Vector2(cmr.X + cmr.Width / 2f, cmr.Y + cmr.Height / 2f));
+                        if (BotInput.ClickUiFast(cmAbs))
+                        {
+                            _lastClickAt = DateTime.Now;
+                            _placeClickSentAt = DateTime.Now;
+                            ctx.Log($"[Faustus] Confirmed warning popup (ratio verified safe) at ({cmAbs.X:F0},{cmAbs.Y:F0})");
+                        }
+                        return FaustusResult.InProgress;
+                    }
+
+                    // Unsafe shift or no Confirm button -> Cancel cleanly and skip trade
+                    if (cancelBtn != null && cancelBtn.IsVisible)
+                    {
+                        var crCancel = cancelBtn.GetClientRect();
+                        BotInput.ClickUiFast(ToAbsolutePos(gc, new Vector2(crCancel.X + crCancel.Width / 2f, crCancel.Y + crCancel.Height / 2f)));
+                        _lastClickAt = DateTime.Now;
+                    }
+                    else
+                    {
+                        TryPressEscape(gc);
+                        _lastClickAt = DateTime.Now;
+                    }
+                    if (!AdvanceToNextTrade(ctx))
+                        SetState(FaustusState.ClosingPanel);
                     return FaustusResult.InProgress;
                 }
 
@@ -1405,11 +1699,34 @@ namespace AutoExile.Systems
                     return FaustusResult.InProgress;
                 }
 
-                if ((DateTime.Now - _placeClickSentAt).TotalMilliseconds < 1100)
+                if ((DateTime.Now - _placeClickSentAt).TotalMilliseconds < 700)
                     return FaustusResult.InProgress;
+
+                // If PoE auto-adjusted the ratio boxes mid-order (market price shifted), re-fill ONCE with fresh live rate!
+                if (_ratioRefillRetries < 1)
+                {
+                    int boxHave = ParsePositiveInt(SafeGetBaseName(() => panel.OfferedItemCountInput?.TextNoTags ?? panel.OfferedItemCountInput?.Text));
+                    int boxWant = ParsePositiveInt(SafeGetBaseName(() => panel.WantedItemCountInput?.TextNoTags ?? panel.WantedItemCountInput?.Text));
+                    if ((boxHave > 0 && boxHave != _plannedSellQty) || (boxWant > 0 && boxWant != _plannedWantQty))
+                    {
+                        _ratioRefillRetries++;
+                        ctx.Log($"[Faustus] Live price shifted mid-order (boxes {boxHave}->{boxWant}, planned {_plannedSellQty}->{_plannedWantQty}) — re-evaluating fresh ratio");
+                        _plannedSellQty = 0;
+                        _plannedWantQty = 0;
+                        _haveQtyTyped = false;
+                        _wantQtyTyped = false;
+                        _placeOrderAttempts = 0;
+                        _loggedPopupDiag = false;
+                        _ratioWaitSince = DateTime.Now;
+                        SetState(FaustusState.LiquidateFillAndVerify);
+                        return FaustusResult.InProgress;
+                    }
+                }
 
                 if (_placeOrderAttempts >= 3)
                 {
+                    // Log any visible overlay/popup children so we never miss a new PoE confirmation layout
+                    LogUnexpectedModalDiag(ctx, gc, panel);
                     ctx.Log($"[Faustus] ORDER NOT PLACED (slots={curSlotsNow}, orders={curOrdersNow}, gold={dealGold}, have={_plannedSellQty}, want={_plannedWantQty}) after {_placeOrderAttempts} attempts — skipping {_activeTrade.Label}");
                     if (!AdvanceToNextTrade(ctx))
                         SetState(FaustusState.ClosingPanel);
@@ -1440,7 +1757,7 @@ namespace AutoExile.Systems
             string slotsTxt = SafeGetBaseName(() => TryGetChild(panel, 19)?.TextNoTags ?? TryGetChild(panel, 19)?.Text) ?? "?";
             var cr = clickBtn.GetClientRect();
             var clickAbs = ToAbsolutePos(gc, new Vector2(cr.X + cr.Width / 2f, cr.Y + cr.Height / 2f));
-            if (!BotInput.Click(clickAbs))
+            if (!BotInput.ClickUiFast(clickAbs))
                 return FaustusResult.InProgress;
 
             _lastClickAt = DateTime.Now;
@@ -1710,7 +2027,7 @@ namespace AutoExile.Systems
                     {
                         if (el == null || !el.IsVisible || depth > 4) return;
                         var r = el.GetClientRect();
-                        if (depth >= 1 && r.Width >= 80 && r.Height >= 10 && r.Height <= 44)
+                        if (depth >= 1 && r.Width >= 80 && r.Height >= 10 && r.Height <= 36)
                         {
                             string txt = (el.TextNoTags ?? el.Text ?? "").Trim();
                             if (txt.Contains("Search", StringComparison.OrdinalIgnoreCase) ||
@@ -1718,7 +2035,7 @@ namespace AutoExile.Systems
                             {
                                 namedMatch ??= el;
                             }
-                            else if (string.IsNullOrEmpty(txt) && r.Width >= 110 && r.Top > bestFallbackY)
+                            else if (string.IsNullOrEmpty(txt) && r.Width >= 110 && r.Width <= 420 && r.Top > bestFallbackY)
                             {
                                 bestFallbackY = r.Top;
                                 fallbackMatch = el;
@@ -1818,29 +2135,157 @@ namespace AutoExile.Systems
                    text.Contains("Выберите валюту", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static Element? FindConfirmationDialogButton(GameController gc, CurrencyExchangePanel exchangePanel)
+        private static (Element? ConfirmBtn, Element? CancelBtn, string Summary) FindConfirmationDialogButtons(
+            GameController gc,
+            CurrencyExchangePanel exchangePanel)
         {
             try
             {
                 var ui = gc.IngameState?.IngameUi;
-                if (ui == null) return null;
+                if (ui == null) return (null, null, "");
                 long exAddr = exchangePanel?.Address ?? 0;
+
+                // 1. Check PoE's dedicated PopUpWindow first (price/ratio change & confirmation modals live here),
+                //    then overlay children inside CurrencyExchangePanel itself (index >= 21, e.g. ratio warning modal),
+                //    then visible top-level IngameUi modal children up to depth 8.
+                var roots = new List<Element>();
+                try
+                {
+                    var pop = ui.PopUpWindow;
+                    if (pop != null && pop.IsVisible && (exAddr == 0 || pop.Address != exAddr))
+                        roots.Add(pop);
+                }
+                catch { }
+
+                try
+                {
+                    long pickerAddr = 0;
+                    try { pickerAddr = (exchangePanel?.CurrencyPicker as Element)?.Address ?? 0; } catch { }
+                    if (exchangePanel?.Children != null)
+                    {
+                        for (int i = 21; i < exchangePanel.Children.Count; i++)
+                        {
+                            var ov = exchangePanel.Children[i];
+                            if (ov == null || !ov.IsVisible) continue;
+                            if (pickerAddr != 0 && ov.Address == pickerAddr) continue;
+                            if (ov.GetClientRect().Width >= 120)
+                                roots.Add(ov);
+                        }
+                    }
+                }
+                catch { }
+
                 foreach (var child in ui.Children)
                 {
                     if (child == null || !child.IsVisible) continue;
-                    // CRITICAL: never match inside CurrencyExchangePanel itself (otherwise we re-click Place Order endlessly!)
                     if (exAddr != 0 && child.Address == exAddr) continue;
-                    var btn = FindButtonByTextRecursive(child, 3, "Confirm", "Accept", "Подтвердить", "Принять");
-                    if (btn != null && btn.IsVisible)
+                    if (roots.Any(r => r.Address == child.Address)) continue;
+                    roots.Add(child);
+                }
+
+                foreach (var root in roots)
+                {
+                    var confirm = FindButtonByTextRecursive(root, 8,
+                        "Confirm", "Accept", "Continue", "Proceed", "Yes", "OK", "Place Order",
+                        "Подтвердить", "Принять", "Продолжить", "Да");
+                    var cancel = FindButtonByTextRecursive(root, 8,
+                        "Cancel", "Decline", "No", "Close", "Отмена", "Нет");
+                    if (confirm == null && cancel == null) continue;
+
+                    // Validate button dimensions so we don't accidentally match tiny HUD labels
+                    bool validConfirm = confirm != null && confirm.IsVisible &&
+                        confirm.GetClientRect() is var cr && cr.Width >= 36 && cr.Width <= 320 && cr.Height >= 14 && cr.Height <= 68;
+                    bool validCancel = cancel != null && cancel.IsVisible &&
+                        cancel.GetClientRect() is var xr && xr.Width >= 36 && xr.Width <= 320 && xr.Height >= 14 && xr.Height <= 68;
+                    if (!validConfirm && !validCancel) continue;
+
+                    var texts = new List<string>();
+                    CollectTextsRecursive(root, 6, texts);
+                    string summary = string.Join(" | ", texts.Take(8));
+                    if (summary.Length > 180) summary = summary.Substring(0, 180);
+                    return (validConfirm ? confirm : null, validCancel ? cancel : null, summary);
+                }
+            }
+            catch { }
+            return (null, null, "");
+        }
+
+        private static void LogUnexpectedModalDiag(BotContext ctx, GameController gc, CurrencyExchangePanel panel)
+        {
+            try
+            {
+                var parts = new List<string>();
+                var pop = gc.IngameState?.IngameUi?.PopUpWindow;
+                if (pop != null && pop.IsVisible)
+                {
+                    var t = new List<string>();
+                    CollectTextsRecursive(pop, 6, t);
+                    parts.Add($"PopUpWindow(ch={pop.ChildCount}):'{string.Join("|", t.Take(6))}'");
+                }
+                if (panel.Children != null && panel.Children.Count > 21)
+                {
+                    for (int i = 21; i < panel.Children.Count; i++)
                     {
-                        var r = btn.GetClientRect();
-                        if (r.Width >= 45 && r.Width <= 260 && r.Height >= 18 && r.Height <= 56)
-                            return btn;
+                        var c = panel.Children[i];
+                        if (c == null || !c.IsVisible) continue;
+                        var t = new List<string>();
+                        CollectTextsRecursive(c, 5, t);
+                        parts.Add($"panel[{i}](ch={c.ChildCount}):'{string.Join("|", t.Take(6))}'");
+                    }
+                }
+                if (parts.Count > 0)
+                    ctx.Log($"[Faustus] Modal diag on failed place: {string.Join(" ; ", parts)}");
+            }
+            catch { }
+        }
+
+        private static (int Used, int Max) ReadOrderSlotCapacity(CurrencyExchangePanel panel)
+        {
+            int parsedUsed = -1;
+            int parsedMax = 10;
+            try
+            {
+                bool Search(Element? el, int depth)
+                {
+                    if (el == null || !el.IsVisible || depth < 0) return false;
+                    string? s = el.TextNoTags ?? el.Text;
+                    if (!string.IsNullOrEmpty(s))
+                    {
+                        var m = Regex.Match(s, @"(\d+)\s*/\s*(\d+)");
+                        if (m.Success && int.TryParse(m.Groups[1].Value, out int used) &&
+                            int.TryParse(m.Groups[2].Value, out int max) && max >= 1 && max <= 20)
+                        {
+                            parsedUsed = used;
+                            parsedMax = max;
+                            return true;
+                        }
+                    }
+                    var ch = el.Children;
+                    if (ch != null)
+                    {
+                        for (int i = 0; i < ch.Count; i++)
+                        {
+                            if (Search(ch[i], depth - 1)) return true;
+                        }
+                    }
+                    return false;
+                }
+
+                if (!Search(TryGetChild(panel, 19), 2))
+                {
+                    for (int i = 0; i < Math.Min(22, panel.Children.Count); i++)
+                    {
+                        if (i == 19) continue;
+                        if (Search(panel.Children[i], 1)) break;
                     }
                 }
             }
             catch { }
-            return null;
+
+            int liveOrders = 0;
+            try { liveOrders = panel.OrderElements?.Count ?? 0; } catch { }
+            int effectiveUsed = Math.Max(parsedUsed, liveOrders);
+            return (effectiveUsed, parsedMax);
         }
 
         private static int ReadOrderSlotsUsed(CurrencyExchangePanel panel)
@@ -2185,7 +2630,7 @@ namespace AutoExile.Systems
             {
                 var rect = element.GetClientRect();
                 var center = new Vector2(rect.X + rect.Width / 2f, rect.Y + rect.Height / 2f);
-                if (BotInput.Click(ToAbsolutePos(gc, center)))
+                if (BotInput.ClickUiFast(ToAbsolutePos(gc, center)))
                 {
                     _lastClickAt = DateTime.Now;
                     return true;
@@ -2218,6 +2663,34 @@ namespace AutoExile.Systems
                 if (entity.Path?.Contains(FaustusPath, StringComparison.OrdinalIgnoreCase) == true)
                     return entity;
             }
+            return null;
+        }
+
+        private static Vector2? FindFaustusLabelScreenPos(GameController gc, Entity faustus)
+        {
+            try
+            {
+                var labels = gc.IngameState?.IngameUi?.ItemsOnGroundLabelsVisible;
+                if (labels == null) return null;
+                var win = gc.Window.GetWindowRectangle();
+                foreach (var lbl in labels)
+                {
+                    if (lbl?.Label == null || !lbl.Label.IsVisible) continue;
+                    var item = lbl.ItemOnGround;
+                    if (item == null) continue;
+                    bool match = item.Id == faustus.Id
+                        || item.Path?.Contains(FaustusPath, StringComparison.OrdinalIgnoreCase) == true;
+                    if (!match) continue;
+                    var r = lbl.Label.GetClientRect();
+                    if (r.Width >= 10 && r.Height >= 6
+                        && r.Center.X > 10 && r.Center.X < win.Width - 10
+                        && r.Center.Y > 10 && r.Center.Y < win.Height - 10)
+                    {
+                        return new Vector2(win.X + r.Center.X, win.Y + r.Center.Y);
+                    }
+                }
+            }
+            catch { }
             return null;
         }
 

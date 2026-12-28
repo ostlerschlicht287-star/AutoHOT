@@ -54,7 +54,6 @@ namespace AutoExile
         private EntityCache _entityCache = new();
         private ThreatMap _threatMap = new();
         private DateTime _lastEntityPrune = DateTime.MinValue;
-        private GemValuationService _gemValuation = new();
         private BotRecorder _recorder = new();
         private BossFightRecorder _mavenRecorder = new();
         private HumanGameplayRecorder _humanRecorder = new();
@@ -67,8 +66,10 @@ namespace AutoExile
         private int _activeRunId;
         private string _activeRunArea = "";
         private double _activeRunStartChaos;
+        private double _activeRunStartExpenseChaos;
         private int _activeRunStartItems;
         private ProfileManager? _profileManager;
+        private StrategyManager? _strategyManager;
         private MapDatabase _mapDatabase = null!;
         private readonly PerformanceTracker _perf = new();
 
@@ -85,14 +86,8 @@ namespace AutoExile
         public BotRecorder Recorder => _recorder;
         public IBotMode ActiveMode => _mode;
         public BotContext Context => _ctx;
-        public HeistState? HeistState => _heistMode?.State;
 
-        // Mode references for ImGui buttons
-        private FollowerMode? _followerMode;
-        private BlightMode? _blightMode;
-        private SimulacrumMode? _simulacrumMode;
-        private HeistMode? _heistMode;
-        private LabyrinthMode? _labyrinthMode;
+        // Mode references
         private BossMode? _bossMode;
 
         // Area change tracking for tile map reload
@@ -195,16 +190,6 @@ namespace AutoExile
             };
 
             RegisterMode(new IdleMode());
-            _followerMode = new FollowerMode();
-            RegisterMode(_followerMode);
-            _blightMode = new BlightMode();
-            RegisterMode(_blightMode);
-            _simulacrumMode = new SimulacrumMode();
-            RegisterMode(_simulacrumMode);
-            _heistMode = new HeistMode();
-            RegisterMode(_heistMode);
-            _labyrinthMode = new LabyrinthMode();
-            RegisterMode(_labyrinthMode);
             _bossMode = new BossMode();
             _bossMode.Register(new KingEncounter());
             _bossMode.Register(new OshabiEncounter());
@@ -219,12 +204,6 @@ namespace AutoExile
             waveFarm.Register(new Modes.WaveFarm.FarmPlans.StackedDeckPlan());
             RegisterMode(waveFarm);
 
-            // Dedicated top-level Atlas Progression mode (same engine, Atlas Progression always ON)
-            var atlasMode = new Modes.AtlasProgressionMode();
-            atlasMode.Register(new Modes.WaveFarm.FarmPlans.AlchAndGoPlan());
-            atlasMode.Register(new Modes.WaveFarm.FarmPlans.StackedDeckPlan());
-            RegisterMode(atlasMode);
-
             // Picking a farm strategy in the web UI auto-applies that plan's defaults
             // (scarab slots, altar mod weights). Fires regardless of current bot mode
             // so the user can configure ahead of starting Wave Farming. Saved profiles
@@ -236,9 +215,11 @@ namespace AutoExile
             };
 
             // Register in-map mechanics
+            _mechanics.Register(new DeliriumMechanic());
             _mechanics.Register(new UltimatumMechanic());
             _mechanics.Register(new HarvestMechanic());
             _mechanics.Register(new WishesMechanic());
+            _mechanics.Register(new AbyssMechanic());
             _mechanics.Register(new EssenceMechanic());
             _mechanics.Register(new LegionMechanic());
             _mechanics.Register(new RitualMechanic());
@@ -263,6 +244,10 @@ namespace AutoExile
             _profileManager.Initialize(DirectoryFullName);
             _profileManager.OnProfileSwitched += _ => _runtime.Reset();
             _profileManager.LoadActive(Settings);
+
+            _strategyManager = new StrategyManager(msg => LogMessage($"[AutoExile] {msg}"));
+            _strategyManager.Initialize(DirectoryFullName);
+            _strategyManager.EnsureInitialPreset(Settings, "Harvest");
 
             if (Settings.ActiveMode != null)
             {
@@ -312,6 +297,48 @@ namespace AutoExile
                 }
             };
 
+            _lootTracker.OnExpenseRecorded = (name, qty, chaosVal) =>
+            {
+                var area = GameController?.Area?.CurrentArea?.Name ?? "";
+                _dataStore.RecordExpense(name, qty, chaosVal, area, _mode.Name, _activeRunId > 0 ? _activeRunId : null);
+            };
+
+            _mapTrade.OnMapPurchased = (count, chaosSpent) =>
+            {
+                if (chaosSpent > 0)
+                    _lootTracker.RecordMapPurchase(count, chaosSpent);
+            };
+
+            _stash.OnCurrencySpent = (orbName, qty) =>
+            {
+                double unitC = _ninjaPrice.GetPrice(orbName, NinjaPriceCategory.Currency).MinChaosValue;
+                if (unitC <= 0 && orbName.Equals("Exalted Orb", StringComparison.OrdinalIgnoreCase)) unitC = 1.0;
+                if (unitC > 0)
+                    _lootTracker.RecordExpense(orbName, qty, unitC * qty);
+            };
+
+            _mapDevice.OnMapOpened = (mapName, tier, threadName, threadCount) =>
+            {
+                double mapUnitC = Settings.MapRolling.RequireDeliriumMirror.Value
+                    ? _lootTracker.LastMapUnitChaos
+                    : Math.Max(1.0, _ninjaPrice.GetPrice("Map (Tier 16)", NinjaPriceCategory.Map).MinChaosValue);
+                _lootTracker.RecordExpense(
+                    Settings.MapRolling.RequireDeliriumMirror.Value ? "Map (T16 Mirror)" : $"Map (T{tier})",
+                    1,
+                    mapUnitC);
+
+                if (!string.IsNullOrWhiteSpace(threadName) && threadCount > 0)
+                {
+                    double threadUnitC = _ninjaPrice.GetPrice(threadName, NinjaPriceCategory.Thread).MinChaosValue;
+                    if (threadUnitC <= 0)
+                        threadUnitC = _ninjaPrice.GetPrice(threadName, NinjaPriceCategory.Currency).MinChaosValue;
+                    if (threadUnitC <= 0 && threadName.Contains("Abyss", StringComparison.OrdinalIgnoreCase))
+                        threadUnitC = 4.0;
+                    if (threadUnitC > 0)
+                        _lootTracker.RecordExpense(threadName, threadCount, threadUnitC * threadCount);
+                }
+            };
+
             // Wire map completion callback → data store runs.jsonl
             _lootTracker.OnMapCompleted = deaths =>
             {
@@ -323,9 +350,10 @@ namespace AutoExile
                     _activeRunId = _dataStore.StartRun(_mode.Name, area);
 
                 double runChaos = Math.Max(0, _lootTracker.TotalChaosValue - _activeRunStartChaos);
+                double runExpense = Math.Max(0, _lootTracker.TotalExpenseChaos - _activeRunStartExpenseChaos);
                 int runItems = Math.Max(0, _lootTracker.TotalItemsLooted - _activeRunStartItems);
                 _dataStore.EndRun(_activeRunId, highestWave: 0, deaths: deaths,
-                    totalChaos: runChaos, itemsLooted: runItems, completed: true);
+                    totalChaos: runChaos, itemsLooted: runItems, completed: true, expenseChaos: runExpense);
                 _activeRunId = 0;
                 _activeRunArea = "";
             };
@@ -334,9 +362,10 @@ namespace AutoExile
             {
                 if (_dataStore == null || _activeRunId == 0) return;
                 double runChaos = Math.Max(0, _lootTracker.TotalChaosValue - _activeRunStartChaos);
+                double runExpense = Math.Max(0, _lootTracker.TotalExpenseChaos - _activeRunStartExpenseChaos);
                 int runItems = Math.Max(0, _lootTracker.TotalItemsLooted - _activeRunStartItems);
                 _dataStore.EndRun(_activeRunId, highestWave: 0, deaths: deaths,
-                    totalChaos: runChaos, itemsLooted: runItems, completed: false);
+                    totalChaos: runChaos, itemsLooted: runItems, completed: false, expenseChaos: runExpense);
                 _activeRunId = 0;
                 _activeRunArea = "";
             };
@@ -361,11 +390,11 @@ namespace AutoExile
                 _webServer.Settings = Settings;
                 _webServer.DataStore = _dataStore;
                 _webServer.ProfileManager = _profileManager;
+                _webServer.StrategyManager = _strategyManager;
                 _webServer.Runtime = _runtime;
                 _webServer.MapDatabase = _mapDatabase;
                 _webServer.NinjaPrice = _ninjaPrice;
                 _webServer.LootTracker = _lootTracker;
-                _webServer.GemValuation = _gemValuation;
                 _webServer.ScanNearbyMonsters = () => RunOnTickThread(ScanNearbyMonstersForWebUI, new List<(string, string, float)>());
                 _webServer.GetPlayerBuffs = () => RunOnTickThread(GetPlayerBuffsForWebUI, new List<string>());
                 _webServer.GetDebugState = GetDebugStateSafeForWebUI;
@@ -964,6 +993,11 @@ namespace AutoExile
                     virtualClientY = BotInput.VirtualClientY,
                     rawEventsPerSec = BotInput.RawInputEventsPerSecond,
                     canAct = BotInput.CanAct,
+                    lootClickMode = BotInput.LootClickMode,
+                    fastLootActiveEngine = BotInput.ActiveFastLootEngine,
+                    fastLootPostMsgClicks = BotInput.FastLootPostMsgClicks,
+                    fastLootRestoreClicks = BotInput.FastLootRestoreClicks,
+                    fastLootPostMsgAutoFallback = BotInput.FastLootPostMsgAutoFallback,
                     recentActions = BotInput.GetRecentActions(15).Select(a => new
                     {
                         t = a.Timestamp.ToString("HH:mm:ss.fff"),
@@ -976,6 +1010,12 @@ namespace AutoExile
                 },
                 tileMap = new { isLoaded = _tileMap.IsLoaded, tileCount = _tileMap.TileCount, loadedArea = _tileMap.LoadedArea },
                 ui = uiState,
+                pinnedPopups = FindVisiblePinnedKeywordPopups(gc).Select(p => new
+                {
+                    title = p.Title,
+                    panel = $"{p.PanelRect.X:F0},{p.PanelRect.Y:F0},{p.PanelRect.Width:F0}x{p.PanelRect.Height:F0}",
+                    closeBtn = $"{p.CloseBtnRect.X:F0},{p.CloseBtnRect.Y:F0},{p.CloseBtnRect.Width:F0}x{p.CloseBtnRect.Height:F0}",
+                }).ToList(),
                 atlasDebug,
                 tradeDebug,
                 inventoryCount = invItems.Count,
@@ -1076,6 +1116,7 @@ namespace AutoExile
                 _activeRunId = _dataStore.StartRun(_mode.Name, currentArea);
                 _activeRunArea = currentArea;
                 _activeRunStartChaos = _lootTracker.TotalChaosValue;
+                _activeRunStartExpenseChaos = _lootTracker.TotalExpenseChaos;
                 _activeRunStartItems = _lootTracker.TotalItemsLooted;
             }
             _tileMap.Clear();
@@ -1234,8 +1275,18 @@ namespace AutoExile
             // without touching the physical mouse cursor or requiring PoE to be the foreground window.
             bool bgMode = Settings.BackgroundMode.Value;
             Systems.BotInput.BackgroundMode = bgMode;
+            Systems.BotInput.NoPhysicalMouseNavigation = Settings.NoPhysicalMouseNavigation.Value;
             Systems.BotInput.YieldMouseToUser = Settings.YieldMouseToUser.Value;
             Systems.BotInput.UserMouseYieldSeconds = Settings.UserMouseYieldSeconds.Value;
+            Systems.BotInput.SmoothMouseMovement = Settings.SmoothMouseMovement.Value;
+            Systems.BotInput.MouseMoveSpeed = Settings.MouseMoveSpeed.Value;
+            var configuredLootMode = Settings.Loot.LootClickMode.Value ?? "Auto (No Mouse Steal)";
+            if (Systems.BotInput.LootClickMode != configuredLootMode)
+            {
+                Systems.BotInput.LootClickMode = configuredLootMode;
+                if (configuredLootMode == "Auto (No Mouse Steal)")
+                    Systems.BotInput.ResetFastLootAutoProbe();
+            }
 
             // Live Win32 emergency stop hotkey (Insert / Pause / F10) — stops immediately on first press
             if (Systems.BotInput.ConsumeToggleRunningHotkey(Settings.ToggleRunning.Value.Key))
@@ -1427,6 +1478,12 @@ namespace AutoExile
             _loot.IgnoreQuestItems = Settings.Loot.IgnoreQuestItems.Value;
             _loot.FilterClusterJewels = Settings.Loot.FilterClusterJewels.Value;
             _loot.MinClusterJewelChaosValue = Settings.Loot.MinClusterJewelChaosValue.Value;
+            _loot.MinClusterJewelItemLevel = Settings.Loot.MinClusterJewelItemLevel.Value;
+            var clusterWlRaw = Settings.Loot.ClusterJewelWhitelist.Value ?? "";
+            _loot.ClusterJewelWhitelist = clusterWlRaw
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(s => s.Length > 0)
+                .ToList();
             _loot.FilterSkillGems = Settings.Loot.FilterSkillGems.Value;
             _loot.MinGemChaosValue = Settings.Loot.MinGemChaosValue.Value;
             _loot.AlwaysLoot20QualityGems = Settings.Loot.AlwaysLoot20QualityGems.Value;
@@ -1463,6 +1520,7 @@ namespace AutoExile
 
             // Sync interact radius (global setting used by all systems)
             _interaction.InteractRadius = Settings.InteractRadius.Value;
+            _interaction.LogCallback ??= msg => LogMessage($"[AutoExile] {msg}");
             _mapDevice.InteractRadius = Settings.InteractRadius.Value;
             _mapDevice.Interaction = _interaction;
             _stash.InteractRadius = Settings.InteractRadius.Value;
@@ -1493,9 +1551,6 @@ namespace AutoExile
             // Tick ninja price service (league detection, refresh timer)
             _ninjaPrice.Tick(GameController);
 
-            // Build gem colour map from game data (once)
-            _gemValuation.BuildColourMap(GameController);
-
             // Sync stash/map device settings
             _stash.ActionCooldownMs = Settings.Loot.StashItemCooldownMs.Value;
             _stash.ApplyIncubators = Settings.AutoApplyIncubators.Value;
@@ -1503,17 +1558,9 @@ namespace AutoExile
             // Record tick state BEFORE early returns so recordings capture paused/loading/settle state
             _recorder.RecordTick(GameController, _mode.Name,
                 (_mode as Modes.WaveFarm.WaveFarmMode)?.Status
-                ?? (_mode as BlightMode)?.Phase.ToString()
-                ?? (_mode as SimulacrumMode)?.Phase.ToString()
-                ?? (_mode as HeistMode)?.Phase.ToString()
-                ?? (_mode as LabyrinthMode)?.Phase.ToString()
-                ?? (_mode as FollowerMode)?.State.ToString()
                 ?? (_mode as BossMode)?.Phase.ToString()
                 ?? "",
                 (_mode as Modes.WaveFarm.WaveFarmMode)?.Decision
-                ?? (_mode as SimulacrumMode)?.Decision
-                ?? (_mode as HeistMode)?.Decision
-                ?? (_mode as FollowerMode)?.Decision
                 ?? (_mode as BossMode)?.Decision
                 ?? "",
                 (_mode as Modes.WaveFarm.WaveFarmMode)?.Status
@@ -1548,8 +1595,7 @@ namespace AutoExile
             // Auto-return from Town to Hideout via /hideout (e.g. after disconnect + auto-relog).
             // Never interfere with modes that intentionally operate in town/Rogue Harbour.
             var curArea = GameController.Area?.CurrentArea;
-            bool modeUsesTown = _mode is LabyrinthMode || _mode is HeistMode || _mode is FollowerMode;
-            if (Settings.AutoRelogOnDisconnect.Value && !modeUsesTown &&
+            if (Settings.AutoRelogOnDisconnect.Value &&
                 curArea != null && curArea.IsTown && !curArea.IsHideout)
             {
                 if (_townEnteredAt == DateTime.MinValue)
@@ -1645,17 +1691,10 @@ namespace AutoExile
             // Maven fight recorder — always runs, independent of bot mode
             _mavenRecorder.Tick(GameController);
 
-            // Sync follower settings
-            if (_followerMode != null)
-            {
-                _followerMode.LeaderName = Settings.Follower.LeaderName.Value;
-                _followerMode.FollowDistance = Settings.Follower.FollowDistance.Value;
-                _followerMode.StopDistance = Settings.Follower.StopDistance.Value;
-                _followerMode.FollowThroughTransitions = Settings.Follower.FollowThroughTransitions.Value;
-                _followerMode.EnableCombat = Settings.Follower.EnableCombat.Value;
-                _followerMode.EnableLoot = Settings.Follower.EnableLoot.Value;
-                _followerMode.LootNearLeaderOnly = Settings.Follower.LootNearLeaderOnly.Value;
-            }
+            // Auto-dismiss PoE 3.30 pinned keyword tooltip popups (e.g. "RANDOM BREACH THREAD MODIFIERS")
+            // which persist across zones, ignore Escape/Space, and physically block Stash/Loot/Portals!
+            if (canAct && !BotInput.IsBatchRunning && TryDismissPinnedKeywordPopups(GameController))
+                return;
 
             // Let the active mode decide what to do (may set up navigation paths)
             _mode.Tick(_ctx);
@@ -1709,7 +1748,6 @@ namespace AutoExile
                 BotInput.ResetUserMouseTracking();
                 if (!_lootTracker.IsActive)
                     _lootTracker.StartSession();
-                _simulacrumMode?.State.ResetWaveTimer();
                 LogMessage($"[AutoExile] Bot RESUMED ({source})");
             }
             else
@@ -1939,10 +1977,6 @@ namespace AutoExile
             CheckRange("Combat Range", b.CombatRange.Value);
             CheckRange("Interact Radius", Settings.InteractRadius.Value);
 
-            var f = Settings.Follower;
-            CheckRange("Follow Distance", f.FollowDistance.Value);
-            CheckRange("Stop Distance", f.StopDistance.Value);
-
             // Per-skill MaxTargetRange
             int i = 1;
             foreach (var slot in b.AllSkillSlots)
@@ -2012,10 +2046,6 @@ namespace AutoExile
         // Web Server
         // =================================================================
 
-        private long _lastTerrainHash;
-        private DateTime _lastTerrainRefresh = DateTime.MinValue;
-        private const double TerrainRefreshIntervalSec = 3.0;
-
         private void TickWebServer()
         {
             if (_webServer == null || !_webServer.IsRunning) return;
@@ -2033,23 +2063,7 @@ namespace AutoExile
                 try { work(); } catch { }
             }
 
-            // Refresh terrain data on area change or periodically (for exploration updates)
             var currentHash = GameController.IngameState?.Data?.CurrentAreaHash ?? 0;
-            var needsRefresh = currentHash != _lastTerrainHash
-                || (DateTime.Now - _lastTerrainRefresh).TotalSeconds >= TerrainRefreshIntervalSec;
-
-            if (needsRefresh && currentHash != 0)
-            {
-                var pfGrid = GameController.IngameState?.Data?.RawPathfindingData;
-                var tgtGrid = GameController.IngameState?.Data?.RawTerrainTargetingData;
-                var terrain = MapRenderer.BuildTerrainData(pfGrid, tgtGrid, _exploration);
-                if (terrain != null)
-                {
-                    _webServer.UpdateTerrain(terrain, currentHash);
-                    _lastTerrainHash = currentHash;
-                    _lastTerrainRefresh = DateTime.Now;
-                }
-            }
 
             // Process commands from web UI
             while (_webServer.TryDequeueCommand(out var cmd))
@@ -2058,8 +2072,7 @@ namespace AutoExile
                 {
                     case "start":
                         Settings.Running.Value = true;
-                        if (!Settings.BackgroundMode.Value)
-                            Systems.BotInput.TryFocusGameWindow();
+                        Systems.BotInput.TryFocusGameWindow();
                         if (!_lootTracker.IsActive) _lootTracker.StartSession();
                         break;
                     case "stop":
@@ -2076,6 +2089,13 @@ namespace AutoExile
                 }
             }
 
+            // Throttle heavy status snapshot rebuilds to 250ms so web polling never spikes frame time
+            // while queued settings mutations and commands above still run every tick.
+            var snapNow = DateTime.Now;
+            if ((snapNow - _lastWebSnapshotAt).TotalMilliseconds < 250)
+                return;
+            _lastWebSnapshotAt = snapNow;
+
             // Build status snapshot for web UI — wrapped in try/catch so a single
             // bad entity or stale pointer doesn't kill all dashboard updates.
             try
@@ -2086,18 +2106,10 @@ namespace AutoExile
 
                 if (_mode is Modes.WaveFarm.WaveFarmMode waveFarm)
                 { status = waveFarm.Status; decision = waveFarm.Decision; }
-                else if (_mode is SimulacrumMode sim)
-                { phase = sim.Phase.ToString(); decision = sim.Decision; status = sim.StatusText; }
-                else if (_mode is BlightMode blight)
-                { phase = blight.Phase.ToString(); status = blight.StatusText; }
-                else if (_mode is HeistMode heist)
-                { phase = heist.Phase.ToString(); decision = heist.Decision; }
-                else if (_mode is FollowerMode follower)
-                { phase = follower.State.ToString(); decision = follower.Decision; status = follower.StatusText; }
-                else if (_mode is LabyrinthMode lab)
-                { phase = lab.Phase.ToString(); status = lab.StatusText; }
+                else if (_mode is BossMode boss)
+                { phase = boss.Phase.ToString(); decision = boss.Decision; status = boss.Status; }
 
-                // Player position for map overlay
+                // Player position
                 var playerGridPos = GameController.Player?.GridPosNum ?? Vector2.Zero;
                 var playerGrid = new Vector2(playerGridPos.X, playerGridPos.Y);
 
@@ -2162,12 +2174,6 @@ namespace AutoExile
                 var esPct = Sanitize(life?.ESPercentage ?? 0f);
                 var manaPct = Sanitize(life?.MPPercentage ?? 0f);
 
-                // Collect entities/nav safely — these iterate game state that can go stale
-                List<MapEntity>? entities = null;
-                try { entities = MapRenderer.CollectEntities(GameController, playerGrid); } catch { }
-                List<float[]>? navPath = null;
-                try { navPath = MapRenderer.CollectNavPath(_navigation); } catch { }
-
                 _webServer.UpdateStatus(new BotStatusSnapshot
                 {
                     Running = Settings.Running.Value,
@@ -2206,17 +2212,6 @@ namespace AutoExile
                         ? (int)_runtime.Remaining(Settings.Run.MaxRuntimeMinutes.Value).TotalSeconds
                         : 0,
                     RuntimeMaxMinutes       = Settings.Run.MaxRuntimeMinutes.Value,
-                    // Simulacrum stats
-                    SimWave = _simulacrumMode?.State.CurrentWave ?? 0,
-                    SimWaveActive = _simulacrumMode?.State.IsWaveActive ?? false,
-                    SimDeaths = _simulacrumMode?.State.DeathCount ?? 0,
-                    SimRuns = _simulacrumMode?.State.RunsCompleted ?? 0,
-                    SimAvgWaves = Sanitize((float)(_simulacrumMode?.State.AverageWavesPerRun ?? 0)),
-                    SimAvgRunTime = _simulacrumMode?.State.RunsCompleted > 0
-                        ? _simulacrumMode.State.AverageRunDuration.ToString(@"m\:ss") : "",
-                    SimRunTime = _simulacrumMode != null && _mode == _simulacrumMode
-                        && _simulacrumMode.Phase >= SimPhase.FindMonolith && _simulacrumMode.Phase <= SimPhase.ExitMap
-                        ? (DateTime.Now - _simulacrumMode.State.RunStartedAt).ToString(@"m\:ss") : "",
 
                     // Boss stats
                     BossRuns = _bossMode?.RunsCompleted ?? 0,
@@ -2234,22 +2229,10 @@ namespace AutoExile
                     FarmRuns = (_mode as Modes.WaveFarm.WaveFarmMode)?.RunsCompleted ?? 0,
                     FarmPhase = (_mode as Modes.WaveFarm.WaveFarmMode)?.Status ?? "",
 
-                    // Labyrinth stats
-                    LabIzaroEncounters = _labyrinthMode?.State.IzaroEncounterCount ?? 0,
-                    LabDeaths = _labyrinthMode?.State.DeathCount ?? 0,
-                    LabRuns = _labyrinthMode?.State.RunsCompleted ?? 0,
-                    LabGemsTransformed = _labyrinthMode?.State.GemsTransformed ?? 0,
-                    LabTotalProfit = Sanitize((float)(_labyrinthMode?.State.TotalProfit ?? 0)),
-                    LabSelectedGem = _labyrinthMode?.State.SelectedGemName ?? "",
-
                     Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-
-                    // Map overlay
                     PlayerGridX = Sanitize(playerGrid.X),
                     PlayerGridY = Sanitize(playerGrid.Y),
                     AreaHash = currentHash,
-                    Entities = entities,
-                    NavPath = navPath,
                     SkillBar = detectedSkills,
                 });
             }
@@ -2337,12 +2320,11 @@ namespace AutoExile
         {
             if (!_exploration.IsInitialized) return;
 
-            bool ignoreLabTrials = _mode is not LabyrinthMode;
             int beforeCount = _exploration.KnownTransitions.Count;
             foreach (var entity in GameController.EntityListWrapper.OnlyValidEntities)
             {
                 if (entity.Type != ExileCore.Shared.Enums.EntityType.AreaTransition) continue;
-                if (ignoreLabTrials && InteractionSystem.IsBlacklistedTrialEntity(entity)) continue;
+                if (InteractionSystem.IsBlacklistedTrialEntity(entity)) continue;
                 var gridPos = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
                 var label = string.IsNullOrEmpty(entity.RenderName)
                     ? (entity.Path ?? "")
@@ -2350,27 +2332,25 @@ namespace AutoExile
                 _exploration.RecordTransition(gridPos, label);
             }
 
-            // Also scan TileEntities (~360-400g range, 2x network bubble!) so Boss Arena doors
+            // Also scan cached TileEntities (~360-400g range, 2x network bubble!) so Boss Arena doors
             // tucked in outer corners are discovered early — gated by SnapToActiveBlob(25g) so
             // transitions inside disconnected Boss Arena blobs are never misattributed to blob #0.
-            var tileEntities = GameController.IngameState?.Data?.TileEntities;
-            if (tileEntities != null)
+            var tileEntities = Modes.WaveFarm.Tasks.PassiveRadarService.GetCachedTileEntities(GameController);
+            foreach (var te in tileEntities)
             {
-                foreach (var entity in tileEntities)
-                {
-                    if (entity == null || string.IsNullOrEmpty(entity.Path)) continue;
-                    if (entity.Type != ExileCore.Shared.Enums.EntityType.AreaTransition &&
-                        !entity.Path.Contains("AreaTransition", StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    if (ignoreLabTrials && InteractionSystem.IsBlacklistedTrialEntity(entity)) continue;
-                    var gridPos = new Vector2(entity.GridPosNum.X, entity.GridPosNum.Y);
-                    if (gridPos.X <= 0 && gridPos.Y <= 0) continue;
-                    if (_exploration.SnapToActiveBlob(gridPos, 25f) == null) continue;
-                    var label = string.IsNullOrEmpty(entity.RenderName)
-                        ? entity.Path
-                        : $"{entity.RenderName} | {entity.Path}";
-                    _exploration.RecordTransition(gridPos, label);
-                }
+                var entity = te.Entity;
+                if (entity == null || string.IsNullOrEmpty(te.Path)) continue;
+                if (te.Type != ExileCore.Shared.Enums.EntityType.AreaTransition &&
+                    !te.Path.Contains("AreaTransition", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (InteractionSystem.IsBlacklistedTrialEntity(entity)) continue;
+                var gridPos = te.GridPosNum;
+                if (gridPos.X <= 0 && gridPos.Y <= 0) continue;
+                if (_exploration.SnapToActiveBlob(gridPos, 45f) == null) continue;
+                var label = string.IsNullOrEmpty(te.RenderName)
+                    ? te.Path
+                    : $"{te.RenderName} | {te.Path}";
+                _exploration.RecordTransition(gridPos, label);
             }
 
             if (_exploration.KnownTransitions.Count > beforeCount)
@@ -2406,25 +2386,24 @@ namespace AutoExile
                 return;
             _lastMinimapIconScan = DateTime.Now;
 
-            var tileEntities = gc.IngameState?.Data?.TileEntities;
-            if (tileEntities == null) return;
-
-            foreach (var entity in tileEntities)
+            var tileEntities = Modes.WaveFarm.Tasks.PassiveRadarService.GetCachedTileEntities(gc);
+            foreach (var te in tileEntities)
             {
-                if (entity?.Path == null) continue;
-                if (_knownMinimapIcons.ContainsKey(entity.Id)) continue;
+                var entity = te.Entity;
+                if (entity == null || string.IsNullOrEmpty(te.Path)) continue;
+                if (_knownMinimapIcons.ContainsKey(te.Id)) continue;
                 try
                 {
                     var mic = entity.GetComponent<ExileCore.PoEMemory.Components.MinimapIcon>();
                     if (mic?.Name == null) continue;
 
-                    _knownMinimapIcons[entity.Id] = new MinimapIconEntry
+                    _knownMinimapIcons[te.Id] = new MinimapIconEntry
                     {
-                        EntityId = entity.Id,
+                        EntityId = te.Id,
                         IconName = mic.Name,
-                        Path = entity.Path,
-                        GridPos = entity.GridPosNum,
-                        EntityType = entity.Type.ToString(),
+                        Path = te.Path,
+                        GridPos = te.GridPosNum,
+                        EntityType = te.Type.ToString(),
                     };
                 }
                 catch { }
@@ -2605,62 +2584,17 @@ namespace AutoExile
             {
                 Name = _mode.Name,
             };
-            if (_mode is SimulacrumMode sim)
-            {
-                snapshot.Mode.Phase = sim.Phase.ToString();
-                snapshot.Mode.Status = sim.StatusText;
-                snapshot.Mode.Decision = sim.Decision;
-                snapshot.Mode.Extra["wave"] = sim.State.CurrentWave;
-                snapshot.Mode.Extra["isWaveActive"] = sim.State.IsWaveActive;
-                snapshot.Mode.Extra["deaths"] = sim.State.DeathCount;
-                snapshot.Mode.Extra["monolithPos"] = sim.State.MonolithPosition.HasValue
-                    ? new[] { sim.State.MonolithPosition.Value.X, sim.State.MonolithPosition.Value.Y }
-                    : (object)Array.Empty<float>();
-                snapshot.Mode.Extra["highestWave"] = sim.State.HighestWaveThisRun;
-            }
-            else if (_mode is Modes.WaveFarm.WaveFarmMode wf)
+            if (_mode is Modes.WaveFarm.WaveFarmMode wf)
             {
                 snapshot.Mode.Status = wf.Status;
                 snapshot.Mode.Decision = wf.Decision;
                 snapshot.Mode.Extra["runsCompleted"] = wf.RunsCompleted;
             }
-            else if (_mode is BlightMode blight)
+            else if (_mode is BossMode boss)
             {
-                snapshot.Mode.Phase = blight.Phase.ToString();
-                snapshot.Mode.Status = blight.StatusText;
-                var bs = blight.State;
-                snapshot.Mode.Extra["pumpEntityId"] = bs.PumpEntityId;
-                snapshot.Mode.Extra["pumpPos"] = bs.PumpPosition.HasValue
-                    ? new[] { bs.PumpPosition.Value.X, bs.PumpPosition.Value.Y }
-                    : (object)Array.Empty<float>();
-                snapshot.Mode.Extra["isEncounterActive"] = bs.IsEncounterActive;
-                snapshot.Mode.Extra["isEncounterDone"] = bs.IsEncounterDone;
-                snapshot.Mode.Extra["isTimerDone"] = bs.IsTimerDone;
-                snapshot.Mode.Extra["encounterSucceeded"] = bs.EncounterSucceeded;
-                snapshot.Mode.Extra["pumpUnderAttack"] = bs.PumpUnderAttack;
-                snapshot.Mode.Extra["aliveMonsterCount"] = bs.AliveMonsterCount;
-                snapshot.Mode.Extra["chestCount"] = bs.ChestPositions.Count;
-                snapshot.Mode.Extra["portalPos"] = bs.PortalPosition.HasValue
-                    ? new[] { bs.PortalPosition.Value.X, bs.PortalPosition.Value.Y }
-                    : (object)Array.Empty<float>();
-                snapshot.Mode.Extra["deathCount"] = bs.DeathCount;
-            }
-            else if (_mode is FollowerMode follower)
-            {
-                snapshot.Mode.Phase = follower.State.ToString();
-                snapshot.Mode.Status = follower.StatusText;
-                snapshot.Mode.Decision = follower.Decision;
-                snapshot.Mode.Extra["leaderName"] = follower.LeaderName;
-                snapshot.Mode.Extra["followDistance"] = follower.FollowDistance;
-                snapshot.Mode.Extra["stopDistance"] = follower.StopDistance;
-                snapshot.Mode.Extra["lastLeaderPos"] = follower.LastLeaderGridPos.HasValue
-                    ? new[] { follower.LastLeaderGridPos.Value.X, follower.LastLeaderGridPos.Value.Y }
-                    : (object)Array.Empty<float>();
-                snapshot.Mode.Extra["transitionTarget"] = follower.TransitionTargetGridPos.HasValue
-                    ? new[] { follower.TransitionTargetGridPos.Value.X, follower.TransitionTargetGridPos.Value.Y }
-                    : (object)Array.Empty<float>();
-                snapshot.Mode.Extra["combatEnabled"] = follower.EnableCombat;
-                snapshot.Mode.Extra["lootEnabled"] = follower.EnableLoot;
+                snapshot.Mode.Phase = boss.Phase.ToString();
+                snapshot.Mode.Status = boss.Status;
+                snapshot.Mode.Decision = boss.Decision;
             }
 
             // Interaction state
@@ -2736,6 +2670,159 @@ namespace AutoExile
             return lastSlash >= 0 && lastSlash < metadata.Length - 1
                 ? metadata[(lastSlash + 1)..]
                 : metadata;
+        }
+
+        private DateTime _lastPinnedPopupDismissAt = DateTime.MinValue;
+        private DateTime _lastPinnedPopupScanAt = DateTime.MinValue;
+        private DateTime _lastWebSnapshotAt = DateTime.MinValue;
+        private readonly record struct PinnedPopupInfo(string Title, SharpDX.RectangleF PanelRect, SharpDX.RectangleF CloseBtnRect);
+
+        private bool TryDismissPinnedKeywordPopups(GameController gc)
+        {
+            var now = DateTime.Now;
+            if ((now - _lastPinnedPopupDismissAt).TotalMilliseconds < 320)
+                return false;
+            if ((now - _lastPinnedPopupScanAt).TotalMilliseconds < 2500)
+                return false;
+            _lastPinnedPopupScanAt = now;
+
+            var popups = FindVisiblePinnedKeywordPopups(gc);
+            if (popups.Count == 0) return false;
+
+            // Dismiss top-most popup first (last in z-order)
+            var top = popups[0];
+            var wr = gc.Window.GetWindowRectangle();
+            var clickAbs = new System.Numerics.Vector2(
+                wr.X + top.CloseBtnRect.Center.X,
+                wr.Y + top.CloseBtnRect.Center.Y);
+            if (BotInput.ClickUiFast(clickAbs, instantRestoreCursor: true))
+            {
+                _lastPinnedPopupDismissAt = DateTime.Now;
+                LogMessage($"[AutoExile] [UI] Closing pinned keyword popup '{top.Title}' via X at ({top.CloseBtnRect.Center.X:F0},{top.CloseBtnRect.Center.Y:F0}) (remaining={popups.Count})");
+                return true;
+            }
+            return false;
+        }
+
+        private static List<PinnedPopupInfo> FindVisiblePinnedKeywordPopups(GameController gc)
+        {
+            var results = new List<PinnedPopupInfo>();
+            try
+            {
+                var ui = gc.IngameState?.IngameUi;
+                var uiRoot = gc.IngameState?.UIRoot;
+                var skipAddrs = new HashSet<long>();
+                void AddSkip(ExileCore.PoEMemory.Element? e) { if (e != null && e.Address != 0) skipAddrs.Add(e.Address); }
+                if (ui != null)
+                {
+                    AddSkip(ui.Atlas);
+                    AddSkip(ui.StashElement);
+                    AddSkip(ui.InventoryPanel);
+                    AddSkip(ui.Map);
+                    AddSkip(ui.ItemsOnGroundLabelElement);
+                    AddSkip(ui.ChatTitlePanel);
+                    AddSkip(ui.CurrencyExchangePanel);
+                    AddSkip(ui.TradeWindow);
+                    AddSkip(ui.OfflineMerchantPanel);
+                    AddSkip(ui.NpcDialog);
+                    AddSkip(ui.PurchaseWindow);
+                    AddSkip(ui.SellWindow);
+                    AddSkip(ui.TreePanel);
+                    AddSkip(ui.OpenLeftPanel);
+                    AddSkip(ui.OpenRightPanel);
+                    AddSkip(ui.GemLvlUpPanel);
+                }
+
+                var seenAddrs = new HashSet<long>();
+                var wr = gc.Window.GetWindowRectangle();
+
+                static bool LooksLikePinnedPopupText(string t)
+                {
+                    if (string.IsNullOrWhiteSpace(t)) return false;
+                    return (t.Contains("THREAD MODIFIERS", StringComparison.OrdinalIgnoreCase)) ||
+                           (t.Contains("At least one Modifier will always apply", StringComparison.OrdinalIgnoreCase)) ||
+                           (t.Contains("Modifiers which can be applied by Threads", StringComparison.OrdinalIgnoreCase)) ||
+                           (t.Contains("RANDOM ", StringComparison.OrdinalIgnoreCase) && t.Contains("MODIFIERS", StringComparison.OrdinalIgnoreCase)) ||
+                           (t.Equals("THREADS", StringComparison.OrdinalIgnoreCase));
+                }
+
+                static string? FindMatchingPopupTitle(ExileCore.PoEMemory.Element el, int depth)
+                {
+                    if (el == null || !el.IsVisible || depth > 3) return null;
+                    var txt = el.TextNoTags?.Trim();
+                    if (!string.IsNullOrEmpty(txt) && LooksLikePinnedPopupText(txt))
+                        return txt.Length > 48 ? txt[..48] : txt;
+                    var kids = el.Children;
+                    if (kids == null) return null;
+                    int lim = Math.Min(kids.Count, 24);
+                    for (int i = 0; i < lim; i++)
+                    {
+                        var found = FindMatchingPopupTitle(kids[i], depth + 1);
+                        if (found != null) return found;
+                    }
+                    return null;
+                }
+
+                static SharpDX.RectangleF? FindTopRightCloseButton(ExileCore.PoEMemory.Element panel, SharpDX.RectangleF panelRect, int depth)
+                {
+                    if (panel == null || !panel.IsVisible || depth > 3) return null;
+                    var kids = panel.Children;
+                    if (kids == null) return null;
+                    int lim = Math.Min(kids.Count, 30);
+                    for (int i = lim - 1; i >= 0; i--)
+                    {
+                        var c = kids[i];
+                        if (c == null || !c.IsVisible) continue;
+                        var cr = c.GetClientRect();
+                        if (cr.Width >= 8f && cr.Width <= 36f && cr.Height >= 8f && cr.Height <= 36f &&
+                            cr.Right >= panelRect.Right - 38f && cr.Right <= panelRect.Right + 10f &&
+                            cr.Top >= panelRect.Top - 10f && cr.Top <= panelRect.Top + 36f)
+                        {
+                            return cr;
+                        }
+                        var nested = FindTopRightCloseButton(c, panelRect, depth + 1);
+                        if (nested.HasValue) return nested;
+                    }
+                    return null;
+                }
+
+                void Scan(ExileCore.PoEMemory.Element? node, int depth)
+                {
+                    if (node == null || !node.IsVisible || depth > 4 || results.Count >= 8) return;
+                    if (node.Address != 0 && skipAddrs.Contains(node.Address)) return;
+
+                    var r = node.GetClientRect();
+                    bool sizeMatch = r.Width >= 110f && r.Width <= MathF.Max(520f, wr.Width * 0.65f) &&
+                                     r.Height >= 55f && r.Height <= MathF.Max(600f, wr.Height * 0.92f) &&
+                                     r.X >= -20f && r.Y >= -20f && r.X < wr.Width && r.Y < wr.Height;
+                    if (depth >= 1 && sizeMatch && !seenAddrs.Contains(node.Address))
+                    {
+                        var closeBtn = FindTopRightCloseButton(node, r, 0);
+                        if (closeBtn.HasValue)
+                        {
+                            var title = FindMatchingPopupTitle(node, 0);
+                            if (title != null)
+                            {
+                                seenAddrs.Add(node.Address);
+                                results.Add(new PinnedPopupInfo(title, r, closeBtn.Value));
+                                return; // don't descend into the same popup
+                            }
+                        }
+                    }
+
+                    var kids = node.Children;
+                    if (kids == null) return;
+                    int lim = Math.Min(kids.Count, 80);
+                    for (int i = lim - 1; i >= 0; i--)
+                        Scan(kids[i], depth + 1);
+                }
+
+                // Scan UIRoot first (pinned keyword tooltips sit at top z-order), then IngameUi
+                if (uiRoot != null) Scan(uiRoot, 0);
+                if (ui != null && results.Count == 0) Scan(ui, 0);
+            }
+            catch { }
+            return results;
         }
 
         private void TickGemLevelUp()
@@ -2915,15 +3002,8 @@ namespace AutoExile
 
             if (!gc.Player.IsAlive)
             {
-                // Track death for mode re-entry logic
-                if (!_wasDead && _blightMode != null)
-                    _blightMode.State.DeathCount++;
-                if (!_wasDead && _simulacrumMode != null)
-                    _simulacrumMode.State.DeathCount++;
-                if (!_wasDead && _heistMode != null)
-                    _heistMode.State.DeathCount++;
-                if (!_wasDead && _labyrinthMode != null)
-                    _labyrinthMode.State.DeathCount++;
+                // Track death for mode re-entry logic and live session stats
+                if (!_wasDead) _lootTracker.RecordDeath();
                 if (!_wasDead && _bossMode != null)
                     _bossMode.IncrementDeathCount();
                 if (!_wasDead)
@@ -3108,6 +3188,7 @@ namespace AutoExile
                 // opens PoE's ESC Pause Menu if the panel already closed!).
                 if (ui.AuguryFateWindow?.IsVisible == true &&
                     _mechanics.ActiveMechanic is not AuguryMechanic &&
+                    _mechanics.ActiveMechanic is not WishesMechanic &&
                     gc.Area?.CurrentArea?.IsHideout != true &&
                     ui.CurrencyExchangePanel?.IsVisible != true &&
                     !_faustus.IsBusy)
@@ -3154,21 +3235,12 @@ namespace AutoExile
         {
             _entityCache.OnEntityAdded(entity);
             _threatMap.OnEntityAdded(entity);
-
-            if (_blightMode != null && _mode == _blightMode)
-                _blightMode.OnEntityAdded(entity);
         }
 
         public override void EntityRemoved(Entity entity)
         {
             _entityCache.OnEntityRemoved(entity);
             _threatMap.OnEntityRemoved(entity);
-
-            if (_blightMode != null && _mode == _blightMode && GameController?.Player != null)
-            {
-                var playerPos = GameController.Player.GridPosNum;
-                _blightMode.OnEntityRemoved(entity, playerPos);
-            }
         }
 
         public void RegisterMode(IBotMode mode)

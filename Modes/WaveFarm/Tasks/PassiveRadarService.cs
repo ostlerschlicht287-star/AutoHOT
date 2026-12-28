@@ -23,18 +23,23 @@ namespace AutoExile.Modes.WaveFarm.Tasks
     public sealed class PassiveRadarService
     {
         private const int PassiveScanIntervalMs = 2000;
-        private const int TileCacheTtlMs = 2500;
+        private const int EmptyTileRetryMs = 3500;
+        private const int TileMoveRefreshCooldownMs = 6000;
+        private const float TileMoveRefreshDistGrid = 120f;
         private const int HeavyCombatMobThreshold = 12;
         private const double OpeningStrongboxMaxSeconds = 15.0;
 
         private static uint _tileCacheAreaHash;
         private static DateTime _tileCacheAt = DateTime.MinValue;
+        private static bool _tileCachePopulated;
+        private static Vector2 _tileCachePlayerPos;
         private static List<TileEntitySnapshot> _tileCache = new();
 
         /// <summary>
-        /// Single shared, throttled cache of relevant Data.TileEntities across ALL radar scanners
-        /// (Shrines, Strongboxes, Harvest, Legion, Augury, BossRadar). Avoids calling the expensive
-        /// ExileCore TileEntities remote-memory getter 5-7 times per second (which caused 575-813ms freezes).
+        /// Single shared, movement-gated cache of relevant Data.TileEntities across ALL radar scanners
+        /// (Shrines, Strongboxes, Harvest, Legion, Augury, Mirage, BossRadar). Refreshes only on new
+        /// AreaHash or after moving >= 120g (and >= 6s elapsed) so streamed chunks are discovered
+        /// without causing recurring 100-487ms remote memory stalls every 2.5 seconds.
         /// </summary>
         public static IReadOnlyList<TileEntitySnapshot> GetCachedTileEntities(ExileCore.GameController? gc)
         {
@@ -44,11 +49,24 @@ namespace AutoExile.Modes.WaveFarm.Tasks
 
             uint hash = area.Hash;
             var now = DateTime.Now;
-            if (hash == _tileCacheAreaHash && (now - _tileCacheAt).TotalMilliseconds < TileCacheTtlMs)
-                return _tileCache;
+            var pPos = gc.Player != null ? new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y) : Vector2.Zero;
+            if (hash == _tileCacheAreaHash)
+            {
+                double ageMs = (now - _tileCacheAt).TotalMilliseconds;
+                if (_tileCachePopulated)
+                {
+                    if (ageMs < TileMoveRefreshCooldownMs || Vector2.Distance(pPos, _tileCachePlayerPos) < TileMoveRefreshDistGrid)
+                        return _tileCache;
+                }
+                else if (ageMs < EmptyTileRetryMs)
+                {
+                    return _tileCache;
+                }
+            }
 
             _tileCacheAreaHash = hash;
             _tileCacheAt = now;
+            _tileCachePlayerPos = pPos;
             var list = new List<TileEntitySnapshot>(32);
             try
             {
@@ -67,6 +85,7 @@ namespace AutoExile.Modes.WaveFarm.Tasks
                             p.Contains("Harvest", StringComparison.OrdinalIgnoreCase) ||
                             p.Contains("Legion", StringComparison.OrdinalIgnoreCase) ||
                             p.Contains("Augury", StringComparison.OrdinalIgnoreCase) ||
+                            p.Contains("Faridun", StringComparison.OrdinalIgnoreCase) ||
                             p.Contains("Shrines", StringComparison.OrdinalIgnoreCase) ||
                             p.Contains("Strongbox", StringComparison.OrdinalIgnoreCase) ||
                             p.Contains("Boss", StringComparison.OrdinalIgnoreCase) ||
@@ -80,6 +99,7 @@ namespace AutoExile.Modes.WaveFarm.Tasks
             }
             catch { }
             _tileCache = list;
+            _tileCachePopulated = list.Count > 0;
             return _tileCache;
         }
 
@@ -87,6 +107,7 @@ namespace AutoExile.Modes.WaveFarm.Tasks
         {
             _tileCacheAreaHash = 0;
             _tileCacheAt = DateTime.MinValue;
+            _tileCachePopulated = false;
             _tileCache = new List<TileEntitySnapshot>();
         }
 
@@ -197,33 +218,60 @@ namespace AutoExile.Modes.WaveFarm.Tasks
                 return;
             }
 
-            if ((DateTime.Now - _lastPassiveScan).TotalMilliseconds < PassiveScanIntervalMs)
+            if ((DateTime.Now - _lastPassiveScan).TotalMilliseconds < StaggeredScanIntervalMs)
                 return;
 
             _lastPassiveScan = DateTime.Now;
 
+            // Stagger the 6 map-wide scanners across ticks (~340ms each -> ~2.0s full cycle)
+            // instead of running all 6 synchronously inside one 12-44ms frame spike.
+            int slot = _radarScanSlot++ % 6;
             using (ctx.Perf.SectionScope("passiveRadar.tick"))
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                ScanAndRememberShrines(ctx, playerPos, failedInteractables);
-                long tShr = sw.ElapsedMilliseconds;
-                ScanAndRememberStrongboxes(ctx, playerPos, failedInteractables);
-                long tBox = sw.ElapsedMilliseconds;
-                ctx.AltarHandler.ScanAndRememberAltars(ctx);
-                long tAlt = sw.ElapsedMilliseconds;
-                long dAug = 0, dHarv = 0, dLeg = 0;
-                foreach (var m in ctx.Mechanics.AllMechanics)
+                var mechSettings = ctx.Settings.Mechanics;
+                switch (slot)
                 {
-                    long t0 = sw.ElapsedMilliseconds;
-                    if (m is AuguryMechanic augMem) { augMem.ScanAndRememberCauldrons(ctx); dAug = sw.ElapsedMilliseconds - t0; }
-                    else if (m is HarvestMechanic harvMem) { harvMem.ScanAndRememberChests(ctx); dHarv = sw.ElapsedMilliseconds - t0; }
-                    else if (m is LegionMechanic legMem) { legMem.ScanAndRememberMonoliths(ctx); dLeg = sw.ElapsedMilliseconds - t0; }
+                    case 0:
+                        ScanAndRememberShrines(ctx, playerPos, failedInteractables);
+                        break;
+                    case 1:
+                        ScanAndRememberStrongboxes(ctx, playerPos, failedInteractables);
+                        break;
+                    case 2:
+                        ctx.AltarHandler.ScanAndRememberAltars(ctx);
+                        break;
+                    case 3:
+                        if (!string.Equals(mechSettings.Harvest.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                        {
+                            foreach (var m in ctx.Mechanics.AllMechanics)
+                                if (m is HarvestMechanic harvMem) { harvMem.ScanAndRememberChests(ctx); break; }
+                        }
+                        break;
+                    case 4:
+                        if (!string.Equals(mechSettings.Augury.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase) ||
+                            mechSettings.Augury.InvokeFatesAtBoss.Value)
+                        {
+                            foreach (var m in ctx.Mechanics.AllMechanics)
+                                if (m is AuguryMechanic augMem) { augMem.ScanAndRememberCauldrons(ctx); break; }
+                        }
+                        break;
+                    case 5:
+                        if (!string.Equals(mechSettings.Legion.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                        {
+                            foreach (var m in ctx.Mechanics.AllMechanics)
+                                if (m is LegionMechanic legMem) { legMem.ScanAndRememberMonoliths(ctx); break; }
+                        }
+                        break;
                 }
                 long total = sw.ElapsedMilliseconds;
-                if (total >= 80)
-                    ctx.Log($"[Perf][Radar] {total}ms (shr={tShr}, box={tBox - tShr}, alt={tAlt - tBox}, harv={dHarv}, leg={dLeg}, aug={dAug})");
+                if (total >= 40)
+                    ctx.Log($"[Perf][Radar] slot={slot} took {total}ms");
             }
         }
+
+        private int _radarScanSlot;
+        private const double StaggeredScanIntervalMs = 900.0;
 
         private void ScanAndRememberShrines(
             BotContext ctx,

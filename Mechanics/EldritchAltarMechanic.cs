@@ -102,11 +102,11 @@ namespace AutoExile.Mechanics
                 {
                     var lbl = labels[i];
                     var item = lbl?.ItemOnGround;
-                    if (item == null || item.Id == 0 || string.IsNullOrEmpty(item.Path) || lbl?.Label?.IsVisible != true)
-                        continue;
-                    if (!IsAltarPath(item.Path)) continue;
-                    bool isBlue = item.Path.Contains("TangleAltar", StringComparison.OrdinalIgnoreCase);
-                    bool isRed = item.Path.Contains("CleansingFireAltar", StringComparison.OrdinalIgnoreCase);
+                    if (item == null || item.Id == 0) continue;
+                    var path = item.Path;
+                    if (string.IsNullOrEmpty(path) || !IsAltarPath(path)) continue;
+                    bool isBlue = path.Contains("TangleAltar", StringComparison.OrdinalIgnoreCase);
+                    bool isRed = path.Contains("CleansingFireAltar", StringComparison.OrdinalIgnoreCase);
                     if (isBlue && !settings.BlueAltars.Value) continue;
                     if (isRed && !settings.RedAltars.Value) continue;
                     if (_blacklist.Contains(item.Id))
@@ -114,6 +114,7 @@ namespace AutoExile.Mechanics
                         _rememberedAltars.Remove(item.Id);
                         continue;
                     }
+                    if (lbl?.Label?.IsVisible != true) continue;
                     visibleLabelIds.Add(item.Id);
                     var pos = new Vector2(item.GridPosNum.X, item.GridPosNum.Y);
                     if (pos.X > 0f || pos.Y > 0f)
@@ -426,7 +427,14 @@ namespace AutoExile.Mechanics
                 bool needApproach = !btnOnScreen || dist > 90f;
                 if (needApproach)
                 {
-                    if (approachStalled || dist > 180f)
+                    // Do not chase or permanently blacklist far-off ground labels (>180g) — just defer
+                    // so we naturally pick up the altar once map exploration brings us closer.
+                    if (dist > 180f)
+                    {
+                        ClearPending();
+                        continue;
+                    }
+                    if (approachStalled)
                     {
                         ctx.Navigation.Stop(gc);
                         _blacklist.Add(entityId);
@@ -549,6 +557,8 @@ namespace AutoExile.Mechanics
         // Scoring
         // ══════════════════════════════════════════════════════════════
 
+        public const int HardBanWeight = -9999;
+
         private (Element Button, int BestScore, string Chosen, bool Skip)? TryScoreAltar(
             Element label, BotContext ctx)
         {
@@ -578,6 +588,7 @@ namespace AutoExile.Mechanics
                 bool pickTop = topScore >= bottomScore;
                 var button = pickTop ? topButton : bottomButton;
                 var bestScore = pickTop ? topScore : bottomScore;
+                bool hardBanned = bestScore <= HardBanWeight;
                 string topShort = topClean.Replace("\n", " | ");
                 string botShort = botClean.Replace("\n", " | ");
                 if (topShort.Length > 110) topShort = topShort[..110] + "...";
@@ -586,13 +597,97 @@ namespace AutoExile.Mechanics
                     ? $"TOP ({topScore}) [{topShort}] over BOT ({bottomScore}) [{botShort}]"
                     : $"BOT ({bottomScore}) [{botShort}] over TOP ({topScore}) [{topShort}]";
 
-                return (button, bestScore, chosen, false);
+                return (button, bestScore, chosen, hardBanned);
             }
             catch (Exception ex)
             {
                 ctx.Log($"[Altar] Score error: {ex.Message}");
                 return null;
             }
+        }
+
+        private static bool HasHardBanMatching(Dictionary<string, int> userWeights, string needleA, string? needleB = null)
+        {
+            foreach (var kv in userWeights)
+            {
+                if (kv.Value > HardBanWeight) continue;
+                if (!kv.Key.Contains(needleA, StringComparison.OrdinalIgnoreCase)) continue;
+                if (needleB == null || kv.Key.Contains(needleB, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsHardBannedByPattern(string mod, bool isPlayerTarget, Dictionary<string, int> userWeights)
+        {
+            if (userWeights == null || userWeights.Count == 0) return false;
+
+            // Meteor when you use a Flask
+            if (mod.Contains("Meteor", StringComparison.OrdinalIgnoreCase) &&
+                mod.Contains("Flask", StringComparison.OrdinalIgnoreCase) &&
+                HasHardBanMatching(userWeights, "Meteor", "Flask"))
+                return true;
+
+            // Chaos Damage per second during any Flask Effect
+            if (mod.Contains("Chaos Damage per second", StringComparison.OrdinalIgnoreCase) &&
+                mod.Contains("Flask", StringComparison.OrdinalIgnoreCase) &&
+                HasHardBanMatching(userWeights, "ChaosDamage", "Flask"))
+                return true;
+
+            // Lose Flask Charges / cannot gain Flask Charges
+            if (mod.Contains("Flask Charges", StringComparison.OrdinalIgnoreCase) &&
+                (mod.Contains("lose", StringComparison.OrdinalIgnoreCase) ||
+                 mod.Contains("cannot gain", StringComparison.OrdinalIgnoreCase)) &&
+                HasHardBanMatching(userWeights, "FlaskCharges"))
+                return true;
+
+            // Chaos Resistance / maximum Chaos Resistance (lethal DPS brick for Poison builds on mobs/boss AND dangerous on player)
+            if (mod.Contains("Chaos Resistance", StringComparison.OrdinalIgnoreCase) &&
+                HasHardBanMatching(userWeights, "ChaosResistance"))
+                return true;
+
+            // Reduced Recovery Rate (Life/Mana/ES)
+            if (mod.Contains("Recovery Rate", StringComparison.OrdinalIgnoreCase) &&
+                (mod.Contains("reduced", StringComparison.OrdinalIgnoreCase) ||
+                 mod.Contains("less", StringComparison.OrdinalIgnoreCase)) &&
+                HasHardBanMatching(userWeights, "RecoveryRate"))
+                return true;
+
+            // Burning Ground
+            if (mod.Contains("Burning Ground", StringComparison.OrdinalIgnoreCase) &&
+                HasHardBanMatching(userWeights, "BurningGround"))
+                return true;
+
+            // -Maximum Resistances on Player (never confuse with monster +10% max Fire/Cold/Lightning res)
+            if (isPlayerTarget && mod.StartsWith("-") &&
+                mod.Contains("maximum", StringComparison.OrdinalIgnoreCase) &&
+                mod.Contains("Resistance", StringComparison.OrdinalIgnoreCase) &&
+                HasHardBanMatching(userWeights, "maximum", "Resistance"))
+                return true;
+
+            // Player negative elemental/chaos resistances (Eater: -Cold/-Lightning, Exarch: -Fire/-Chaos)
+            // Never confuse with Monster/Boss positive resistance buffs (+80% Cold/Lightning/Fire).
+            if (isPlayerTarget && mod.StartsWith("-") &&
+                mod.Contains("Resistance", StringComparison.OrdinalIgnoreCase))
+            {
+                if (mod.Contains("Cold", StringComparison.OrdinalIgnoreCase) &&
+                    HasHardBanMatching(userWeights, "Cold", "Resistance"))
+                    return true;
+                if (mod.Contains("Lightning", StringComparison.OrdinalIgnoreCase) &&
+                    HasHardBanMatching(userWeights, "Lightning", "Resistance"))
+                    return true;
+                if (mod.Contains("Fire", StringComparison.OrdinalIgnoreCase) &&
+                    HasHardBanMatching(userWeights, "Fire", "Resistance"))
+                    return true;
+                if (mod.Contains("Chaos", StringComparison.OrdinalIgnoreCase) &&
+                    HasHardBanMatching(userWeights, "Chaos", "Resistance"))
+                    return true;
+                if (mod.Contains("Elemental", StringComparison.OrdinalIgnoreCase) &&
+                    HasHardBanMatching(userWeights, "Elemental", "Resistance"))
+                    return true;
+            }
+
+            return false;
         }
 
         private static int ScoreChoice(Element modsElement,
@@ -605,12 +700,10 @@ namespace AutoExile.Mechanics
             if (lines.Length == 0) return 0;
 
             // Line 0 = target type ("Player", "Map boss", "Eldritch Minions").
-            // CRITICAL: NormalizeLetters strips '+' and '-', so monster buffs like "+80% to Cold Resistance"
-            // or "+10% to maximum Cold Resistance" previously collided with Player debuffs ("-#% to Cold Resistance" = -130)!
-            // Separate Player debuffs from harmless Monster/Boss resistance & phys-reduction buffs!
+            // Separate Player elemental resistance debuffs from harmless Monster/Boss elemental resistance buffs,
+            // while STILL allowing explicit user bans on Chaos Resistance for Poison builds!
             string targetHeader = lines[0].Trim();
             bool isPlayerTarget = targetHeader.Contains("Player", StringComparison.OrdinalIgnoreCase);
-            bool isBossTarget = targetHeader.Contains("boss", StringComparison.OrdinalIgnoreCase);
             int net = 0;
 
             for (int i = 1; i < lines.Length; i++)
@@ -621,8 +714,20 @@ namespace AutoExile.Mechanics
                 string key = NormalizeLetters(mod);
                 if (string.IsNullOrEmpty(key)) continue;
 
-                if (userWeights.TryGetValue(key, out var userWeight))
+                // Hard-ban pattern guard: any -9999 match immediately disqualifies the entire choice!
+                if (IsHardBannedByPattern(mod, isPlayerTarget, userWeights))
+                    return HardBanWeight;
+
+                // Protect Monster/Boss positive elemental resistance buffs (+80% Fire/Cold/Lightning, +10% max Ele)
+                // from colliding with Player negative elemental resistance bans (Chaos Resistance is NOT skipped here!)
+                bool isMonsterEleResBuff = !isPlayerTarget && mod.StartsWith("+") &&
+                    mod.Contains("Resistance", StringComparison.OrdinalIgnoreCase) &&
+                    !mod.Contains("Chaos", StringComparison.OrdinalIgnoreCase);
+
+                if (!isMonsterEleResBuff && userWeights.TryGetValue(key, out var userWeight))
                 {
+                    if (userWeight <= HardBanWeight)
+                        return HardBanWeight;
                     net += userWeight;
                     continue;
                 }
@@ -649,9 +754,15 @@ namespace AutoExile.Mechanics
                 }
 
                 if (DefaultModWeights.TryGetValue(key, out var defaultWeight))
+                {
+                    if (defaultWeight <= HardBanWeight)
+                        return HardBanWeight;
                     net += defaultWeight;
+                }
                 else
+                {
                     net += ScoreUnknownModFallback(mod);
+                }
             }
 
             return net;
@@ -659,11 +770,20 @@ namespace AutoExile.Mechanics
 
         private static int ScoreUnknownModFallback(string mod)
         {
+            if (mod.Contains("Meteor", StringComparison.OrdinalIgnoreCase) &&
+                mod.Contains("Flask", StringComparison.OrdinalIgnoreCase)) return -500;
+            if (mod.Contains("Chaos Damage per second", StringComparison.OrdinalIgnoreCase) &&
+                mod.Contains("Flask", StringComparison.OrdinalIgnoreCase)) return -500;
             if (mod.Contains("Flask Charges", StringComparison.OrdinalIgnoreCase) &&
                 (mod.Contains("lose", StringComparison.OrdinalIgnoreCase) ||
-                 mod.Contains("cannot gain", StringComparison.OrdinalIgnoreCase))) return -180;
+                 mod.Contains("cannot gain", StringComparison.OrdinalIgnoreCase))) return -250;
+            if (mod.Contains("Recovery Rate", StringComparison.OrdinalIgnoreCase) &&
+                (mod.Contains("reduced", StringComparison.OrdinalIgnoreCase) ||
+                 mod.Contains("less", StringComparison.OrdinalIgnoreCase))) return -250;
+            if (mod.Contains("Burning Ground", StringComparison.OrdinalIgnoreCase)) return -120;
             if (mod.Contains("Divine Orb", StringComparison.OrdinalIgnoreCase)) return 100;
-            if (mod.Contains("increased Quantity", StringComparison.OrdinalIgnoreCase)) return 70;
+            if (mod.Contains("Atlas Drops", StringComparison.OrdinalIgnoreCase) ||
+                mod.Contains("increased Quantity", StringComparison.OrdinalIgnoreCase)) return 70;
             if (mod.Contains("increased Rarity", StringComparison.OrdinalIgnoreCase)) return 25;
             if (mod.Contains("Duplicated", StringComparison.OrdinalIgnoreCase)) return 45;
             if (mod.Contains("Stacked Deck", StringComparison.OrdinalIgnoreCase)) return 45;
@@ -673,9 +793,11 @@ namespace AutoExile.Mechanics
                 mod.Contains("Annulment", StringComparison.OrdinalIgnoreCase)) return 40;
             if (mod.Contains("Scarab", StringComparison.OrdinalIgnoreCase)) return 35;
             if (mod.Contains("Eldritch", StringComparison.OrdinalIgnoreCase) &&
-                mod.Contains("drop", StringComparison.OrdinalIgnoreCase)) return 30;
+                (mod.Contains("drop", StringComparison.OrdinalIgnoreCase) ||
+                 mod.Contains("Ember", StringComparison.OrdinalIgnoreCase) ||
+                 mod.Contains("Ichor", StringComparison.OrdinalIgnoreCase))) return 35;
             if (mod.Contains("Chaos Orb", StringComparison.OrdinalIgnoreCase) ||
-                mod.Contains("Currency", StringComparison.OrdinalIgnoreCase)) return 25;
+                mod.Contains("Currency", StringComparison.OrdinalIgnoreCase)) return 30;
             if (mod.Contains("drop", StringComparison.OrdinalIgnoreCase) &&
                 (mod.Contains("Orb", StringComparison.OrdinalIgnoreCase) ||
                  mod.Contains("Chisel", StringComparison.OrdinalIgnoreCase) ||
@@ -836,7 +958,12 @@ namespace AutoExile.Mechanics
             Add("#% chance to drop an additional Divine Orb", 100);
             Add("Final Boss drops # additional Divine Orbs", 100);
             Add("#% increased Quantity of Items found in this Area", 70);
+            Add("#% increased Atlas Drops found in this Area", 70);
             Add("#% increased Rarity of Items found in this Area", 25); // PoE 3.30: 10-20% Rarity — never override lethal downsides!
+            Add("#% chance to drop an additional Lesser Eldritch Ember", 18);
+            Add("Final Boss drops # additional Lesser Eldritch Embers", 18);
+            Add("#% chance to drop an additional Exceptional Eldritch Ember", 60);
+            Add("Final Boss drops # additional Exceptional Eldritch Embers", 60);
             Add("Scarabs dropped by slain Enemies have #% chance to be Duplicated", 60);
             Add("Threads dropped by slain Enemies have #% chance to be Duplicated", 55);
             Add("#% chance to drop an additional Divination Card which rewards League Currency", 55);
@@ -884,10 +1011,13 @@ namespace AutoExile.Mechanics
             // ────── NEGATIVE (dangers) ──────
             // Deadly — very high penalty
             Add("#% reduced Recovery Rate of Life, Mana and Energy Shield per Endurance Charge", -500);
+            Add("#% reduced Recovery Rate of Life and Energy Shield", -500);
             Add("Take # Chaos Damage per second during any Flask Effect", -500);
             Add("Enemies lose # Flask Charges every # seconds and cannot gain Flask Charges for # seconds after being Hit", -250);
             Add("Enemies cannot gain Flask Charges for # seconds after being Hit", -200);
             Add("Enemies lose # Flask Charges every # seconds", -120);
+            Add("Drop Burning Ground on Death, dealing # Fire Damage per second", -150);
+            Add("-#% to all maximum Resistances", -250);
 
             // Dangerous
             Add("Projectiles are fired in random directions", -100);

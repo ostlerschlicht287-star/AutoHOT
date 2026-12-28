@@ -16,8 +16,8 @@ namespace AutoExile.Systems
     /// </summary>
     public class InteractionSystem
     {
-        // Minimum time between any interaction clicks (snappy loot chaining)
-        private const int ClickCooldownMs = 45;
+        // Minimum time between any interaction clicks (ultra-snappy instant loot chaining)
+        private const int ClickCooldownMs = 10;
         // After clicking a world entity, gate ALL bot actions for this long.
         // Gives transitions/waypoints/doors time to open UI or load screens
         // before anything else fires. Prevents rapid re-click toggling.
@@ -36,8 +36,24 @@ namespace AutoExile.Systems
         private bool _navIssuedForTarget;
         private int _uiNudgeAttempts;
         private DateTime _uiNudgeUntil = DateTime.MinValue;
+        private DateTime _lastGroundClickAt = DateTime.MinValue;
+        private DateTime _lastGroundClickProgressAt = DateTime.MinValue;
+        private float _lastGroundClickDist = float.MaxValue;
+        private Vector2 _lastGroundClickPlayerPos;
+        private bool _lastGroundClickUsedPostMsg;
+        private bool _postMsgCheckedForClick;
+        private bool _directClickFailedProgress;
+        private bool _justStoppedNavForGround;
+        private uint _targetAreaHash;
+        private int _initialInvItemCount = -1;
+        private int _initialInvStackSum = -1;
+        private DateTime _worldGoneAt = DateTime.MinValue;
+        /// <summary>True only when the last ground-item pickup was confirmed by an actual inventory increase.</summary>
+        public bool LastPickupVerifiedInInventory { get; private set; }
         /// <summary>Max click retry attempts. Synced from settings.</summary>
         public int MaxClickAttempts { get; set; } = 5;
+        /// <summary>Optional logger for auto-fallback diagnostics.</summary>
+        public Action<string>? LogCallback { get; set; }
         /// <summary>
         /// Minimum distance to click entities/items (grid units). Synced from InteractRadius setting.
         /// Navigation gets as close as possible; if within this range, clicks directly.
@@ -101,6 +117,8 @@ namespace AutoExile.Systems
             _navIssuedForTarget = false;
             _uiNudgeAttempts = 0;
             _uiNudgeUntil = DateTime.MinValue;
+            _worldGoneAt = DateTime.MinValue;
+            _targetAreaHash = 0;
             _interactionStartTime = DateTime.Now;
             _currentTimeout = ComputeTimeout(requireProximity, entity.DistancePlayer);
             Status = $"Interacting: {entity.RenderName ?? entity.Path}";
@@ -135,6 +153,18 @@ namespace AutoExile.Systems
             _navIssuedForTarget = false;
             _uiNudgeAttempts = 0;
             _uiNudgeUntil = DateTime.MinValue;
+            _lastGroundClickAt = DateTime.MinValue;
+            _lastGroundClickProgressAt = DateTime.MinValue;
+            _lastGroundClickDist = itemEntity.DistancePlayer;
+            _lastGroundClickPlayerPos = Vector2.Zero;
+            _lastGroundClickUsedPostMsg = false;
+            _postMsgCheckedForClick = false;
+            _directClickFailedProgress = false;
+            _justStoppedNavForGround = false;
+            _targetAreaHash = 0;
+            _initialInvItemCount = -1;
+            _initialInvStackSum = -1;
+            LastPickupVerifiedInInventory = false;
             _interactionStartTime = DateTime.Now;
             _currentTimeout = ComputeTimeout(requireProximity, itemEntity.DistancePlayer);
             Status = $"Picking up item (id={itemEntity.Id})";
@@ -188,6 +218,17 @@ namespace AutoExile.Systems
             _navBestDist = float.MaxValue;
             _navProgressAt = DateTime.MinValue;
             _navIssuedForTarget = false;
+            _lastGroundClickAt = DateTime.MinValue;
+            _lastGroundClickProgressAt = DateTime.MinValue;
+            _lastGroundClickDist = float.MaxValue;
+            _lastGroundClickUsedPostMsg = false;
+            _postMsgCheckedForClick = false;
+            _directClickFailedProgress = false;
+            _justStoppedNavForGround = false;
+            _targetAreaHash = 0;
+            _initialInvItemCount = -1;
+            _initialInvStackSum = -1;
+            _worldGoneAt = DateTime.MinValue;
             BotInput.Cancel();
             Status = "";
         }
@@ -212,6 +253,14 @@ namespace AutoExile.Systems
                 LastFailReason = $"timeout ({effectiveTimeout:F0}s, {_clickAttempts} clicks)";
                 Cancel(gc);
                 return InteractionResult.Failed;
+            }
+
+            // Snapshot area hash & inventory item/stack totals on the first tick after starting
+            if (_targetAreaHash == 0 && gc.Area?.CurrentArea != null)
+            {
+                _targetAreaHash = gc.Area.CurrentArea.Hash;
+                if (_currentTarget.TargetType == InteractionTargetType.GroundItem)
+                    (_initialInvItemCount, _initialInvStackSum) = ReadInventoryTotals(gc);
             }
 
             // Respect click cooldown (only matters during clicking phase)
@@ -343,6 +392,24 @@ namespace AutoExile.Systems
 
             var dist = Vector2.Distance(playerGridPos, target.EntityGridPos);
 
+            // Direct on-screen reach for ground items: if the label is visible, on-screen, and unblocked
+            // within 48g, click it immediately and let PoE walk the last steps cleanly around pebbles/trees.
+            if (target.TargetType == InteractionTargetType.GroundItem &&
+                !_directClickFailedProgress &&
+                dist <= 48f &&
+                IsLabelDirectlyClickable(gc, target.EntityId, out _, out _))
+            {
+                if (target.Nav?.IsNavigating == true)
+                {
+                    target.Nav.Stop(gc);
+                    _justStoppedNavForGround = true;
+                    _navStoppedAt = DateTime.Now;
+                }
+                target.Phase = InteractionPhase.Clicking;
+                Status = $"On-screen label ({dist:F0}g) — clicking directly";
+                return InteractionResult.InProgress;
+            }
+
             // Close enough — switch to clicking.
             // Also switch to Clicking if Navigation already finished its path as close as terrain allows
             // (e.g. Shrine/item next to a rock where FinalWaypointGrid=14g + rock offset leaves dist=28-40g):
@@ -351,7 +418,15 @@ namespace AutoExile.Systems
                                   dist <= target.InteractRange + 14f;
             if (dist <= target.InteractRange || navArrivedNear)
             {
-                target.Nav?.Stop(gc);
+                if (target.Nav?.IsNavigating == true)
+                {
+                    target.Nav.Stop(gc);
+                    if (target.TargetType == InteractionTargetType.GroundItem)
+                    {
+                        _justStoppedNavForGround = true;
+                        _navStoppedAt = DateTime.Now;
+                    }
+                }
                 target.Phase = InteractionPhase.Clicking;
                 Status = "In range — clicking";
                 return InteractionResult.InProgress;
@@ -396,12 +471,24 @@ namespace AutoExile.Systems
             // OnlyValidEntities instead of falsely failing with "entity gone before click" (120s ban)!
             if (entity == null && target.TargetType == InteractionTargetType.GroundItem)
             {
-                if (_clickAttempts > 0)
+                // Never treat a bubble/area unload with 0 clicks or far distance as "picked up"!
+                uint curHash = gc.Area?.CurrentArea?.Hash ?? 0;
+                bool areaChanged = _targetAreaHash != 0 && curHash != 0 && curHash != _targetAreaHash;
+                if (_clickAttempts > 0 && !areaChanged && dist <= 45f)
+                {
+                    var outcome = EvaluateGroundItemGone(gc, target, dist);
+                    if (outcome == InteractionResult.InProgress) return InteractionResult.InProgress;
+                    target.Nav?.Stop(gc);
+                    _currentTarget = null;
+                    return outcome;
+                }
+                if (areaChanged || dist > 55f)
                 {
                     target.Nav?.Stop(gc);
-                    Status = "Item gone after click — collected";
+                    LastFailReason = "left bubble / transient unload";
+                    Status = $"Item left bubble ({dist:F0}g) — not marking picked";
                     _currentTarget = null;
-                    return InteractionResult.Succeeded;
+                    return InteractionResult.Failed;
                 }
 
                 var (labelStillVisible, _) = FindGroundItemLabel(gc, target.EntityId);
@@ -473,51 +560,65 @@ namespace AutoExile.Systems
         // inertia and needs a few frames to fully stop, otherwise label positions shift mid-click.
         private DateTime _navStoppedAt = DateTime.MinValue;
         private DateTime _labelMissingAt = DateTime.MinValue;
-        private const int NavSettleMs = 15;
+        private const int NavSettleMs = 5;
 
         private InteractionResult TickGroundItem(GameController gc)
         {
             var target = _currentTarget!;
 
-            // Stop navigation before clicking — if the player is walking, clicks miss because
-            // the camera/label positions are shifting every frame. This is critical for items
-            // picked up "in radius" (requireProximity=false) where no navigate phase runs.
+            // Stop navigation only if we are actively running — chaining adjacent pickups skips settle wait.
             if (target.Nav != null && target.Nav.IsNavigating)
             {
                 target.Nav.Stop(gc);
-                // Only set settle timestamp once — don't reset if something else restarted nav
+                _justStoppedNavForGround = true;
                 if (_navStoppedAt == DateTime.MinValue)
                     _navStoppedAt = DateTime.Now;
             }
 
-            // Wait for character to settle after stopping navigation
-            if (_navStoppedAt != DateTime.MinValue &&
-                (DateTime.Now - _navStoppedAt).TotalMilliseconds < NavSettleMs)
+            if (_justStoppedNavForGround && _navStoppedAt != DateTime.MinValue)
             {
-                Status = "Stopping to pick up item...";
-                return InteractionResult.InProgress;
+                if ((DateTime.Now - _navStoppedAt).TotalMilliseconds < NavSettleMs)
+                {
+                    Status = "Stopping to pick up item...";
+                    return InteractionResult.InProgress;
+                }
+                _justStoppedNavForGround = false;
             }
 
             var (found, labelDesc) = FindGroundItemLabel(gc, target.EntityId);
             if (!found)
             {
-                // Label not in VisibleGroundItemLabels — check if the entity still exists.
-                // NEVER assume collected while the WorldItem entity is still valid on the ground:
-                // under FPS drops / dense loot, ground labels flicker in and out after a missed click.
                 var entity = FindEntity(gc, target.EntityId);
                 if (entity == null || !entity.IsValid)
                 {
+                    float goneDist = gc.Player != null
+                        ? Vector2.Distance(gc.Player.GridPosNum, target.EntityGridPos)
+                        : float.MaxValue;
+                    var outcome = EvaluateGroundItemGone(gc, target, goneDist);
+                    if (outcome == InteractionResult.InProgress)
+                        return InteractionResult.InProgress;
                     _labelMissingAt = DateTime.MinValue;
-                    Status = "Item collected (or gone)";
                     _currentTarget = null;
-                    return InteractionResult.Succeeded;
+                    return outcome;
+                }
+
+                // If the label flickered/vanished while still >14g away, walk closer instead of failing!
+                float missDist = Vector2.Distance(gc.Player.GridPosNum, entity.GridPosNum);
+                if (missDist > 14f && target.Nav != null && _clickAttempts < MaxClickAttempts)
+                {
+                    _directClickFailedProgress = true;
+                    target.InteractRange = 10f;
+                    target.Phase = InteractionPhase.Navigating;
+                    _labelMissingAt = DateTime.MinValue;
+                    Status = $"Label hidden at {missDist:F0}g — walking closer";
+                    return InteractionResult.InProgress;
                 }
 
                 if (_labelMissingAt == DateTime.MinValue)
                     _labelMissingAt = DateTime.Now;
 
                 var missingMs = (DateTime.Now - _labelMissingAt).TotalMilliseconds;
-                if (missingMs > 700)
+                if (missingMs > 900)
                 {
                     _labelMissingAt = DateTime.MinValue;
                     Status = "Label vanished while item still on ground";
@@ -534,10 +635,10 @@ namespace AutoExile.Systems
 
             if (labelDesc?.Label == null || !labelDesc.Label.IsVisible)
             {
-                // Label found but not visible — shrink approach radius or fail after retries to prevent Navigating <-> Clicking ping-pong
                 if (target.RequireProximity && target.Nav != null && _clickAttempts < MaxClickAttempts)
                 {
                     _clickAttempts++;
+                    _directClickFailedProgress = true;
                     target.InteractRange = Math.Max(8f, target.InteractRange - 6f);
                     target.Phase = InteractionPhase.Navigating;
                     Status = $"Label not visible — moving closer (r={target.InteractRange:F0})";
@@ -549,6 +650,76 @@ namespace AutoExile.Systems
                 return InteractionResult.Failed;
             }
 
+            var worldEntity = FindEntity(gc, target.EntityId);
+            if (worldEntity == null || !worldEntity.IsValid)
+            {
+                float goneDist = gc.Player != null
+                    ? Vector2.Distance(gc.Player.GridPosNum, target.EntityGridPos)
+                    : float.MaxValue;
+                var outcome = EvaluateGroundItemGone(gc, target, goneDist);
+                if (outcome == InteractionResult.InProgress)
+                    return InteractionResult.InProgress;
+                _currentTarget = null;
+                return outcome;
+            }
+
+            // Walk-in-flight grace & live PostMessage effectiveness probe
+            if (_clickAttempts > 0 && _lastGroundClickAt != DateTime.MinValue)
+            {
+                double elapsedSinceClickMs = (DateTime.Now - _lastGroundClickAt).TotalMilliseconds;
+                var playerGridPos = gc.Player.GridPosNum;
+                float distNow = Vector2.Distance(playerGridPos, worldEntity.GridPosNum);
+                float playerMoved = Vector2.Distance(playerGridPos, _lastGroundClickPlayerPos);
+
+                if (distNow < _lastGroundClickDist - 1.5f)
+                {
+                    _lastGroundClickDist = distNow;
+                    _lastGroundClickProgressAt = DateTime.Now;
+                    if (_lastGroundClickUsedPostMsg && !_postMsgCheckedForClick)
+                    {
+                        _postMsgCheckedForClick = true;
+                        BotInput.ReportPostMessageLootOutcome(true);
+                    }
+                    if (elapsedSinceClickMs < 1800)
+                    {
+                        Status = $"Walking to clicked item ({distNow:F0}g)";
+                        return InteractionResult.InProgress;
+                    }
+                }
+                else if (_lastGroundClickProgressAt != DateTime.MinValue &&
+                         (DateTime.Now - _lastGroundClickProgressAt).TotalMilliseconds < 200 &&
+                         elapsedSinceClickMs < 1500)
+                {
+                    Status = $"Walking to clicked item ({distNow:F0}g)";
+                    return InteractionResult.InProgress;
+                }
+                else
+                {
+                    double retryWaitMs = distNow <= 12f ? 30.0 : 75.0;
+                    if (elapsedSinceClickMs < retryWaitMs)
+                        return InteractionResult.InProgress;
+
+                    if (playerMoved < 1.5f && elapsedSinceClickMs >= 320.0)
+                    {
+                        if (_lastGroundClickUsedPostMsg && !_postMsgCheckedForClick)
+                        {
+                            _postMsgCheckedForClick = true;
+                            BotInput.ReportPostMessageLootOutcome(false, LogCallback);
+                        }
+                    }
+
+                    if (_clickAttempts >= 2 && distNow > 22f && target.Nav != null && !_directClickFailedProgress)
+                    {
+                        _directClickFailedProgress = true;
+                        target.InteractRange = 16f;
+                        target.Phase = InteractionPhase.Navigating;
+                        _lastGroundClickAt = DateTime.MinValue;
+                        Status = $"Direct click stalled ({distNow:F0}g) — pathing closer";
+                        return InteractionResult.InProgress;
+                    }
+                }
+            }
+
             if (_clickAttempts >= MaxClickAttempts)
             {
                 Status = "Failed to pick up item";
@@ -558,24 +729,33 @@ namespace AutoExile.Systems
             }
 
             var labelRect = labelDesc.ClientRect;
-            var clickCenter = new Vector2(labelRect.X + labelRect.Width / 2, labelRect.Y + labelRect.Height / 2);
-
             if (_uiNudgeUntil > DateTime.Now)
             {
                 Status = "Shifting camera for UI-blocked label...";
                 return InteractionResult.InProgress;
             }
 
-            if (IsBlockedByUI(gc, clickCenter))
+            // Pick an unblocked point inside the label (avoids BOTH overlapping labels and HUD panels!)
+            var clearLabelPt = BotInput.FindUnblockedLabelPoint(gc, labelRect, (uint)target.EntityId, pt => IsBlockedByUI(gc, pt));
+            if (IsBlockedByUI(gc, clearLabelPt))
             {
-                // Instead of immediately dropping valuable loot (e.g. Legion Thread / Lacquered Helmet) when its label
-                // sits under the minimap or HUD bar, take up to 3 isometric camera-shift steps first!
-                if (_uiNudgeAttempts < 3 && target.Nav != null && gc.Player != null)
+                float distToItem = Vector2.Distance(gc.Player.GridPosNum, worldEntity.GridPosNum);
+                // Walking straight onto the item brings its label to screen center, clear of all edge HUD.
+                if (distToItem > 10f && target.Nav != null && !_directClickFailedProgress)
+                {
+                    _directClickFailedProgress = true;
+                    target.InteractRange = 8f;
+                    target.Phase = InteractionPhase.Navigating;
+                    Status = $"Label under HUD at {distToItem:F0}g — walking onto item";
+                    return InteractionResult.InProgress;
+                }
+
+                if (_uiNudgeAttempts < 4 && target.Nav != null && gc.Player != null)
                 {
                     _uiNudgeAttempts++;
                     var winRect = gc.Window.GetWindowRectangle();
                     var screenCenter = new Vector2(winRect.Width * 0.5f, winRect.Height * 0.5f);
-                    // Convert screen direction to PoE isometric grid direction (+sx -> +gx,-gy; +sy -> -gx,-gy)
+                    var clickCenter = new Vector2(labelRect.X + labelRect.Width / 2, labelRect.Y + labelRect.Height / 2);
                     var dirScreen = clickCenter - screenCenter;
                     if (dirScreen.LengthSquared() < 1f) dirScreen = new Vector2(1f, 0f);
                     dirScreen = Vector2.Normalize(dirScreen);
@@ -583,14 +763,16 @@ namespace AutoExile.Systems
                         dirScreen = new Vector2(-dirScreen.Y, dirScreen.X);
                     else if (_uiNudgeAttempts == 3)
                         dirScreen = new Vector2(dirScreen.Y, -dirScreen.X);
+                    else if (_uiNudgeAttempts == 4)
+                        dirScreen = -dirScreen;
                     var isoGridDir = new Vector2(dirScreen.X - dirScreen.Y, -dirScreen.X - dirScreen.Y);
                     if (isoGridDir.LengthSquared() > 0.001f)
                         isoGridDir = Vector2.Normalize(isoGridDir);
                     var pGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
-                    var nudgeGrid = pGrid + isoGridDir * 32f;
+                    var nudgeGrid = pGrid + isoGridDir * 28f;
                     target.Nav.MoveToward(gc, nudgeGrid);
-                    _uiNudgeUntil = DateTime.Now.AddMilliseconds(520);
-                    Status = $"Label blocked by UI — nudging camera ({_uiNudgeAttempts}/3)";
+                    _uiNudgeUntil = DateTime.Now.AddMilliseconds(420);
+                    Status = $"Label blocked by UI — nudging camera ({_uiNudgeAttempts}/4)";
                     return InteractionResult.InProgress;
                 }
 
@@ -600,18 +782,7 @@ namespace AutoExile.Systems
                 return InteractionResult.Failed;
             }
 
-            // Use hover-verified click: moves cursor within label, waits for settle,
-            // checks Targetable.isTargeted on the WorldItem entity before clicking.
-            var worldEntity = FindEntity(gc, target.EntityId);
-            if (worldEntity == null)
-            {
-                Status = "Item collected (or gone)";
-                _currentTarget = null;
-                return InteractionResult.Succeeded;
-            }
-
-            // Check if the loot item is near a portal/exit or overlaps a Labyrinth Trial banner —
-            // clicking could activate the portal/Trial instead of picking up the item (PoE prioritizes portals).
+            // Never click loot sitting directly on a portal/exit or Labyrinth Trial banner
             if (IsNearPortal(worldEntity) || OverlapsTrialBanner(gc, labelRect))
             {
                 Status = "Item near portal/Trial — skipping";
@@ -620,47 +791,33 @@ namespace AutoExile.Systems
                 return InteractionResult.Failed;
             }
 
-            // Pass a rect provider that re-reads the label position at click time.
-            // During cursor interpolation + settle (~100-150ms), the player character
-            // continues sliding from movement momentum, shifting all screen-space positions.
-            // The callback provides fresh coordinates for a final cursor snap before click.
-            //
-            // If 2+ hover-verified attempts failed (e.g. stacked ground labels sitting directly over an
-            // Augury Cauldron's 3D hitbox), first take 1 short sidestep to shift the isometric camera
-            // angle, and on the final attempts allow dead-center label fallback click (safe because
-            // IsBlockedByUI and IsNearPortal already passed above).
-            if (_clickAttempts == 2 && !BotInput.LastClickWasVerified && _uiNudgeAttempts == 0 &&
-                target.Nav != null && gc.Player != null)
-            {
-                _uiNudgeAttempts++;
-                var pGrid = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
-                var toItem = target.EntityGridPos - pGrid;
-                var dir = toItem.LengthSquared() > 1f ? Vector2.Normalize(toItem) : new Vector2(1f, 0f);
-                var perp = new Vector2(-dir.Y, dir.X);
-                target.Nav.MoveToward(gc, pGrid + perp * 10f);
-                _uiNudgeUntil = DateTime.Now.AddMilliseconds(280);
-                Status = "Shifting camera for overlapped ground label...";
-                return InteractionResult.InProgress;
-            }
-
             var entityId = target.EntityId;
             Func<SharpDX.RectangleF?> rectProvider = () =>
             {
                 var (f, desc) = FindGroundItemLabel(gc, entityId);
                 return f && desc?.Label?.IsVisible == true ? desc?.ClientRect : null;
             };
-            bool noLabelOverlap = FindOverlappingLabel(gc, entityId, labelRect) == null;
-            bool allowFallbackClick = noLabelOverlap || _clickAttempts >= 1;
-            var sent = BotInput.ClickLabelVerified(gc, labelRect, worldEntity, rectProvider,
-                fallbackClickIfUnverified: allowFallbackClick);
+            bool usedPostMsgNow = BotInput.IsFastLootEnabled && (BotInput.IsFastLootUsingPostMessage || BotInput.BackgroundMode);
+            bool sent;
+            // On attempt >= 2, escalate from rapid PostMessage to real hover+hold click so valuable items
+            // (like Valdo's Puzzle Box) never miss at low FPS or under overlapping labels!
+            if (_clickAttempts >= 1)
+            {
+                var winRectClick = gc.Window.GetWindowRectangle();
+                var absClick = new Vector2(winRectClick.X + clearLabelPt.X, winRectClick.Y + clearLabelPt.Y);
+                sent = BotInput.ClickRealHold(absClick, hoverMs: 90, holdMs: 60);
+                usedPostMsgNow = false;
+            }
+            else
+            {
+                sent = BotInput.ClickGroundLootFast(gc, labelRect, worldEntity, rectProvider, pt => IsBlockedByUI(gc, pt));
+            }
             if (!sent)
             {
-                // If CanAct is true, ClickLabelVerified returned false because the label rect is
-                // off-screen (!IsRectOnScreen). Move closer so the label slides onto screen instead
-                // of stalling in "Gate blocked" until timeout!
                 if (BotInput.CanAct && target.RequireProximity && target.Nav != null && _clickAttempts < MaxClickAttempts)
                 {
                     _clickAttempts++;
+                    _directClickFailedProgress = true;
                     target.InteractRange = Math.Max(8f, target.InteractRange - 6f);
                     target.Phase = InteractionPhase.Navigating;
                     Status = $"Label off-screen — moving closer (r={target.InteractRange:F0})";
@@ -670,9 +827,16 @@ namespace AutoExile.Systems
                 return InteractionResult.InProgress;
             }
 
-            _lastClickTime = DateTime.Now;
+            var now = DateTime.Now;
+            _lastClickTime = now;
+            _lastGroundClickAt = now;
+            _lastGroundClickProgressAt = DateTime.MinValue;
+            _lastGroundClickPlayerPos = gc.Player.GridPosNum;
+            _lastGroundClickDist = Vector2.Distance(_lastGroundClickPlayerPos, worldEntity.GridPosNum);
+            _lastGroundClickUsedPostMsg = usedPostMsgNow;
+            _postMsgCheckedForClick = false;
             _clickAttempts++;
-            Status = $"Clicking item (attempt {_clickAttempts})";
+            Status = $"Fast-looting [{BotInput.ActiveFastLootEngine}] (attempt {_clickAttempts})";
 
             return InteractionResult.InProgress;
         }
@@ -692,10 +856,33 @@ namespace AutoExile.Systems
             var entity = FindEntity(gc, target.EntityId);
             if (entity == null)
             {
-                Status = "Entity gone (interaction succeeded)";
+                uint curHash = gc.Area?.CurrentArea?.Hash ?? 0;
+                bool areaChanged = _targetAreaHash != 0 && curHash != 0 && curHash != _targetAreaHash;
+                float goneDist = gc.Player != null
+                    ? Vector2.Distance(gc.Player.GridPosNum, target.EntityGridPos)
+                    : float.MaxValue;
+                // Only count as succeeded if we ACTUALLY clicked it while still nearby in the same area!
+                if (_clickAttempts > 0 && !areaChanged && goneDist <= 50f)
+                {
+                    if (_worldGoneAt == DateTime.MinValue)
+                        _worldGoneAt = DateTime.Now;
+                    if ((DateTime.Now - _worldGoneAt).TotalMilliseconds < 250)
+                    {
+                        Status = "Verifying world entity interaction...";
+                        return InteractionResult.InProgress;
+                    }
+                    _worldGoneAt = DateTime.MinValue;
+                    Status = "Entity gone after click (interaction succeeded)";
+                    _currentTarget = null;
+                    return InteractionResult.Succeeded;
+                }
+                _worldGoneAt = DateTime.MinValue;
+                LastFailReason = "entity left bubble";
+                Status = $"Entity left bubble ({goneDist:F0}g, clicks={_clickAttempts}) — not marking done";
                 _currentTarget = null;
-                return InteractionResult.Succeeded;
+                return InteractionResult.Failed;
             }
+            _worldGoneAt = DateTime.MinValue;
             int settleMs = (entity.Type == EntityType.Shrine || entity.Type == EntityType.Chest) ? 15 : 40;
             if (_navStoppedAt != DateTime.MinValue &&
                 (DateTime.Now - _navStoppedAt).TotalMilliseconds < settleMs)
@@ -742,15 +929,36 @@ namespace AutoExile.Systems
                 var labelRect = FindWorldEntityLabelRect(gc, entity.Id);
                 if (labelRect.HasValue)
                 {
-                    var targetEntityId = entity.Id;
-                    Func<SharpDX.RectangleF?> rectProvider = () => FindWorldEntityLabelRect(gc, targetEntityId);
-                    int hoverBudget = entity.Type == EntityType.Shrine ? 1 : 0;
-                    sent = BotInput.ClickLabelVerified(gc, labelRect.Value, entity, rectProvider,
-                        fallbackClickIfUnverified: true, maxHoverAttempts: hoverBudget);
+                    if (entity.Type == EntityType.Shrine && _clickAttempts >= 1)
+                    {
+                        var wrS = gc.Window.GetWindowRectangle();
+                        sent = BotInput.ClickRealHold(
+                            new Vector2(wrS.X + labelRect.Value.Center.X, wrS.Y + labelRect.Value.Center.Y),
+                            hoverMs: 95, holdMs: 65);
+                    }
+                    else
+                    {
+                        var targetEntityId = entity.Id;
+                        Func<SharpDX.RectangleF?> rectProvider = () => FindWorldEntityLabelRect(gc, targetEntityId);
+                        int hoverBudget = entity.Type == EntityType.Shrine ? 1 : 0;
+                        sent = BotInput.ClickLabelVerified(gc, labelRect.Value, entity, rectProvider,
+                            fallbackClickIfUnverified: true, maxHoverAttempts: hoverBudget);
+                    }
                 }
             }
             if (!sent)
-                sent = BotInput.ClickEntity(gc, entity);
+            {
+                if (entity.Type == EntityType.Shrine && _clickAttempts >= 1 &&
+                    BotInput.GetEntityScreenBounds(gc, entity, out var es, out _, out _))
+                {
+                    var wrS = gc.Window.GetWindowRectangle();
+                    sent = BotInput.ClickRealHold(new Vector2(wrS.X + es.X, wrS.Y + es.Y), hoverMs: 95, holdMs: 65);
+                }
+                else
+                {
+                    sent = BotInput.ClickEntity(gc, entity);
+                }
+            }
             if (!sent)
             {
                 if (!BotInput.CanAct)
@@ -787,6 +995,76 @@ namespace AutoExile.Systems
                 BotInput.NextActionAt = gateUntil;
 
             return InteractionResult.InProgress;
+        }
+
+        private static (int ItemCount, int StackSum) ReadInventoryTotals(GameController gc)
+        {
+            try
+            {
+                var invs = gc.IngameState?.ServerData?.PlayerInventories;
+                var items = invs != null && invs.Count > 0 ? invs[0]?.Inventory?.InventorySlotItems : null;
+                if (items == null) return (-1, -1);
+                int count = 0;
+                int stackSum = 0;
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var it = items[i]?.Item;
+                    if (it == null) continue;
+                    count++;
+                    int sz = 1;
+                    if (it.TryGetComponent<ExileCore.PoEMemory.Components.Stack>(out var st) && st.Size > 0)
+                        sz = st.Size;
+                    stackSum += sz;
+                }
+                return (count, stackSum);
+            }
+            catch { return (-1, -1); }
+        }
+
+        private InteractionResult EvaluateGroundItemGone(GameController gc, InteractionTarget target, float distNow)
+        {
+            uint curHash = gc.Area?.CurrentArea?.Hash ?? 0;
+            bool areaChanged = _targetAreaHash != 0 && curHash != 0 && curHash != _targetAreaHash;
+            if (areaChanged || _clickAttempts == 0 || distNow > 55f)
+            {
+                LastPickupVerifiedInInventory = false;
+                LastFailReason = "left bubble / transient unload";
+                Status = $"Item left bubble ({distNow:F0}g, clicks={_clickAttempts}) — not counting loot";
+                return InteractionResult.Failed;
+            }
+
+            // 1. Best proof: inventory item count OR stack sum actually increased!
+            var (curCount, curStackSum) = ReadInventoryTotals(gc);
+            bool invIncreased = (_initialInvItemCount >= 0 && curCount > _initialInvItemCount) ||
+                                (_initialInvStackSum >= 0 && curStackSum > _initialInvStackSum);
+            if (invIncreased)
+            {
+                if (_lastGroundClickUsedPostMsg && !_postMsgCheckedForClick)
+                {
+                    _postMsgCheckedForClick = true;
+                    BotInput.ReportPostMessageLootOutcome(true);
+                }
+                LastPickupVerifiedInInventory = true;
+                Status = "Item pickup verified in inventory";
+                return InteractionResult.Succeeded;
+            }
+
+            // 2. Wait briefly for server/inventory sync or label flicker (at least 450ms)
+            if (_labelMissingAt == DateTime.MinValue)
+                _labelMissingAt = DateTime.Now;
+            double missingMs = (DateTime.Now - _labelMissingAt).TotalMilliseconds;
+            if (missingMs < 450)
+            {
+                Status = $"Verifying pickup ({missingMs:F0}ms)...";
+                return InteractionResult.InProgress;
+            }
+
+            // 3. Entity & label genuinely gone for >=450ms while close, but inventory count did NOT rise:
+            //    do NOT falsely record high-value loot or block it for 30s!
+            LastPickupVerifiedInInventory = false;
+            LastFailReason = "unverified gone";
+            Status = $"Item vanished without inventory increase ({distNow:F0}g) — will recheck";
+            return InteractionResult.Failed;
         }
 
         private static SharpDX.RectangleF? FindWorldEntityLabelRect(GameController gc, uint entityId)
@@ -874,29 +1152,56 @@ namespace AutoExile.Systems
             return null;
         }
 
+        private bool IsLabelDirectlyClickable(
+            GameController gc, long entityId, out SharpDX.RectangleF rect, out Vector2 clearPoint)
+        {
+            rect = default;
+            clearPoint = default;
+            var (found, desc) = FindGroundItemLabel(gc, entityId);
+            if (!found || desc?.Label?.IsVisible != true) return false;
+            rect = desc.ClientRect;
+            if (!BotInput.IsRectOnScreen(rect)) return false;
+            clearPoint = BotInput.FindUnblockedLabelPoint(gc, rect, (uint)entityId, pt => IsBlockedByUI(gc, pt));
+            return !IsBlockedByUI(gc, clearPoint);
+        }
+
         private bool IsBlockedByUI(GameController gc, Vector2 screenPos)
         {
             var windowRect = gc.Window.GetWindowRectangle();
             var w = windowRect.Width;
             var h = windowRect.Height;
 
-            if (screenPos.Y > h * 0.88f && screenPos.X > w * 0.2f && screenPos.X < w * 0.8f)
+            if (screenPos.Y > h * 0.90f && screenPos.X > w * 0.20f && screenPos.X < w * 0.80f)
                 return true;
-            if (screenPos.Y > h * 0.78f && screenPos.X < w * 0.12f)
-                return true;
-            if (screenPos.Y > h * 0.78f && screenPos.X > w * 0.88f)
-                return true;
-            if (screenPos.Y < h * 0.25f && screenPos.X > w * 0.75f)
+            if (screenPos.Y > h * 0.81f && (screenPos.X < w * 0.11f || screenPos.X > w * 0.89f))
                 return true;
 
             try
             {
                 var ui = gc.IngameState.IngameUi;
+                var miniMap = ui.Map?.SmallMiniMap;
+                if (miniMap?.IsVisible == true)
+                {
+                    var mr = miniMap.GetClientRect();
+                    if (mr.Width > 30f && mr.Height > 30f)
+                    {
+                        if (IsPointInRect(screenPos, mr))
+                            return true;
+                    }
+                    else if (screenPos.Y < h * 0.22f && screenPos.X > w * 0.78f)
+                    {
+                        return true;
+                    }
+                }
+                else if (screenPos.Y < h * 0.22f && screenPos.X > w * 0.78f)
+                {
+                    return true;
+                }
+
                 if (ui.InventoryPanel.IsVisible && IsPointInRect(screenPos, ui.InventoryPanel.GetClientRect()))
                     return true;
                 if (ui.StashElement.IsVisible && IsPointInRect(screenPos, ui.StashElement.GetClientRect()))
                     return true;
-                // Ritual shop — if open, everything behind it is blocked
                 if (ui.RitualWindow?.IsVisible == true)
                     return true;
             }
@@ -923,7 +1228,8 @@ namespace AutoExile.Systems
             if (path.Contains("LabyrinthTrial", StringComparison.OrdinalIgnoreCase) ||
                 path.Contains("Ascendancy", StringComparison.OrdinalIgnoreCase) ||
                 path.Contains("Labyrinth/Plaque", StringComparison.OrdinalIgnoreCase) ||
-                path.Contains("TrialPlaque", StringComparison.OrdinalIgnoreCase))
+                path.Contains("TrialPlaque", StringComparison.OrdinalIgnoreCase) ||
+                Mechanics.AbyssMechanic.IsAbyssalDepthsEntity(entity))
                 return true;
 
             var name = entity.RenderName ?? "";

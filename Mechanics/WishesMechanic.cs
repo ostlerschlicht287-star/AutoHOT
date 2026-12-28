@@ -61,8 +61,11 @@ namespace AutoExile.Mechanics
         private int _navFailCount;
         private DateTime _lastClickTime = DateTime.MinValue;
         private DateTime _lastNavIssuedAt = DateTime.MinValue;
+        private DateTime _portalClickFailStart = DateTime.MinValue;
+        private Action<string>? _log;
         private const float ClickCooldownMs = 500;
         private const float BasePhaseTimeoutSeconds = 60;
+        private const float PortalClickFailTimeoutSeconds = 15;
         private const int MaxNavFails = 10;
         // (removed _areaHashOnPortalClick — wish zones don't change area hash)
 
@@ -71,11 +74,12 @@ namespace AutoExile.Mechanics
 
         public bool Detect(BotContext ctx)
         {
-            // Mirage / Wishes mechanic is completely disabled and ignored per user configuration.
-            return false;
+            if (string.Equals(ctx.Settings.Mechanics.Wishes.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return DetectMirageInternal(ctx);
         }
 
-        private bool DetectDisabledInternal(BotContext ctx)
+        private bool DetectMirageInternal(BotContext ctx)
         {
             // Already active (including wish zone phases) — stay detected
             if (_phase != WishesPhase.Idle) return true;
@@ -118,6 +122,7 @@ namespace AutoExile.Mechanics
 
         public MechanicResult Tick(BotContext ctx)
         {
+            _log = ctx.Log;
             RefreshEntities(ctx);
 
             if (_phase != WishesPhase.Idle && _phase != WishesPhase.Complete)
@@ -177,6 +182,7 @@ namespace AutoExile.Mechanics
             _confirmClickAttempts = 0;
             _npcClickAttempts = 0;
             _portalClickAttempts = 0;
+            _portalClickFailStart = DateTime.MinValue;
             // (removed _areaHashOnPortalClick)
             _navFailCount = 0;
             _wishesPanelIndex = -1;
@@ -489,6 +495,12 @@ namespace AutoExile.Mechanics
 
             if (!IsWishesPanelOpen(gc))
             {
+                if (_confirmClickAttempts == 0)
+                {
+                    ctx.Log("[Wishes] Panel closed before Confirm was clicked — returning to NPC to re-open");
+                    SetPhase(WishesPhase.NavigateToNPC, "Panel closed unexpectedly — re-opening NPC");
+                    return MechanicResult.InProgress;
+                }
                 SetPhase(WishesPhase.WaitForPortal, "Wish confirmed, waiting for portal");
                 return MechanicResult.InProgress;
             }
@@ -643,6 +655,17 @@ namespace AutoExile.Mechanics
                 return MechanicResult.InProgress;
             }
 
+            // Re-approach if dodging combat/hazards pushed us out of portal click range
+            var playerGridEnter = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+            _portalGridPos = new Vector2(_portal.GridPosNum.X, _portal.GridPosNum.Y);
+            var portalDist = Vector2.Distance(playerGridEnter, _portalGridPos);
+            if (portalDist > ctx.Interaction.InteractRadius + 10f)
+            {
+                _portalClickFailStart = DateTime.MinValue;
+                SetPhase(WishesPhase.NavigateToPortal, $"Drifted {portalDist:F0}g from portal — re-approaching");
+                return MechanicResult.InProgress;
+            }
+
             // After clicking the portal once, wait much longer before retrying.
             // Zone transitions take 1-3 seconds. A quick re-click gets queued by the game
             // and fires inside the wish zone — hitting the SekhemaPortal (exit) at the same
@@ -660,7 +683,23 @@ namespace AutoExile.Mechanics
             {
                 _lastClickTime = DateTime.Now;
                 _portalClickAttempts++;
+                _portalClickFailStart = DateTime.MinValue;
+                ctx.Log($"[Wishes] Clicked DjinnPortal (attempt {_portalClickAttempts}/{ctx.Settings.MaxClickAttempts.Value}, dist={portalDist:F0}g)");
                 Status = $"[Enter] Clicked portal (attempt {_portalClickAttempts}/{ctx.Settings.MaxClickAttempts.Value})";
+            }
+            else
+            {
+                if (_portalClickFailStart == DateTime.MinValue)
+                    _portalClickFailStart = DateTime.Now;
+                var failSec = (DateTime.Now - _portalClickFailStart).TotalSeconds;
+                Status = $"[Enter] Portal click failed ({failSec:F1}s/{PortalClickFailTimeoutSeconds:F0}s, dist={portalDist:F0}g)";
+                if (failSec >= PortalClickFailTimeoutSeconds)
+                {
+                    ctx.Log($"[Wishes] Portal remained unclickable for {failSec:F1}s (dist={portalDist:F0}g) — abandoning");
+                    MarkInitiatorCompleted();
+                    _phase = WishesPhase.Complete;
+                    return MechanicResult.Failed;
+                }
             }
 
             if (_portalClickAttempts >= ctx.Settings.MaxClickAttempts.Value)
@@ -680,6 +719,8 @@ namespace AutoExile.Mechanics
 
         private void SetPhase(WishesPhase phase, string status)
         {
+            if (_phase != phase)
+                _log?.Invoke($"[Wishes] Phase {_phase} -> {phase}: {status}");
             _phase = phase;
             _phaseStartTime = DateTime.Now;
             Status = status;

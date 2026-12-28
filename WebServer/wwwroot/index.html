@@ -6,2637 +6,1407 @@
 <title>AutoExile — Панель управления</title>
 <style>
   :root {
-    --bg: #0d1017;
-    --bg-panel: #141923;
-    --bg-card: #1b2230;
-    --bg-input: #0f131b;
-    --border: #293244;
-    --border-focus: #d8a74a;
-    --text: #e9eef7;
-    --text-dim: #929eb5;
-    --accent: #d8a74a;
-    --accent-hover: #e8bd68;
-    --green: #38c172;
-    --green-bg: rgba(56, 193, 114, 0.14);
-    --red: #eb5757;
-    --red-bg: rgba(235, 87, 87, 0.14);
-    --blue: #52a4f5;
-    --purple: #a78bfa;
-    --orange: #f09a43;
-    --radius: 10px;
-    --radius-sm: 6px;
+    --bg: #0a0d10;
+    --bg-radial: radial-gradient(ellipse 80% 50% at 50% -10%, rgba(52, 211, 153, 0.08), transparent 65%),
+                 radial-gradient(ellipse 60% 45% at 85% 15%, rgba(167, 139, 250, 0.07), transparent 60%);
+    --surface: #11161c;
+    --surface-2: #161c24;
+    --surface-hover: #1b232e;
+    --border: rgba(148, 163, 184, 0.13);
+    --border-strong: rgba(148, 163, 184, 0.24);
+    --text: #f1f5f9;
+    --text-muted: #8b9bb0;
+    --text-dim: #607085;
+    --emerald: #34d399;
+    --emerald-soft: rgba(52, 211, 153, 0.14);
+    --emerald-border: rgba(52, 211, 153, 0.34);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.14);
+    --violet-border: rgba(167, 139, 250, 0.34);
+    --rose: #fb7185;
+    --rose-soft: rgba(251, 113, 133, 0.14);
+    --rose-border: rgba(251, 113, 133, 0.34);
+    --amber: #fbbf24;
+    --sky: #38bdf8;
+    --radius: 14px;
+    --radius-sm: 9px;
+    --font: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
   }
+
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; background: var(--bg); color: var(--text); font-family: "Segoe UI", system-ui, -apple-system, sans-serif; font-size: 14px; line-height: 1.45; }
-  button, input, select, textarea { font-family: inherit; font-size: 13px; color: var(--text); }
 
-  /* Layout */
-  .app { display: flex; height: 100vh; overflow: hidden; }
-  .sidebar {
-    width: 274px; min-width: 274px; background: var(--bg-panel); border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; overflow-y: auto;
+  body {
+    font-family: var(--font);
+    background-color: var(--bg);
+    background-image: var(--bg-radial);
+    background-attachment: fixed;
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    -webkit-font-smoothing: antialiased;
   }
-  .brand {
-    padding: 15px 16px 12px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  }
-  .brand-title { font-size: 18px; font-weight: 700; color: var(--accent); letter-spacing: 0.4px; }
-  .conn-dot {
-    display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-dim);
-    padding: 3px 8px; border-radius: 999px; background: var(--bg-input); border: 1px solid var(--border);
-  }
-  .conn-dot::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--red); }
-  .conn-dot.ok { color: var(--green); border-color: rgba(56,193,114,0.45); }
-  .conn-dot.ok::before { background: var(--green); }
 
-  .sidebar-search { padding: 10px 12px; border-bottom: 1px solid var(--border); }
-  .sidebar-search input {
-    width: 100%; background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 8px 10px; outline: none;
-  }
-  .sidebar-search input:focus { border-color: var(--border-focus); }
-
-  .nav { padding: 8px; flex: 1; display: flex; flex-direction: column; gap: 3px; }
-  .nav-btn {
-    width: 100%; text-align: left; background: transparent; border: 1px solid transparent;
-    border-radius: var(--radius-sm); padding: 9px 11px; cursor: pointer;
-    display: flex; align-items: center; gap: 9px; color: var(--text-dim); font-weight: 500;
-    transition: background 0.15s, color 0.15s;
-  }
-  .nav-btn:hover { background: var(--bg-card); color: var(--text); }
-  .nav-btn.active { background: rgba(216,167,74,0.15); color: var(--accent); border-color: rgba(216,167,74,0.38); }
-  .nav-ico { width: 18px; text-align: center; font-size: 14px; }
-
-  .profile-box { padding: 12px; border-top: 1px solid var(--border); background: rgba(0,0,0,0.2); }
-  .profile-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-dim); margin-bottom: 6px; }
-  .profile-row { display: flex; gap: 6px; margin-bottom: 6px; }
-  .profile-row select {
-    flex: 1; background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px;
-  }
-  .profile-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
-
-  /* Main */
-  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+  /* Header */
   .topbar {
-    background: var(--bg-panel); border-bottom: 1px solid var(--border);
-    padding: 10px 18px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: rgba(10, 13, 16, 0.86);
+    backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 28px;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 16px;
   }
-  .topbar-left, .topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.22), rgba(167, 139, 250, 0.22));
+    border: 1px solid var(--emerald-border);
+    display: grid;
+    place-items: center;
+    box-shadow: 0 0 18px rgba(52, 211, 153, 0.14);
+    flex-shrink: 0;
+  }
+
+  .brand-name {
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+
   .status-pill {
-    padding: 5px 12px; border-radius: 999px; font-weight: 700; font-size: 12px;
-    background: var(--bg-card); border: 1px solid var(--border); color: var(--text-dim);
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-muted);
+    transition: all 0.2s ease;
   }
-  .status-pill.running { background: var(--green-bg); border-color: rgba(56,193,114,0.5); color: var(--green); }
-  .status-pill.paused { background: rgba(240,154,67,0.15); border-color: rgba(240,154,67,0.5); color: var(--orange); }
-  .status-pill.offline { background: var(--red-bg); border-color: rgba(235,87,87,0.5); color: var(--red); }
+  .status-pill .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-dim);
+  }
+  .status-pill.running {
+    background: var(--emerald-soft);
+    border-color: var(--emerald-border);
+    color: var(--emerald);
+  }
+  .status-pill.running .dot {
+    background: var(--emerald);
+    box-shadow: 0 0 8px var(--emerald);
+  }
+  .status-pill.paused {
+    background: var(--rose-soft);
+    border-color: var(--rose-border);
+    color: var(--rose);
+  }
+  .status-pill.paused .dot {
+    background: var(--rose);
+  }
 
-  .content { flex: 1; overflow-y: auto; padding: 18px 22px 54px; }
+  .header-center {
+    text-align: center;
+  }
+  .header-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+    letter-spacing: 0.01em;
+  }
+  .header-sub {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
 
-  /* Buttons */
+  .header-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 9px;
+  }
+
+  .live-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    background: rgba(52, 211, 153, 0.1);
+    border: 1px solid rgba(52, 211, 153, 0.25);
+    color: var(--emerald);
+  }
+  .live-badge.offline {
+    background: var(--rose-soft);
+    border-color: var(--rose-border);
+    color: var(--rose);
+  }
+  .live-badge .pulse {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: pulse 1.8s infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.8); }
+  }
+
   .btn {
-    background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 6px 12px; cursor: pointer; font-weight: 500; transition: 0.15s;
-    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 14px;
+    border-radius: var(--radius-sm);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    transition: background 0.15s, border-color 0.15s, transform 0.1s;
   }
-  .btn:hover { border-color: #485670; background: #232c3d; }
-  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-  .btn-sm { padding: 4px 9px; font-size: 12px; }
-  .btn-primary { background: var(--accent); color: #12151c; border-color: var(--accent); font-weight: 700; }
-  .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-  .btn-green { background: var(--green); color: #0a170f; border-color: var(--green); font-weight: 700; }
-  .btn-green:hover { filter: brightness(1.08); }
-  .btn-red { background: var(--red); color: #fff; border-color: var(--red); font-weight: 700; }
-  .btn-red:hover { filter: brightness(1.08); }
+  .btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+  .btn:active { transform: translateY(1px); }
+  .btn-primary {
+    background: var(--emerald-soft);
+    border-color: var(--emerald-border);
+    color: var(--emerald);
+  }
+  .btn-primary:hover { background: rgba(52, 211, 153, 0.22); }
+  .btn-pause {
+    background: var(--violet-soft);
+    border-color: var(--violet-border);
+    color: var(--violet);
+  }
+  .btn-pause:hover { background: rgba(167, 139, 250, 0.22); }
+  .btn-danger {
+    background: var(--rose-soft);
+    border-color: var(--rose-border);
+    color: var(--rose);
+  }
+  .btn svg { width: 15px; height: 15px; flex-shrink: 0; }
 
-  /* Cards & Grids */
-  .section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; gap: 10px; flex-wrap: wrap; }
-  .section-title { font-size: 20px; font-weight: 700; }
-  .section-sub { font-size: 13px; color: var(--text-dim); margin-top: 2px; }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
-  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
-  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; }
+  /* Main Container */
+  .container {
+    width: 100%;
+    max-width: 1380px;
+    margin: 0 auto;
+    padding: 24px 28px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    flex: 1;
+  }
+
+  /* Row 1: 5 KPI cards */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 14px;
+  }
 
   .card {
-    background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 14px 16px; margin-bottom: 14px;
+    background: linear-gradient(180deg, rgba(22, 28, 36, 0.85) 0%, rgba(17, 22, 28, 0.95) 100%);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
   }
-  .card-accent { border-top: 2px solid var(--accent); }
-  .card-title {
-    font-size: 14px; font-weight: 700; color: var(--accent); margin-bottom: 10px;
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  .card:hover {
+    border-color: var(--border-strong);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
   }
-  .stat-card {
-    background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px;
-  }
-  .stat-label { font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.4px; }
-  .stat-value { font-size: 18px; font-weight: 700; margin-top: 3px; word-break: break-word; }
 
-  /* Farm quick card */
-  .farm-field { display: flex; flex-direction: column; gap: 4px; }
-  .farm-field label { font-size: 11.5px; color: var(--text-dim); font-weight: 600; }
-  .threads-box {
-    display: grid; grid-template-columns: 2fr 1fr; gap: 10px; margin: 10px 0;
-    padding: 10px 12px; border: 1px solid rgba(167,139,250,0.35); border-radius: var(--radius-sm);
-    background: rgba(167,139,250,0.07);
+  .kpi-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+    margin-bottom: 10px;
   }
-  @media (max-width: 720px) { .threads-box { grid-template-columns: 1fr; } }
-
-  /* Progress bars */
-  .bar-wrap { margin-bottom: 8px; }
-  .bar-top { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; color: var(--text-dim); }
-  .bar-bg { height: 9px; background: var(--bg-input); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
-  .bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s; }
-  .bar-hp { background: linear-gradient(90deg, #b83232, #eb5757); }
-  .bar-es { background: linear-gradient(90deg, #2d7ec7, #5eb8ff); }
-  .bar-mp { background: linear-gradient(90deg, #2756a8, #4d88ff); }
-  .bar-time { background: linear-gradient(90deg, #a67a29, #e8bd68); }
-
-  /* Sub-tabs */
-  .subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
-  .subtab {
-    background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 7px 12px; cursor: pointer; color: var(--text-dim); font-weight: 500;
+  .kpi-value {
+    font-size: 29px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-variant-numeric: tabular-nums;
   }
-  .subtab:hover { color: var(--text); border-color: #46546e; }
-  .subtab.active { background: rgba(216,167,74,0.16); border-color: var(--accent); color: var(--accent); }
+  .kpi-value.emerald { color: var(--emerald); }
+  .kpi-value.violet { color: var(--violet); font-family: var(--mono); font-size: 26px; }
+  .kpi-value.rose { color: var(--rose); }
+  .kpi-sub {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
 
-  /* Settings rows */
-  .settings-list { display: flex; flex-direction: column; gap: 8px; }
+  /* Row 2: 3 Period cards */
+  .period-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  .period-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .period-header {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+  .period-main {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .period-div {
+    font-size: 26px;
+    font-weight: 700;
+    color: var(--emerald);
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+  .period-maps {
+    font-size: 21px;
+    font-weight: 600;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .period-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Row 3: Session Loot Table */
+  .loot-card {
+    padding: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .loot-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 22px;
+    border-bottom: 1px solid var(--border);
+  }
+  .loot-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .total-pill {
+    padding: 5px 13px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 700;
+    background: var(--emerald-soft);
+    border: 1px solid var(--emerald-border);
+    color: var(--emerald);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .loot-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    max-height: 430px;
+    overflow-y: auto;
+  }
+  table.loot-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+  table.loot-table thead th {
+    text-align: left;
+    padding: 11px 22px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+    background: rgba(15, 20, 26, 0.7);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  table.loot-table thead th.num,
+  table.loot-table tbody td.num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  table.loot-table tbody tr {
+    border-bottom: 1px solid rgba(148, 163, 184, 0.07);
+    transition: background 0.12s;
+  }
+  table.loot-table tbody tr:last-child { border-bottom: none; }
+  table.loot-table tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
+  table.loot-table tbody td {
+    padding: 12px 22px;
+    color: var(--text);
+  }
+  table.loot-table tbody td.qty {
+    color: var(--text-muted);
+    font-family: var(--mono);
+    font-size: 13px;
+  }
+  table.loot-table tbody td.val {
+    font-weight: 600;
+    color: var(--emerald);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .item-cell {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+  .item-icon-wrap {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    overflow: hidden;
+  }
+  .item-icon {
+    width: 22px;
+    height: 22px;
+    object-fit: contain;
+    display: block;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
+  }
+  .item-badge {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1px solid transparent;
+  }
+  .badge-divine { background: rgba(52, 211, 153, 0.18); border-color: rgba(52, 211, 153, 0.45); color: #34d399; }
+  .badge-vivid { background: rgba(251, 191, 36, 0.16); border-color: rgba(251, 191, 36, 0.4); color: #fbbf24; }
+  .badge-primal { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.4); color: #38bdf8; }
+  .badge-wild { background: rgba(192, 132, 252, 0.16); border-color: rgba(192, 132, 252, 0.4); color: #c084fc; }
+  .badge-deck { background: rgba(148, 163, 184, 0.16); border-color: rgba(148, 163, 184, 0.35); color: #cbd5e1; }
+  .badge-chaos { background: rgba(251, 146, 60, 0.16); border-color: rgba(251, 146, 60, 0.38); color: #fb923c; }
+  .badge-frag { background: rgba(167, 139, 250, 0.18); border-color: rgba(167, 139, 250, 0.4); color: #a78bfa; }
+  .badge-other { background: rgba(100, 116, 139, 0.16); border-color: rgba(100, 116, 139, 0.3); color: #94a3b8; }
+
+  .empty-state {
+    padding: 36px 22px;
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 13.5px;
+  }
+
+  /* Footer */
+  .footer {
+    border-top: 1px solid var(--border);
+    padding: 12px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-dim);
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  /* Settings Slide-over Drawer */
+  .drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 6, 9, 0.72);
+    backdrop-filter: blur(4px);
+    z-index: 90;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+  }
+  .drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+
+  .drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(640px, 95vw);
+    background: #0f141a;
+    border-left: 1px solid var(--border-strong);
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    transform: translateX(100%);
+    transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+    box-shadow: -16px 0 48px rgba(0, 0, 0, 0.55);
+  }
+  .drawer.open { transform: translateX(0); }
+
+  .drawer-head {
+    padding: 18px 22px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .drawer-title { font-size: 16px; font-weight: 700; }
+
+  .drawer-tabs {
+    display: flex;
+    gap: 6px;
+    padding: 12px 22px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .dtab {
+    padding: 8px 14px 10px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-muted);
+    background: none;
+    border: none;
+    border-bottom: 2px solid transparent;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .dtab.active {
+    color: var(--emerald);
+    border-bottom-color: var(--emerald);
+  }
+
+  .drawer-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 22px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .profile-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+  }
+  .profile-bar label { font-size: 12px; color: var(--text-muted); font-weight: 600; }
+
+  .strategy-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--violet-soft);
+    border: 1px solid var(--violet-border);
+    margin-top: 4px;
+  }
+  .strategy-pill-label {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--violet);
+  }
+  .strategy-pill select {
+    background: transparent;
+    border: none;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 1px 4px;
+    cursor: pointer;
+    outline: none;
+  }
+  .strategy-pill select option {
+    background: #11161c;
+    color: var(--text);
+  }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+  input[type="text"], input[type="number"], select {
+    background: #0b0f14;
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    color: var(--text);
+    padding: 6px 10px;
+    font-family: inherit;
+    font-size: 13px;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--emerald); }
+
+  .search-input { width: 100%; padding: 9px 12px !important; }
+
+  .group-box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .group-head {
+    padding: 11px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    cursor: pointer;
+    user-select: none;
+    background: rgba(255, 255, 255, 0.02);
+  }
+  .group-head:hover { background: rgba(255, 255, 255, 0.04); }
+  .group-items { padding: 6px 14px 12px; display: flex; flex-direction: column; gap: 9px; }
+  .group-box.collapsed .group-items { display: none; }
+
   .setting-row {
-    background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 10px 13px; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.06);
   }
-  .setting-row.error { border-color: var(--red); background: rgba(235,87,87,0.1); }
-  .setting-info { flex: 1; min-width: 230px; }
-  .setting-name { font-weight: 600; font-size: 13.5px; color: var(--text); }
-  .setting-desc { font-size: 12px; color: var(--text-dim); margin-top: 2px; line-height: 1.4; }
-  .setting-ctrl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 190px; justify-content: flex-end; }
+  .setting-row:last-child { border-bottom: none; }
+  .setting-info { min-width: 0; flex: 1; }
+  .setting-name { font-size: 13px; color: var(--text); }
+  .setting-key { font-size: 11px; color: var(--text-dim); font-family: var(--mono); word-break: break-all; }
+  .setting-ctrl { flex-shrink: 0; }
+  .setting-ctrl input[type="number"] { width: 96px; text-align: right; }
+  .setting-ctrl input[type="text"] { width: 170px; }
+  .setting-ctrl select { max-width: 190px; }
 
-  .input, .select {
-    background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 6px 9px; outline: none; transition: border-color 0.15s;
+  /* Toggle switch */
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 38px;
+    height: 21px;
   }
-  .input:focus, .select:focus { border-color: var(--border-focus); }
-  .input.invalid { border-color: var(--red) !important; box-shadow: 0 0 0 2px rgba(235,87,87,0.25); }
-  .input-num { width: 88px; text-align: right; font-variant-numeric: tabular-nums; }
-  .input-text { width: 260px; max-width: 100%; }
-  .range-slider { width: 115px; accent-color: var(--accent); cursor: pointer; }
-  .unit-pill {
-    font-size: 11.5px; font-weight: 600; color: var(--accent); background: rgba(216,167,74,0.12);
-    border: 1px solid rgba(216,167,74,0.3); border-radius: 999px; padding: 2px 8px; white-space: nowrap;
-  }
-  .range-hint { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
-
-  /* Switch */
-  .switch { position: relative; display: inline-block; width: 44px; height: 24px; cursor: pointer; }
   .switch input { opacity: 0; width: 0; height: 0; }
   .slider {
-    position: absolute; inset: 0; background: #2c3547; border-radius: 999px; transition: 0.2s; border: 1px solid var(--border);
+    position: absolute;
+    inset: 0;
+    background: #232c38;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: 0.18s;
+    border: 1px solid var(--border);
   }
-  .slider::before {
-    content: ""; position: absolute; height: 18px; width: 18px; left: 2px; top: 2px;
-    background: #c8d2e3; border-radius: 50%; transition: 0.2s;
+  .slider:before {
+    content: "";
+    position: absolute;
+    width: 15px;
+    height: 15px;
+    left: 2px;
+    top: 2px;
+    background: #cbd5e1;
+    border-radius: 50%;
+    transition: 0.18s;
   }
-  .switch input:checked + .slider { background: rgba(56,193,114,0.35); border-color: var(--green); }
-  .switch input:checked + .slider::before { transform: translateX(20px); background: var(--green); }
+  .switch input:checked + .slider { background: var(--emerald-soft); border-color: var(--emerald-border); }
+  .switch input:checked + .slider:before { transform: translateX(17px); background: var(--emerald); }
 
-  /* Hotkey recorder */
-  .hotkey-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .hotkey-btn {
-    min-width: 108px; padding: 6px 10px; border-radius: var(--radius-sm);
-    background: var(--bg-input); border: 1px solid var(--border); font-weight: 600; cursor: pointer;
+  .event-row {
+    display: flex;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
   }
-  .hotkey-btn:hover { border-color: var(--accent); }
-  .hotkey-btn.recording {
-    border-color: var(--accent); background: rgba(216,167,74,0.22); color: var(--accent);
-    animation: pulse 1s infinite;
-  }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.6; } }
+  .event-time { color: var(--text-dim); font-family: var(--mono); flex-shrink: 0; }
+  .event-type { color: var(--violet); font-weight: 600; flex-shrink: 0; }
+  .event-msg { color: var(--text-muted); word-break: break-word; }
 
-  /* Collapsible groups */
-  details.group-box {
-    background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius);
-    margin-bottom: 10px; overflow: hidden;
+  /* Toast */
+  .toast-wrap {
+    position: fixed;
+    bottom: 20px;
+    right: 24px;
+    z-index: 200;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
-  details.group-box > summary {
-    padding: 11px 14px; cursor: pointer; font-weight: 700; color: var(--accent);
-    display: flex; align-items: center; justify-content: space-between; list-style: none;
-    background: rgba(255,255,255,0.02); user-select: none;
-  }
-  details.group-box > summary::-webkit-details-marker { display: none; }
-  details.group-box > .group-body { padding: 12px 14px; border-top: 1px solid var(--border); }
-
-  /* Tables */
-  .table-wrap { overflow-x: auto; max-height: 460px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
-  th { background: var(--bg-card); color: var(--text-dim); font-size: 12px; position: sticky; top: 0; z-index: 1; }
-  tr:hover td { background: rgba(255,255,255,0.02); }
-
-  /* Minimap */
-  .map-wrap { position: relative; background: #080a10; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; margin-bottom: 14px; }
-  #mapCanvas { width: 100%; height: 290px; display: block; background: #080a10; }
-  .map-controls { position: absolute; top: 10px; right: 10px; display: flex; gap: 4px; }
-  .map-phase-pill {
-    position: absolute; top: 10px; left: 10px; font-size: 11px; font-weight: 700;
-    color: var(--accent); background: rgba(12,14,20,0.88); padding: 4px 10px;
-    border-radius: 5px; border: 1px solid var(--border); display: none;
-  }
-  .map-legend-pop {
-    position: absolute; top: 44px; right: 10px; font-size: 11.5px; color: var(--text);
-    background: rgba(12,14,20,0.95); padding: 10px 14px; border-radius: 8px;
-    border: 1px solid var(--border); display: none; line-height: 1.85;
-  }
-  .map-info {
-    position: absolute; bottom: 8px; left: 10px; font-size: 11px; color: var(--text-dim);
-    background: rgba(12,14,20,0.82); padding: 3px 9px; border-radius: 4px; font-family: Consolas, monospace;
-  }
-
-  /* Detected skill bar (like screenshot 2) */
-  .detected-skill-list { display: flex; flex-direction: column; gap: 6px; }
-  .detected-skill-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 7px 12px;
-  }
-  .key-cap {
-    display: inline-flex; align-items: center; justify-content: center; min-width: 30px; height: 26px;
-    padding: 0 7px; border-radius: 5px; background: var(--bg-input); border: 1px solid #3c4861;
-    font-weight: 700; color: var(--accent); font-family: Consolas, monospace;
-  }
-
-  /* Skill slot cards */
-  .skill-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 10px; }
-  .skill-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 11px 12px; }
-  .skill-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-weight: 700; color: var(--accent); }
-
-  /* Log */
-  .log-list { max-height: 240px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
-  .log-item { padding: 4px 8px; background: var(--bg-input); border-radius: 4px; border-left: 3px solid var(--border); }
-  .log-item.good { border-left-color: var(--green); }
-  .log-item.warn { border-left-color: var(--orange); }
-  .log-item.err { border-left-color: var(--red); }
-
-  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--bg-input); border: 1px solid var(--border); color: var(--text-dim); }
-  .badge.green { color: var(--green); border-color: rgba(56,193,114,0.45); }
-  .badge.red { color: var(--red); border-color: rgba(235,87,87,0.45); }
-  .badge.gold { color: var(--accent); border-color: rgba(216,167,74,0.45); }
-  .badge.blue { color: var(--blue); border-color: rgba(82,164,245,0.45); }
-
-  /* Toasts */
-  #toasts { position: fixed; right: 18px; bottom: 18px; z-index: 9999; display: flex; flex-direction: column; gap: 8px; max-width: 390px; }
   .toast {
-    padding: 10px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border);
-    background: var(--bg-card); box-shadow: 0 8px 24px rgba(0,0,0,0.45); font-size: 13px;
-    animation: slideIn 0.2s ease;
+    padding: 10px 15px;
+    border-radius: 9px;
+    background: #161d26;
+    border: 1px solid var(--emerald-border);
+    color: var(--text);
+    font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.4);
   }
-  .toast.ok { border-color: var(--green); background: #13261b; color: #c9f7dc; }
-  .toast.err { border-color: var(--red); background: #2c1517; color: #ffd4d4; }
-  .toast.info { border-color: var(--accent); background: #272013; color: #f8e5bd; }
-  @keyframes slideIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+  .toast.err { border-color: var(--rose-border); color: var(--rose); }
 
-  /* Modal */
-  .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.68); z-index: 9000;
-    display: none; align-items: center; justify-content: center; padding: 16px;
+  @media (max-width: 1120px) {
+    .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .period-grid { grid-template-columns: 1fr; }
   }
-  .modal-backdrop.open { display: flex; }
-  .modal { background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; width: 420px; max-width: 100%; }
-  .modal h3 { margin-bottom: 10px; color: var(--accent); }
-  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
-
-  .hidden { display: none !important; }
-  .muted { color: var(--text-dim); font-size: 12px; }
-  .mt-8 { margin-top: 8px; }
-  .mt-12 { margin-top: 12px; }
-  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  @media (max-width: 760px) {
+    .topbar { grid-template-columns: 1fr; text-align: left; padding: 14px 16px; }
+    .header-center { text-align: left; }
+    .header-actions { justify-content: flex-start; flex-wrap: wrap; }
+    .container { padding: 16px; }
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
 </style>
 </head>
 <body>
-<div class="app">
-  <!-- Левое меню навигации -->
-  <aside class="sidebar">
-    <div class="brand">
-      <div class="brand-title">⚔ AutoExile</div>
-      <span id="connDot" class="conn-dot">Нет связи</span>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-logo" aria-hidden="true">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+        <path d="M12 2L21 12L12 22L3 12L12 2Z" stroke="#34d399" stroke-width="1.8"/>
+        <path d="M12 6.5L17.5 12L12 17.5L6.5 12L12 6.5Z" fill="rgba(167,139,250,0.28)" stroke="#a78bfa" stroke-width="1.4"/>
+        <circle cx="12" cy="12" r="2.1" fill="#34d399"/>
+      </svg>
     </div>
-
-    <div class="sidebar-search">
-      <input id="globalSearch" type="text" placeholder="🔍 Поиск по всем настройкам..." autocomplete="off">
-    </div>
-
-    <nav class="nav" id="mainNav">
-      <button class="nav-btn active" data-tab="dashboard"><span class="nav-ico">📊</span>Главная</button>
-      <button class="nav-btn" data-tab="modes"><span class="nav-ico">🗺</span>Режим фарма</button>
-      <button class="nav-btn" data-tab="build"><span class="nav-ico">⚔</span>Билд, умения и фласки</button>
-      <button class="nav-btn" data-tab="loot"><span class="nav-ico">💎</span>Фильтр лута</button>
-      <button class="nav-btn" data-tab="stash"><span class="nav-ico">📦</span>Тайник, карты и Нити 3.30</button>
-      <button class="nav-btn" data-tab="mechanics"><span class="nav-ico">🔥</span>Механики лиг</button>
-      <button class="nav-btn" data-tab="general"><span class="nav-ico">🛡</span>Общие, защита и клавиши</button>
-      <button class="nav-btn" data-tab="all"><span class="nav-ico">⚙</span>Все настройки (авто)</button>
-      <button class="nav-btn" data-tab="history"><span class="nav-ico">📜</span>История</button>
-    </nav>
-
-    <div class="profile-box">
-      <div class="profile-label">Активный профиль</div>
-      <div class="profile-row">
-        <select id="profileSelect" title="Выберите профиль настроек"></select>
-      </div>
-      <div class="profile-actions">
-        <button class="btn btn-sm" id="btnProfileCreate" title="Создать новый профиль из текущих настроек">+ Новый</button>
-        <button class="btn btn-sm" id="btnProfileRename" title="Переименовать текущий профиль">Имя</button>
-        <button class="btn btn-sm" id="btnProfileDelete" title="Удалить неактивный профиль">Удалить</button>
-        <button class="btn btn-sm" id="btnProfileExport" title="Скачать профиль в JSON">Экспорт</button>
-        <button class="btn btn-sm" id="btnProfileImport" title="Загрузить профиль из JSON">Импорт</button>
-        <button class="btn btn-sm" id="btnReloadAll" title="Перезагрузить настройки из игры">Обновить</button>
-      </div>
-      <input type="file" id="profileFileInput" accept=".json,application/json" class="hidden">
-    </div>
-  </aside>
-
-  <!-- Правая рабочая область -->
-  <div class="main">
-    <header class="topbar">
-      <div class="topbar-left">
-        <span id="botStatusPill" class="status-pill offline">Загрузка...</span>
-        <span id="areaBadge" class="badge">Локация: —</span>
-        <span id="timerBadge" class="badge">Таймер: 00:00</span>
-      </div>
-      <div class="topbar-right">
-        <select id="topModeSelect" class="select" title="Активный режим работы бота">
-          <option value="Idle">Ожидание (стоп)</option>
-          <option value="Wave Farming">Фарм выбранной карты (Wave Farming)</option>
-          <option value="Atlas Progression">Авто-закрытие Атласа (босс-раш)</option>
-          <option value="Simulacrum">Симулякрум (15 волн)</option>
-          <option value="Blight">Скверна / Блайт (башни)</option>
-          <option value="Heist">Кража / Хейст</option>
-          <option value="Labyrinth">Лабиринт</option>
-          <option value="Follower">Фолловер (следование за лидером)</option>
-          <option value="Boss">Фарм боссов</option>
-        </select>
-        <button id="btnStartBot" class="btn btn-green">▶ Старт</button>
-        <button id="btnStopBot" class="btn btn-red">⏹ Стоп</button>
-      </div>
-    </header>
-
-    <main class="content">
-      <!-- Глобальный поиск -->
-      <section id="searchOverlay" class="hidden">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Результаты поиска</div>
-            <div class="section-sub" id="searchCount">Найдено: 0</div>
-          </div>
-          <button class="btn btn-sm" id="btnClearSearch">✕ Очистить поиск</button>
-        </div>
-        <div id="searchResults" class="settings-list"></div>
-      </section>
-
-      <!-- 1. ГЛАВНАЯ -->
-      <section id="tab-dashboard" class="tab-view">
-        <!-- Интерактивная мини-карта с зумом -->
-        <div class="map-wrap">
-          <canvas id="mapCanvas" width="900" height="290"></canvas>
-          <div id="mapPhasePill" class="map-phase-pill"></div>
-          <div class="map-controls">
-            <button class="btn btn-sm" id="btnZoomIn" title="Приблизить карту">+</button>
-            <button class="btn btn-sm" id="btnZoomOut" title="Отдалить карту">−</button>
-            <button class="btn btn-sm" id="btnZoomReset" title="Сбросить масштаб">1:1</button>
-            <button class="btn btn-sm" id="btnMapLegend" title="Показать обозначения на карте">?</button>
-          </div>
-          <div id="mapLegendPop" class="map-legend-pop">
-            <div><span style="color:#38c172">●</span> Игрок</div>
-            <div><span style="color:#eb5757">●</span> Враги</div>
-            <div><span style="color:#f5c542">●</span> Редкий враг / Сундук / Лут</div>
-            <div><span style="color:#c084fc">●</span> Уник / Особый объект</div>
-            <div><span style="color:#22d3ee">●</span> Алтарь</div>
-            <div><span style="color:#52a4f5">●</span> Цель / Объект</div>
-            <div><span style="color:#86efac">●</span> Портал</div>
-            <div><span style="color:#f09a43">—</span> Маршрут движения</div>
-          </div>
-          <div id="mapInfo" class="map-info">Ожидание данных карты из игры...</div>
-        </div>
-
-        <!-- Быстрая карточка фарма (Wave Farming / Atlas Progression / Нити 3.30) -->
-        <div id="farmQuickCard" class="card card-accent">
-          <div class="card-title">
-            <span>Быстрая настройка фарма карты</span>
-            <span id="farmModeHintBadge" class="badge gold">Wave Farming</span>
-          </div>
-          <div id="farmModeHint" class="muted" style="margin:-4px 0 12px">
-            Бот бесконечно фармит выбранную карту (или любую подходящую из вкладки карт, если выбрать «Любая карта»).
-          </div>
-
-          <div class="grid-2">
-            <div class="farm-field">
-              <label for="farmStrategySelect">Стиль зачистки (Стратегия)</label>
-              <select id="farmStrategySelect" class="select"></select>
-            </div>
-            <div class="farm-field">
-              <label for="farmMapSelect">Карта для фарма</label>
-              <div class="row" style="flex-wrap:nowrap">
-                <select id="farmMapSelect" class="select" style="flex:1"></select>
-                <input id="farmMapCustom" class="input" style="width:145px" placeholder="Ввести имя..." title="Можно вписать название карты вручную (например Dunes) или очистить для любой карты">
-              </div>
-            </div>
-          </div>
-
-          <div class="grid-3 mt-8">
-            <div class="farm-field">
-              <label for="farmWitness">Влияние Атласа (Witness)</label>
-              <select id="farmWitness" class="select">
-                <option value="None">Нет (не включать)</option>
-                <option value="Searing Exarch">Пламенный Экзарх (Красные алтари)</option>
-                <option value="Eater of Worlds">Пожиратель Миров (Синие алтари)</option>
-                <option value="Maven">Мейвен (Maven)</option>
-              </select>
-            </div>
-            <div class="farm-field">
-              <label for="farmAtlasTree">Дерево Атласа (Пресет)</label>
-              <select id="farmAtlasTree" class="select">
-                <option value="0">Не переключать</option>
-                <option value="1">Дерево 1 (Preset 1)</option>
-                <option value="2">Дерево 2 (Preset 2)</option>
-                <option value="3">Дерево 3 (Preset 3)</option>
-              </select>
-            </div>
-            <div class="farm-field">
-              <label for="farmMinTier">Минимальный тир карты</label>
-              <select id="farmMinTier" class="select">
-                <option value="0">Любой тир</option>
-                <option value="1">Тир 1+</option>
-                <option value="6">Тир 6+ (Жёлтые)</option>
-                <option value="11">Тир 11+ (Красные)</option>
-                <option value="14">Тир 14+</option>
-                <option value="15">Тир 15+</option>
-                <option value="16">Только Тир 16</option>
-              </select>
-            </div>
-          </div>
-
-          <!-- PoE 3.30 Нити для карты -->
-          <div class="threads-box">
-            <div class="farm-field">
-              <label for="farmThreadName">Нити для карты (PoE 3.30 Threads)</label>
-              <input id="farmThreadName" class="input" placeholder="Например: Legion Thread (пусто = не трогать)">
-            </div>
-            <div class="farm-field">
-              <label for="farmThreadCount">Кол-во нитей на забег</label>
-              <select id="farmThreadCount" class="select">
-                <option value="0">0 (выкл — не менять)</option>
-                <option value="1">1 нить</option>
-                <option value="2">2 нити</option>
-                <option value="3">3 нити</option>
-                <option value="4">4 нити</option>
-                <option value="5">5 нитей</option>
-                <option value="6">6 нитей</option>
-                <option value="7">7 нитей</option>
-                <option value="8">8 нитей</option>
-              </select>
-            </div>
-          </div>
-
-          <details class="mt-8">
-            <summary class="muted" style="cursor:pointer;user-select:none">▶ Доп. слоты устройства картходца (фрагменты / старые слоты скарабеев)</summary>
-            <div class="grid-3 mt-8">
-              <input id="farmScarab1" class="input" placeholder="Слот 1">
-              <input id="farmScarab2" class="input" placeholder="Слот 2">
-              <input id="farmScarab3" class="input" placeholder="Слот 3">
-              <input id="farmScarab4" class="input" placeholder="Слот 4">
-              <input id="farmScarab5" class="input" placeholder="Слот 5">
-              <button class="btn btn-sm" id="btnStrategyDefaults">Сбросить слоты по стратегии</button>
-            </div>
-          </details>
-
-          <div class="grid-2 mt-12">
-            <div class="stat-card"><div class="stat-label">Забегов за сессию</div><div id="farmRuns" class="stat-value" style="color:var(--accent)">0</div></div>
-            <div class="stat-card"><div class="stat-label">Текущая фаза</div><div id="farmPhase" class="stat-value" style="font-size:14px">—</div></div>
-          </div>
-
-          <details class="mt-8" id="farmTuningDetails">
-            <summary class="muted" style="cursor:pointer;user-select:none">▶ Тонкая настройка текущей стратегии</summary>
-            <div id="farmTuningContainer" class="settings-list mt-8"></div>
-          </details>
-        </div>
-
-        <!-- Спец-карточки других режимов (показываются при выборе Симулякрум / Лабиринт / Боссы) -->
-        <div id="simCard" class="card hidden">
-          <div class="card-title">Симулякрум</div>
-          <div class="grid-4">
-            <div class="stat-card"><div class="stat-label">Волна</div><div id="simWave" class="stat-value">—</div></div>
-            <div class="stat-card"><div class="stat-label">Смертей</div><div id="simDeaths" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Забегов</div><div id="simRuns" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Сред. волн</div><div id="simAvgWaves" class="stat-value">—</div></div>
-          </div>
-        </div>
-
-        <div id="bossCard" class="card hidden">
-          <div class="card-title">Фарм боссов</div>
-          <div class="grid-4">
-            <div class="stat-card"><div class="stat-label">Забегов</div><div id="bossRuns" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Дропов ключа</div><div id="bossDrops" class="stat-value" style="color:var(--orange)">0</div></div>
-            <div class="stat-card"><div class="stat-label">Смертей</div><div id="bossDeaths" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Хаосов / час</div><div id="bossChaosHr" class="stat-value" style="color:var(--accent)">0</div></div>
-          </div>
-        </div>
-
-        <div id="labCard" class="card hidden">
-          <div class="card-title">Лабиринт</div>
-          <div class="grid-4">
-            <div class="stat-card"><div class="stat-label">Изаро</div><div id="labIzaro" class="stat-value">0/3</div></div>
-            <div class="stat-card"><div class="stat-label">Забегов</div><div id="labRuns" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Камней</div><div id="labGems" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Прибыль</div><div id="labProfit" class="stat-value" style="color:var(--accent)">0 c</div></div>
-          </div>
-        </div>
-
-        <!-- Основные блоки мониторинга -->
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-title">
-              <span>Время работы и персонаж</span>
-              <button class="btn btn-sm" id="btnResetRuntime">⏱ Сбросить таймер</button>
-            </div>
-            <div class="row" style="justify-content:space-between;margin-bottom:6px">
-              <span id="dashAreaName" style="font-weight:600">—</span>
-              <span id="runtimeRemainingText" class="muted">без лимита</span>
-            </div>
-            <div style="font-size:22px;font-weight:700;color:var(--accent);margin-bottom:6px" id="runtimeElapsedBig">00:00</div>
-            <div class="bar-bg" style="margin-bottom:12px"><div id="runtimeBar" class="bar-fill bar-time" style="width:0%"></div></div>
-
-            <div class="bar-wrap">
-              <div class="bar-top"><span>Здоровье (HP)</span><span id="hpText">0%</span></div>
-              <div class="bar-bg"><div id="hpBar" class="bar-fill bar-hp" style="width:0%"></div></div>
-            </div>
-            <div class="bar-wrap">
-              <div class="bar-top"><span>Энергетический щит (ES)</span><span id="esText">0%</span></div>
-              <div class="bar-bg"><div id="esBar" class="bar-fill bar-es" style="width:0%"></div></div>
-            </div>
-            <div class="bar-wrap" style="margin-bottom:0">
-              <div class="bar-top"><span>Мана</span><span id="mpText">0%</span></div>
-              <div class="bar-bg"><div id="mpBar" class="bar-fill bar-mp" style="width:0%"></div></div>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-title">
-              <span>Бой, навигация и исследование</span>
-              <span id="stCombatBadge" class="badge green">Спокойно</span>
-            </div>
-            <div class="grid-2">
-              <div class="stat-card"><div class="stat-label">Врагов рядом</div><div id="stMonsters" class="stat-value">0</div></div>
-              <div class="stat-card"><div class="stat-label">Цель</div><div id="stTarget" class="stat-value" style="font-size:14px">—</div></div>
-              <div class="stat-card"><div class="stat-label">Исследовано карты</div><div id="stCoverage" class="stat-value" style="color:var(--green)">0%</div></div>
-              <div class="stat-card"><div class="stat-label">Регионов / Навигация</div><div id="stNav" class="stat-value" style="font-size:14px">Ожидание</div></div>
-            </div>
-            <div class="grid-2 mt-8">
-              <div class="stat-card"><div class="stat-label">Текущий статус</div><div id="stStatus" style="font-size:12.5px;margin-top:3px">—</div></div>
-              <div class="stat-card"><div class="stat-label">Последнее решение</div><div id="stDecision" style="font-size:12.5px;margin-top:3px">—</div></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-title">
-              <span>Трекер лута за сессию</span>
-              <button class="btn btn-sm btn-red" id="btnResetLoot">Сброс</button>
-            </div>
-            <div class="grid-3">
-              <div class="stat-card"><div class="stat-label">За сессию (Divine)</div><div id="stSessionDiv" class="stat-value" style="color:var(--accent)">0.00</div></div>
-              <div class="stat-card"><div class="stat-label">Divine / час</div><div id="stDivHr" class="stat-value" style="color:var(--orange)">0.00</div></div>
-              <div class="stat-card"><div class="stat-label">В хаосах</div><div id="stChaos" class="stat-value">0 c</div></div>
-              <div class="stat-card"><div class="stat-label">Подобрано</div><div id="stItems" class="stat-value">0</div></div>
-              <div class="stat-card"><div class="stat-label">Пройдено карт</div><div id="stMaps" class="stat-value">0</div></div>
-              <div class="stat-card"><div class="stat-label">Лута рядом</div><div id="stLootNearby" class="stat-value">0</div></div>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-title">
-              <span>Журнал событий</span>
-              <button class="btn btn-sm" id="btnRefreshDashEvents">↻ Обновить</button>
-            </div>
-            <div id="dashEventsLog" class="log-list"><div class="muted">Событий пока нет...</div></div>
-          </div>
-        </div>
-      </section>
-
-      <!-- 2. РЕЖИМ ФАРМА -->
-      <section id="tab-modes" class="tab-view hidden">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Режим фарма и управление забегами</div>
-            <div class="section-sub">Настройки всех игровых режимов и общих правил забега (смерти, портал, лимит времени)</div>
-          </div>
-        </div>
-        <div class="subtabs" id="modeSubtabs"></div>
-        <div id="modeSettingsBody"></div>
-      </section>
-
-      <!-- 3. БИЛД, УМЕНИЯ И ФЛАСКИ -->
-      <section id="tab-build" class="tab-view hidden">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Билд, умения и фласки</div>
-            <div class="section-sub">Автоматически найденная панель скиллов, 8 слотов, фласки (включая экстренные), бой и чёрный список врагов</div>
-          </div>
-          <div class="row">
-            <button class="btn btn-sm btn-primary" id="btnScanMonsters">👁 Сканировать врагов рядом</button>
-            <button class="btn btn-sm" id="btnScanBuffs">✨ Мои текущие баффы</button>
-          </div>
-        </div>
-
-        <div id="detectedSkillsCard" class="card">
-          <div class="card-title"><span>Панель умений из игры (автоопределение)</span><span class="badge blue" id="detectedSkillsCount">0 умений</span></div>
-          <div id="detectedSkillsList" class="detected-skill-list"><div class="muted">Зайдите персонажем на карту или в убежище, чтобы увидеть привязанные умения.</div></div>
-        </div>
-
-        <div id="monstersScanBox" class="card hidden"></div>
-        <div id="buffsScanBox" class="card hidden"></div>
-
-        <div id="buildFlasksCard"></div>
-        <div id="buildCombatCard"></div>
-
-        <div class="card">
-          <div class="card-title"><span>Настройка 8 слотов умений</span><span class="muted">Клавиши назначаются простым нажатием</span></div>
-          <div id="skillSlotsGrid" class="skill-grid"></div>
-        </div>
-      </section>
-
-      <!-- 4. ФИЛЬТР ЛУТА -->
-      <section id="tab-loot" class="tab-view hidden">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Фильтр лута</div>
-            <div class="section-sub">Пороги стоимости в хаосах, уники, кластерные самоцветы, камни и списки исключений</div>
-          </div>
-        </div>
-        <div class="card">
-          <div class="card-title">Поиск цен на уники (poe.ninja)</div>
-          <div class="row">
-            <input id="ninjaSearchInput" class="input input-text" placeholder="Введите часть названия уника (от 2 букв)...">
-            <button class="btn btn-sm btn-primary" id="btnNinjaSearch">Найти</button>
-          </div>
-          <div id="ninjaResults" class="mt-8"></div>
-        </div>
-        <div id="lootSettingsBody"></div>
-      </section>
-
-      <!-- 5. ТАЙНИК, КАРТЫ И НИТИ 3.30 -->
-      <section id="tab-stash" class="tab-view hidden">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Тайник, карты, Нити 3.30 и крафт</div>
-            <div class="section-sub">Вкладки тайника, ролл и опасные моды карт, устройство картходца (Нити и слоты), инкубаторы и Фаустус</div>
-          </div>
-        </div>
-        <div class="subtabs" id="stashSubtabs"></div>
-        <div id="stashSettingsBody"></div>
-      </section>
-
-      <!-- 6. МЕХАНИКИ ЛИГ -->
-      <section id="tab-mechanics" class="tab-view hidden">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Механики лиг</div>
-            <div class="section-sub">Ультиматум, Элдрич-алтари, Харвест, Желания, Эссенции, Ритуал, Авгурия, Скверна (Блайт) и сундуки</div>
-          </div>
-        </div>
-        <div class="subtabs" id="mechSubtabs"></div>
-        <div id="mechSettingsBody"></div>
-      </section>
-
-      <!-- 7. ОБЩИЕ, ЗАЩИТА И КЛАВИШИ -->
-      <section id="tab-general" class="tab-view hidden">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Общие настройки, защита и горячие клавиши</div>
-            <div class="section-sub">Фоновый режим, уступка мыши, горячие клавиши, уклонение от угроз, уведомления Discord и веб-доступ</div>
-          </div>
-          <button class="btn btn-sm btn-primary" id="btnDiscordTest">📨 Отправить тест в Discord</button>
-        </div>
-        <div id="generalSettingsBody"></div>
-      </section>
-
-      <!-- 8. ВСЕ НАСТРОЙКИ (АВТО) -->
-      <section id="tab-all" class="tab-view hidden">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Все настройки (автоматический список)</div>
-            <div class="section-sub">Полное дерево всех разделов напрямую из бота — любая новая или редкая настройка всегда доступна здесь</div>
-          </div>
-          <div class="row">
-            <button class="btn btn-sm" id="btnExpandAll">Развернуть все</button>
-            <button class="btn btn-sm" id="btnCollapseAll">Свернуть все</button>
-          </div>
-        </div>
-        <div id="allSettingsBody"></div>
-      </section>
-
-      <!-- 9. ИСТОРИЯ -->
-      <section id="tab-history" class="tab-view hidden">
-        <div class="section-header">
-          <div>
-            <div class="section-title">История</div>
-            <div class="section-sub">Журнал подобранного лута, завершённых забегов и системных событий</div>
-          </div>
-          <button class="btn btn-sm" id="btnRefreshHistory">↻ Обновить</button>
-        </div>
-        <div class="subtabs" id="historySubtabs">
-          <button class="subtab active" data-hist="loot">💎 Подобранный лут</button>
-          <button class="subtab" data-hist="runs">🏃 Забеги</button>
-          <button class="subtab" data-hist="events">📋 События</button>
-        </div>
-        <div id="historyBody"></div>
-      </section>
-    </main>
+    <span class="brand-name">AutoExile</span>
+    <span id="statusPill" class="status-pill">
+      <span class="dot"></span>
+      <span id="statusPillText">Подключение…</span>
+    </span>
   </div>
-</div>
 
-<!-- Модальное окно профилей -->
-<div id="modalBackdrop" class="modal-backdrop">
-  <div class="modal">
-    <h3 id="modalTitle">Профиль</h3>
-    <div id="modalBody"></div>
-    <div class="modal-actions">
-      <button class="btn" id="modalCancel">Отмена</button>
-      <button class="btn btn-primary" id="modalConfirm">Подтвердить</button>
+  <div class="header-center">
+    <div class="header-title" id="sessionTitle">Панель управления • Сессия #01</div>
+    <div class="header-sub" id="sessionSub">Лига 3.30 • Ожидание данных</div>
+    <div class="strategy-pill" title="Быстрое переключение стратегии фарма (билд и сундук не меняются)">
+      <span class="strategy-pill-label">Стратегия</span>
+      <select id="headerStrategySelect" aria-label="Выбор стратегии фарма"></select>
     </div>
   </div>
-</div>
 
-<div id="toasts"></div>
+  <div class="header-actions">
+    <span id="liveBadge" class="live-badge offline"><span class="pulse"></span><span id="liveText">OFFLINE</span></span>
+    <button id="btnToggleRun" class="btn btn-pause" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+      <span id="btnToggleText">Старт</span>
+    </button>
+    <button id="btnReset" class="btn" type="button" title="Сбросить счётчики текущей сессии">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+      <span>Сброс</span>
+    </button>
+    <button id="btnSettings" class="btn" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>Настройки</span>
+    </button>
+  </div>
+</header>
+
+<main class="container">
+  <!-- Row 1: 5 Session KPI Cards -->
+  <section class="kpi-grid" aria-label="Метрики сессии">
+    <div class="card">
+      <div class="kpi-label">Чистыми / час</div>
+      <div class="kpi-value emerald" id="kpiDivHr">0.0 div</div>
+      <div class="kpi-sub" id="kpiDivSub">грязн. 0.0 • расход 0.0</div>
+    </div>
+
+    <div class="card">
+      <div class="kpi-label">Карт / час</div>
+      <div class="kpi-value" id="kpiMapsHr">0.0</div>
+      <div class="kpi-sub" id="kpiMapsAvg">ср. время 00:00</div>
+    </div>
+
+    <div class="card">
+      <div class="kpi-label">Пройдено карт</div>
+      <div class="kpi-value" id="kpiMapsCount">0</div>
+      <div class="kpi-sub" id="kpiMapsRate">без провалов (100%)</div>
+    </div>
+
+    <div class="card">
+      <div class="kpi-label">Время работы</div>
+      <div class="kpi-value violet" id="kpiUptime">00:00:00</div>
+      <div class="kpi-sub" id="kpiUptimeSub">ожидание запуска</div>
+    </div>
+
+    <div class="card">
+      <div class="kpi-label">Смерти</div>
+      <div class="kpi-value rose">
+        <span id="kpiDeaths">0</span>
+        <svg id="deathIcon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="opacity:0.45"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      </div>
+      <div class="kpi-sub" id="kpiDeathsSub">чистая сессия</div>
+    </div>
+  </section>
+
+  <!-- Row 2: 3 Period Cards (24h / 7d / 30d) -->
+  <section class="period-grid" aria-label="Статистика за периоды">
+    <div class="card period-card">
+      <div class="period-header">За 24 часа</div>
+      <div class="period-main">
+        <span class="period-div" id="p24Div">0.0 div</span>
+        <span class="period-maps" id="p24Maps">0 карт</span>
+      </div>
+      <div class="period-foot">
+        <span id="p24Eff">Эффективность: 0.00 div / карта</span>
+        <span id="p24Pace">0.0 карт / час</span>
+      </div>
+    </div>
+
+    <div class="card period-card">
+      <div class="period-header">За неделю</div>
+      <div class="period-main">
+        <span class="period-div" id="p7Div">0.0 div</span>
+        <span class="period-maps" id="p7Maps">0 карт</span>
+      </div>
+      <div class="period-foot">
+        <span id="p7Eff">Эффективность: 0.00 div / карта</span>
+        <span id="p7Pace">0.0 карт / час</span>
+      </div>
+    </div>
+
+    <div class="card period-card">
+      <div class="period-header">За месяц</div>
+      <div class="period-main">
+        <span class="period-div" id="p30Div">0.0 div</span>
+        <span class="period-maps" id="p30Maps">0 карт</span>
+      </div>
+      <div class="period-foot">
+        <span id="p30Eff">Эффективность: 0.00 div / карта</span>
+        <span id="p30Pace">0.0 карт / час</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 3: Session Loot Table -->
+  <section class="card loot-card" aria-label="Нафармлено за сессию">
+    <div class="loot-head">
+      <div class="loot-title">Нафармлено за сессию</div>
+      <div class="total-pill" id="sessionTotalPill">Всего: 0.0 div</div>
+    </div>
+    <div class="loot-table-wrap">
+      <table class="loot-table">
+        <thead>
+          <tr>
+            <th>Предмет</th>
+            <th class="num">Количество</th>
+            <th class="num">Стоимость (div)</th>
+          </tr>
+        </thead>
+        <tbody id="lootTbody">
+          <tr><td colspan="3" class="empty-state">Ожидание добычи в текущей сессии…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span id="footerLeft">AutoExile • ExileCore 3.30 • Подключение: localhost:9876</span>
+  <span id="footerRight">Ожидание статуса…</span>
+</footer>
+
+<!-- Settings Drawer -->
+<div id="drawerBackdrop" class="drawer-backdrop"></div>
+<aside id="settingsDrawer" class="drawer" aria-label="Настройки ассистента">
+  <div class="drawer-head">
+    <div class="drawer-title">Настройки AutoExile</div>
+    <button id="btnCloseDrawer" class="btn" type="button">Закрыть</button>
+  </div>
+  <div class="drawer-tabs">
+    <button class="dtab active" data-tab="settings" type="button">Параметры</button>
+    <button class="dtab" data-tab="events" type="button">Журнал событий</button>
+  </div>
+  <div class="drawer-body">
+    <div id="tabSettings">
+      <div class="profile-bar" style="margin-bottom:10px">
+        <label for="profileSelect">Профиль:</label>
+        <select id="profileSelect" style="flex:1"></select>
+        <button id="btnNewProfile" class="btn btn-sm" type="button">+ Новый</button>
+      </div>
+      <div class="profile-bar" style="margin-bottom:12px;border-color:var(--violet-border)">
+        <label for="strategySelect" style="color:var(--violet)">Стратегия:</label>
+        <select id="strategySelect" style="flex:1"></select>
+        <button id="btnUpdateStrategy" class="btn btn-sm btn-primary" type="button" title="Перезаписать выбранную стратегию текущими настройками">Сохранить</button>
+        <button id="btnNewStrategy" class="btn btn-sm" type="button" title="Сохранить текущие настройки как новый пресет стратегии">+ Новая</button>
+        <button id="btnDelStrategy" class="btn btn-sm btn-danger" type="button" title="Удалить неактивную стратегию">✕</button>
+      </div>
+      <div id="strategyMetaHint" style="font-size:11.5px;color:var(--text-dim);margin:-6px 2px 10px"></div>
+      <input id="settingsSearch" class="search-input" type="text" placeholder="Поиск параметра (например: harvest, wishes, stash, map)…" style="margin-bottom:12px">
+      <div id="settingsGroups" style="display:flex;flex-direction:column;gap:10px"></div>
+    </div>
+    <div id="tabEvents" style="display:none;flex-direction:column;gap:8px"></div>
+  </div>
+</aside>
+
+<div id="toastWrap" class="toast-wrap"></div>
 
 <script>
-(() => {
-  'use strict';
+const state = {
+  running: false,
+  inGame: false,
+  ws: null,
+  settingsGroups: [],
+  profiles: [],
+  activeProfile: '',
+  strategies: [],
+  strategySummaries: [],
+  activeStrategy: '',
+  drawerTab: 'settings',
+};
 
-  // =========================================================================
-  // Состояние интерфейса
-  // =========================================================================
-  const state = {
-    tab: 'dashboard',
-    modeSubtab: 'farming',
-    stashSubtab: 'stash',
-    mechSubtab: 'ultimatum',
-    histSubtab: 'loot',
-    settingsFlat: {},
-    settingsGroups: [],
-    status: null,
-    terrain: null,
-    terrainAreaHash: 0,
-    mapZoom: 1.0,
-    profiles: { active: '', profiles: [] },
-    ws: null,
-    wsConnected: false,
-    recordingHotkey: null,
+const $ = (id) => document.getElementById(id);
+
+function fmtInt(n) {
+  return Math.round(Number(n) || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+
+function fmtDiv(n, decimals = 1) {
+  const v = Number(n) || 0;
+  if (v >= 1000) return fmtInt(v) + ' div';
+  return v.toFixed(decimals) + ' div';
+}
+
+function fmtMapsWord(n) {
+  const v = Math.abs(Math.round(Number(n) || 0));
+  const m10 = v % 10, m100 = v % 100;
+  if (m10 === 1 && m100 !== 11) return `${fmtInt(v)} карта`;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return `${fmtInt(v)} карты`;
+  return `${fmtInt(v)} карт`;
+}
+
+function fmtHMS(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function fmtMS(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+function toast(msg, isErr = false) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (isErr ? ' err' : '');
+  el.textContent = msg;
+  $('toastWrap').appendChild(el);
+  setTimeout(() => el.remove(), 3000);
+}
+
+async function apiGet(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+async function apiPost(url, body = {}) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+function itemBadge(name) {
+  const n = (name || '').toLowerCase();
+  if (n.includes('divine')) return ['badge-divine', 'D'];
+  if (n.includes('vivid')) return ['badge-vivid', 'V'];
+  if (n.includes('primal')) return ['badge-primal', 'P'];
+  if (n.includes('wild')) return ['badge-wild', 'W'];
+  if (n.includes('stacked deck')) return ['badge-deck', 'S'];
+  if (n.includes('chaos')) return ['badge-chaos', 'C'];
+  if (n.includes('fragment') || n.includes('blossom') || n.includes('thread') || n.includes('invitation')) return ['badge-frag', 'F'];
+  return ['badge-other', '•'];
+}
+
+function setLiveState(online) {
+  const b = $('liveBadge');
+  b.classList.toggle('offline', !online);
+  $('liveText').textContent = online ? 'LIVE' : 'OFFLINE';
+}
+
+function applyRunBadge(running, inGame) {
+  state.running = !!running;
+  state.inGame = !!inGame;
+  const pill = $('statusPill');
+  pill.classList.remove('running', 'paused');
+  if (running) {
+    pill.classList.add('running');
+    $('statusPillText').textContent = 'Работает';
+    $('btnToggleRun').className = 'btn btn-pause';
+    $('btnToggleText').textContent = 'Пауза';
+  } else {
+    pill.classList.add('paused');
+    $('statusPillText').textContent = inGame ? 'Пауза' : 'Остановлен';
+    $('btnToggleRun').className = 'btn btn-primary';
+    $('btnToggleText').textContent = 'Старт';
+  }
+}
+
+function renderSummary(data) {
+  if (!data || !data.session) return;
+  const s = data.session;
+  const p = data.periods || {};
+  const cpd = data.chaosPerDivine || 200;
+
+  applyRunBadge(s.running, s.inGame);
+
+  const sessNum = String(s.number || 1).padStart(2, '0');
+  $('sessionTitle').textContent = `Панель управления • Сессия #${sessNum}`;
+  const areaPart = s.area ? ` • ${s.area}` : '';
+  $('sessionSub').textContent = `Лига 3.30 • ${s.mode || 'Wave Farming'}${areaPart}`;
+
+  // Row 1 KPIs
+  const netDivHr = s.netDivinesPerHour ?? s.divinesPerHour ?? 0;
+  const grossDivHr = s.grossDivinesPerHour ?? s.divinesPerHour ?? 0;
+  const expDiv = s.expenseDivines || 0;
+  const net30m = s.netDivinesLast30m ?? s.divinesLast30m ?? 0;
+  $('kpiDivHr').textContent = fmtDiv(netDivHr, 1);
+  $('kpiDivSub').textContent = `грязн. ${grossDivHr.toFixed(1)}/ч • расход ${expDiv.toFixed(2)} • ${net30m >= 0 ? '+' : ''}${net30m.toFixed(1)} за 30м`;
+
+  $('kpiMapsHr').textContent = (s.mapsPerHour || 0).toFixed(1);
+  $('kpiMapsAvg').textContent = `ср. время ${fmtMS(s.avgMapSeconds || 0)}`;
+
+  const totalSessionMaps = (s.mapsCompleted || 0) + (s.mapsFailed || 0);
+  const successPct = totalSessionMaps > 0 ? Math.round((s.mapsCompleted / totalSessionMaps) * 100) : 100;
+  $('kpiMapsCount').textContent = fmtInt(s.mapsCompleted || 0);
+  $('kpiMapsRate').textContent = s.mapsFailed > 0
+    ? `провалов: ${s.mapsFailed} (${successPct}% успех)`
+    : `без провалов (${successPct}%)`;
+
+  $('kpiUptime').textContent = fmtHMS(s.durationSeconds || 0);
+  $('kpiUptimeSub').textContent = s.running ? 'сессия активна' : 'на паузе';
+
+  $('kpiDeaths').textContent = fmtInt(s.deaths || 0);
+  $('deathIcon').style.opacity = (s.deaths || 0) > 0 ? '1' : '0.35';
+  if ((s.deaths || 0) === 0) {
+    $('kpiDeathsSub').textContent = 'чистая сессия';
+  } else {
+    const rate = totalSessionMaps > 0 ? ((s.deaths / totalSessionMaps) * 100).toFixed(1) : '0.0';
+    $('kpiDeathsSub').textContent = `${rate}% на карту`;
+  }
+
+  // Row 2 Periods
+  const applyPeriod = (prefix, w) => {
+    const d = w || {};
+    const pNet = d.netDivines ?? d.totalDivines ?? 0;
+    const pExp = d.expenseDivines || 0;
+    $(prefix + 'Div').textContent = fmtDiv(pNet, 1);
+    $(prefix + 'Maps').textContent = fmtMapsWord(d.mapsCount || 0);
+    $(prefix + 'Eff').textContent = `Чист.: ${(d.netDivinesPerMap ?? d.divinesPerMap ?? 0).toFixed(2)}/карта (расх. ${pExp.toFixed(1)} div)`;
+    $(prefix + 'Pace').textContent = `${(d.mapsPerHour || 0).toFixed(1)} карт / час`;
   };
-
-  // =========================================================================
-  // Словари перевода (100% русский + понятные пояснения)
-  // =========================================================================
-  const RU_MODES = {
-    Idle: 'Ожидание (стоп)',
-    'Wave Farming': 'Фарм выбранной карты (Wave Farming)',
-    'Atlas Progression': 'Авто-закрытие Атласа (босс-раш)',
-    Simulacrum: 'Симулякрум (15 волн)',
-    Blight: 'Скверна / Блайт (башни)',
-    Heist: 'Кража / Хейст',
-    Labyrinth: 'Лабиринт',
-    Follower: 'Фолловер (следование)',
-    Boss: 'Фарм боссов',
-  };
-
-  const FARM_STRATEGY_LABELS = {
-    'Alch & Go': 'Обычная зачистка карты + босс (Alch & Go)',
-    'Stacked Deck': 'Фарм колод — Ритуалы + Миражи, 80% карты (Stacked Deck)',
-  };
-
-  const FARM_STRATEGY_DEFAULTS = {
-    'Stacked Deck': { scarabs: [], witness: 'None', atlasTree: 0 },
-  };
-
-  const FARM_STRATEGY_PREFIX = {
-    'Stacked Deck': 'farming.stackedDeck.',
-    'Atlas Progression': 'atlasProgression.',
-  };
-
-  const RU_GROUPS = {
-    '': 'Основные настройки',
-    general: 'Основные настройки',
-    build: 'Билд и умения',
-    loot: 'Фильтр лута',
-    farming: 'Фарм карт (Wave Farming)',
-    'farming.stackedDeck': 'Стратегия: Фарм колод (Stacked Deck)',
-    atlasProgression: 'Прогрессия Атласа (босс-раш)',
-    boss: 'Фарм боссов',
-    simulacrum: 'Симулякрум',
-    blight: 'Скверна / Блайт и башни',
-    heist: 'Кража / Хейст',
-    labyrinth: 'Лабиринт',
-    follower: 'Фолловер (следование)',
-    run: 'Управление забегом',
-    stash: 'Тайник и вкладки',
-    mapRolling: 'Ролл и крафт карт',
-    mapDevice: 'Устройство картходца и Нити 3.30',
-    faustus: 'Фаустус (обмен валюты)',
-    mechanics: 'Механики лиг',
-    'mechanics.ultimatum': 'Ультиматум',
-    'mechanics.eldritchAltar': 'Элдрич-алтари',
-    'mechanics.harvest': 'Харвест (Жатва)',
-    'mechanics.wishes': 'Желания (Wishes)',
-    'mechanics.essence': 'Эссенции',
-    'mechanics.ritual': 'Ритуал',
-    'mechanics.augury': 'Авгурия (Augury)',
-    'mechanics.interactables': 'Сундуки, святилища и объекты',
-    threat: 'Уклонение от угроз',
-    notifications: 'Уведомления (Discord)',
-  };
-
-  // Редкие/технические ключи сворачиваются в блок «Дополнительно»
-  const ADVANCED_KEYS = new Set([
-    'testMapExplore', 'dumpGameState', 'dumpRecording', 'scanTileSignatures',
-    'recordGameplay', 'debugPerfOverlay', 'debugIncubatorOverlay',
-    'extraLatencyMs', 'areaSettleSeconds', 'maxClickAttempts',
-  ]);
-
-  const RU_LABELS = {
-    // Общие
-    running: ['Бот запущен', 'Включает или ставит на паузу автоматическую работу бота.'],
-    toggleRunning: ['Клавиша Старт / Пауза', 'Мгновенно запускает или останавливает бота прямо в игре (также всегда работают Pause и F10).'],
-    activeMode: ['Активный режим', 'Какой режим запускать при старте бота.'],
-    backgroundMode: ['Фоновый режим (без захвата мыши)', 'Отправляет клики напрямую в окно игры, не мешая пользоваться мышью в других программах.'],
-    yieldMouseToUser: ['Уступать мышь пользователю', 'Если вы подвинули мышь рукой, бот сразу делает паузу и не «перетягивает» курсор.'],
-    userMouseYieldSeconds: ['Пауза после движения мыши (сек)', 'Сколько секунд бот ждёт после того, как вы перестали двигать мышь.'],
-    actionCooldownMs: ['Пауза между кликами (мс)', 'Минимальный интервал между действиями, чтобы сервер игры не выкидывал за спам.'],
-    extraLatencyMs: ['Доп. запас под пинг (мс)', 'Добавочное время к ожиданиям ответа сервера. 0 = автоопределение по пингу игры.'],
-    areaSettleSeconds: ['Пауза после входа на локацию (сек)', 'Сколько секунд ждать прогрузки объектов после перехода через портал.'],
-    interactRadius: ['Дистанция клика по объектам', 'На каком расстоянии (в клетках) бот начинает кликать по луту, сундукам и алтарям.'],
-    maxClickAttempts: ['Макс. попыток клика', 'Сколько раз бот попробует кликнуть по объекту перед тем, как пропустить его.'],
-    autoLevelGems: ['Авто-прокачка камней', 'Автоматически нажимает «+» у готовых к повышению уровня камней умений.'],
-    autoApplyIncubators: ['Авто-применение инкубаторов', 'Автоматически вешает инкубаторы из тайника на свободную экипировку.'],
-    webUiEnabled: ['Включить веб-интерфейс', 'Запускать эту панель управления в браузере.'],
-    webUiPort: ['Порт веб-интерфейса', 'Номер порта для адреса в браузере (например, 9876).'],
-    webUiNetworkAccess: ['Доступ по локальной сети', 'Разрешить открытие панели с телефона или второго ПК в домашней сети.'],
-    testMapExplore: ['Клавиша теста исследования', 'Отладочный запуск теста исследования карты.'],
-    dumpGameState: ['Клавиша снимка состояния (F6)', 'Сохранить технический снимок карты и объектов для диагностики.'],
-    dumpRecording: ['Клавиша снимка записи (F7)', 'Сохранить последние 10 секунд работы бота в файл.'],
-    scanTileSignatures: ['Клавиша сканирования тайлов (F8)', 'Техническое сканирование тайлов локации.'],
-    recordGameplay: ['Клавиша записи игры (F9)', 'Включить/выключить запись игрового процесса.'],
-    debugPerfOverlay: ['Оверлей производительности', 'Показывать диагностику скорости тиков поверх игры.'],
-    debugIncubatorOverlay: ['Оверлей отладки инкубаторов', 'Показывать зоны кликов инкубаторов при открытом тайнике.'],
-
-    // Управление забегом
-    'run.maxDeaths': ['Макс. смертей за карту', 'Если персонаж умер столько раз — бот бросит карту и начнёт новую.'],
-    'run.stashItemThreshold': ['Поход в тайник (предметов)', 'При каком количестве предметов в рюкзаке бот выгрузит лут в тайник.'],
-    'run.lootSweepTimeoutSeconds': ['Время сбора лута после боя (сек)', 'Сколько секунд собирать выпавший лут после зачистки пачки/босса.'],
-    'run.portalKey': ['Клавиша свитка портала', 'Кнопка в игре для быстрого открытия портала в убежище.'],
-    'run.maxRuntimeMinutes': ['Лимит активной работы (мин)', 'Авто-остановка бота по истечении времени (паузы не считаются). 0 = без лимита.'],
-
-    // Билд и передвижение
-    'build.blinkRange': ['Дальность рывка / блинка', 'Максимальная дистанция прыжка умением передвижения (в клетках).'],
-    'build.dashMinDistance': ['Мин. дистанция для рывка', 'Бот не тратит рывок на короткие перебежки ближе этого расстояния (0 = выкл).'],
-    'build.pathMergeThreshold': ['Сглаживание маршрута', 'Чем выше значение, тем плавнее бежит персонаж без лишних рывков курсора (0 = выкл).'],
-    'build.blacklistedEnemies': ['Чёрный список врагов', 'Имена монстров через запятую, которых бот будет полностью игнорировать.'],
-    'build.defaultPositioning': ['Стиль позиционирования в бою', 'Как держаться к врагам: Aggressive (вплотную), Melee (ближний бой), Ranged (на дистанции).'],
-    'build.fightRange': ['Предпочтительная дистанция боя', 'На каком расстоянии от врагов держаться в режимах Melee / Ranged.'],
-    'build.combatRange': ['Радиус обнаружения врагов', 'На каком расстоянии монстры переводят бота в режим боя.'],
-    'build.guardHpThreshold': ['Порог HP для защитного скилла', 'При падении здоровья ниже этой доли включается защитное умение (например 0.7 = 70%).'],
-    'build.guardEsThreshold': ['Порог щита (ES) для защиты', 'При падении энергощита ниже этой доли включается защита (если у билда есть ES).'],
-    'build.vaalMinMonsters': ['Мин. врагов для Ваал-умения', 'Сколько монстров должно быть рядом для активации Vaal-скилла.'],
-    'build.summonExpectedCount': ['Ожидаемое число призывов', 'Перепризывать миньонов/тотемы, если активных меньше указанного числа.'],
-
-    // Фласки (включая новые PoE 3.30)
-    'build.flasksEnabled': ['Авто-фласки включены', 'Автоматическое нажатие флаконов жизни и маны в бою.'],
-    'build.lifeFlaskSlot': ['Слот флакона жизни (0 = выкл)', 'Номер слота (1–5), в котором стоит флакон здоровья.'],
-    'build.lifeFlaskHpThreshold': ['Обычный порог HP для флакона жизни', 'Пить флакон жизни, когда здоровье падает ниже этого порога.'],
-    'build.lifeFlaskEmergencyHpThreshold': ['Экстренный порог HP для флакона жизни', 'Если HP упало ниже этого порога — бот жмёт флакон жизни в ускоренном режиме!'],
-    'build.lifeFlaskCooldownMs': ['Обычная пауза между глотками жизни (мс)', 'Как часто нажимать флакон жизни при обычном падении здоровья.'],
-    'build.lifeFlaskEmergencyCooldownMs': ['Экстренная пауза флакона жизни (мс)', 'Ускоренная задержка между нажатиями при критически низком HP.'],
-    'build.lifeFlaskOnGroundDegen': ['Пить флакон на горящей/ядовитой земле', 'Заранее нажимать флакон жизни при стоянии в дегене (<92% HP).'],
-    'build.lifeFlaskOnBleed': ['Пить флакон при кровотечении / CB', 'Мгновенно жать флакон жизни при получении Bleeding или Corrupted Blood (<95% HP).'],
-    'build.manaFlaskSlot': ['Слот флакона маны (0 = выкл)', 'Номер слота (1–5) с флаконом маны.'],
-    'build.manaFlaskManaThreshold': ['Порог маны для флакона', 'Пить флакон маны, когда мана падает ниже этого порога.'],
-    'build.autoUseUtilityFlasks': ['Авто-нажатие полезных флаконов', 'Обычно выключено, если флаконы сами срабатывают от Instilling Orb в игре.'],
-    'build.utilityFlaskIntervalMs': ['Интервал полезных флаконов (мс)', 'Как часто нажимать флаконы баффов в бою (если включена опция выше).'],
-
-    // Лут
-    'loot.minChaosPerSlot': ['Мин. цена за 1 клетку (хаосы)', 'Игнорировать предметы дешевле этой стоимости за слот инвентаря.'],
-    'loot.skipLowValueUniques': ['Пропускать дешёвые уники', 'Не подбирать дешёвые уники, ориентируясь на цены poe.ninja.'],
-    'loot.minUniqueChaosValue': ['Мин. цена уника (хаосы)', 'Подбирать уникальные предметы только дороже указанной цены.'],
-    'loot.ignoreQuestItems': ['Игнорировать квестовые предметы', 'Не подбирать зелёные квестовые предметы.'],
-    'loot.filterClusterJewels': ['Фильтр кластерных самоцветов', 'Проверять стоимость кластеров по базе перед подбором.'],
-    'loot.minClusterJewelChaosValue': ['Мин. цена кластера (хаосы)', 'Минимальная стоимость кластерного самоцвета для подбора.'],
-    'loot.filterSkillGems': ['Фильтр камней умений', 'Подбирать камни только выше минимальной цены.'],
-    'loot.minGemChaosValue': ['Мин. цена камня (хаосы)', 'Минимальная стоимость камня умения.'],
-    'loot.alwaysLoot20QualityGems': ['Всегда брать камни 20% качества', 'Подбирать любые камни с качеством 20%.'],
-
-    // Фарм, Тайник, Ролл карт, Map Device (Нити 3.30)
-    'farming.farmStrategy': ['Стиль зачистки (Стратегия)', 'Выбор логики прохождения карты (обычная зачистка или фарм колод).'],
-    'farming.mapName': ['Карта для фарма', 'Название карты (оставьте пустым, чтобы фармить любую подходящую из вкладки).'],
-    'farming.witnessType': ['Влияние Атласа (Witness)', 'Какое влияние включать в устройстве картходца (Экзарх, Пожиратель, Мейвен).'],
-    'farming.atlasTreePreset': ['Пресет дерева Атласа', 'Номер дерева Атласа (1–3) или 0, чтобы не переключать.'],
-    'stash.dumpTabName': ['Основная вкладка выгрузки (Dump)', 'Куда бот складывает весь собранный лут после карты.'],
-    'stash.backupDumpTabNames': ['Запасные вкладки выгрузки', 'Названия вкладок через запятую, если основная вкладка переполнена.'],
-    'stash.fragmentTabName': ['Вкладка карт / фрагментов', 'Откуда бот берёт карты и расходники для запуска.'],
-    'stash.currencyTabName': ['Вкладка валюты', 'Откуда бот берёт сферы для крафта карт (Алхимия, Хаос, Ваал, Мудрость).'],
-    'mapRolling.minMapTier': ['Минимальный тир карты', 'Карты ниже этого тира бот брать не будет (0 = любой тир).'],
-    'mapRolling.dangerousMapMods': ['Опасные моды карт', 'Подстроки модов через запятую, которые бот будет переролливать (например: reflect, cannot regenerate).'],
-    'mapRolling.minMapQuantity': ['Мин. количество предметов (IIQ %)', 'Переролливать карту, если бонус IIQ ниже указанного процента.'],
-    'mapRolling.useChisels': ['Использовать резцы (Chisels)', 'Поднимать качество карты до 20% перед крафтом.'],
-    'mapDevice.threadName': ['Нити для карты (Threads 3.30)', 'Тип нитей для круглого слота в PoE 3.30 (например: Legion Thread). Пусто = не трогать.'],
-    'mapDevice.threadCount': ['Кол-во нитей на забег (Threads 3.30)', 'Сколько нитей поддерживать на карте (1–8). 0 = не менять нити.'],
-    'mapDevice.slot1': ['Доп. слот 1 Map Device', 'Фрагмент / предмет для 1-го слота устройства картходца.'],
-    'mapDevice.slot2': ['Доп. слот 2 Map Device', 'Фрагмент / предмет для 2-го слота устройства картходца.'],
-    'mapDevice.slot3': ['Доп. слот 3 Map Device', 'Фрагмент / предмет для 3-го слота устройства картходца.'],
-    'mapDevice.slot4': ['Доп. слот 4 Map Device', 'Фрагмент / предмет для 4-го слота устройства картходца.'],
-    'mapDevice.slot5': ['Доп. слот 5 Map Device', 'Фрагмент / предмет для 5-го слота устройства картходца.'],
-
-    // Харвест / Хейст / Угрозы / Уведомления
-    'mechanics.harvest.modThreading': ['Цель крафта: of Threading', 'Только для редких: тир 3 существа дают дополнительные Нити (Threads).'],
-    'heist.companionInteractKey': ['Клавиша взаимодействия с напарником', 'Кнопка открытия дверей/сундуков напарником в Краже (по умолчанию V).'],
-    'threat.enabled': ['Уклонение от угроз включено', 'Автоматически отпрыгивать от опасных ударов и телеграфов боссов.'],
-    'threat.threatRadius': ['Радиус контроля угроз', 'Дистанция отслеживания опасных атак вокруг персонажа.'],
-    'notifications.discordWebhookUrl': ['Discord Webhook URL', 'Ссылка на вебхук канала Discord для уведомлений о дорогом дропе и остановках.'],
-  };
-
-  const RU_WORDS = [
-    ['Enabled', 'Включено'], ['Enable', 'Включить'], ['Threshold', 'Порог'], ['Timeout', 'Таймаут'],
-    ['Seconds', '(сек)'], ['Minutes', '(мин)'], ['Cooldown', 'Перезарядка'], ['Delay', 'Задержка'],
-    ['Radius', 'Радиус'], ['Range', 'Дистанция'], ['Distance', 'Дистанция'], ['Priority', 'Приоритет'],
-    ['Attempts', 'Попыток'], ['Count', 'Количество'], ['Interval', 'Интервал'], ['Min ', 'Мин. '],
-    ['Max ', 'Макс. '], ['Key', 'Клавиша'], ['Role', 'Роль'], ['Slot', 'Слот'], ['Tab Name', 'Вкладка'],
-    ['Tab', 'Вкладка'], ['Whitelist', 'Белый список'], ['Blacklist', 'Чёрный список'],
-    ['Boss', 'Босс'], ['Map', 'Карта'], ['Stash', 'Тайник'], ['Loot', 'Лут'], ['Portal', 'Портал'],
-    ['Flask', 'Флакон'], ['Skill', 'Умение'], ['Target', 'Цель'], ['Filter', 'Фильтр'],
-    ['Chaos Value', 'Цена (хаосы)'], ['Quality', 'Качество'], ['Tier', 'Тир'], ['Thread', 'Нить'],
-    ['Scarab', 'Скарабей'], ['Currency', 'Валюта'], ['Monster', 'Монстр'], ['Enemy', 'Враг'],
-    ['Blue Altars', 'Синие алтари (Пожиратель)'], ['Red Altars', 'Красные алтари (Экзарх)'],
-    ['Min Score Threshold', 'Мин. рейтинг выбора алтаря'], ['Coverage', 'Покрытие карты'],
-  ];
-
-  function translateGroup(path, fallbackName) {
-    if (RU_GROUPS[path]) return RU_GROUPS[path];
-    const parts = (path || '').split('.');
-    if (parts.length === 2 && parts[0] === 'build' && /^skill\d+$/i.test(parts[1])) {
-      return `Слот умения ${parts[1].replace(/\D/g, '')}`;
-    }
-    if (parts.length === 2 && parts[0] === 'blight') {
-      const towers = {
-        chilling: 'Башня холода (Chilling)', fireball: 'Огненная башня (Fireball)',
-        empowering: 'Башня усиления (Empowering)', seismic: 'Сейсмическая башня (Seismic)',
-        minion: 'Башня миньонов (Minion)', shockNova: 'Шок-башня (Shock Nova)',
-      };
-      if (towers[parts[1]]) return towers[parts[1]];
-    }
-    if (parts.length >= 2 && RU_GROUPS[parts.slice(0, 2).join('.')]) return RU_GROUPS[parts.slice(0, 2).join('.')];
-    return fallbackName || path || 'Основные настройки';
-  }
-
-  function translateSetting(entry) {
-    const exact = RU_LABELS[entry.key];
-    if (exact) return { label: exact[0], desc: exact[1] };
-
-    const skillMatch = entry.key.match(/^build\.skill(\d+)\.(.+)$/);
-    if (skillMatch) {
-      const fieldMap = {
-        key: ['Клавиша умения', 'Кнопка клавиатуры, на которую привязано умение в игре.'],
-        role: ['Роль умения', 'Enemy = атака врагов, Corpse = по трупам, Self = бафф на себя, PrimaryMovement = бег, MovementSkill = рывок.'],
-        priority: ['Приоритет (0–10)', 'Чем выше число, тем раньше бот применит это умение.'],
-        canCrossTerrain: ['Прыжок через препятствия', 'Только для рывка: может ли умение перепрыгивать стены и пропасти.'],
-        minCastIntervalMs: ['Мин. пауза применения (мс)', 'Минимальный интервал между повторными нажатиями умения.'],
-        targetFilter: ['Фильтр целей', 'По кому применять: любые враги, редкие/уники или только боссы.'],
-        isChanneling: ['Удержание клавиши (Channeling)', 'Зажимать клавишу вместо разовых кликов (например, Вихрь / стрельба с удержанием).'],
-        isInstant: ['Мгновенное умение', 'Не прерывает бег персонажа при нажатии.'],
-        buffName: ['Имя баффа', 'Нажимать умение, когда на персонаже пропадает указанный бафф.'],
-      };
-      if (fieldMap[skillMatch[2]]) return { label: fieldMap[skillMatch[2]][0], desc: fieldMap[skillMatch[2]][1] };
-    }
-
-    let label = entry.label || entry.key.split('.').pop();
-    for (const [en, ru] of RU_WORDS) {
-      if (label.includes(en)) label = label.replaceAll(en, ru);
-    }
-    return { label, desc: entry.description || '' };
-  }
-
-  // =========================================================================
-  // Человеческое отображение единиц рядом с числами (45%, 0.85 сек, 5 ч)
-  // =========================================================================
-  function formatHumanUnit(entry, val) {
-    const n = Number(val);
-    if (!Number.isFinite(n)) return '';
-    const k = (entry.key || '').toLowerCase();
-    const min = Number(entry.min);
-    const max = Number(entry.max);
-
-    // Доля 0..1 -> проценты
-    if (entry.type === 'range_float' && max <= 1.01 && min >= 0 && /(threshold|coverage|ratio|hp|es|mana|progress)/i.test(k)) {
-      return `${Math.round(n * 100)}%`;
-    }
-    // Миллисекунды -> секунды
-    if (/(ms|cooldownms|intervalms|delayms)$/i.test(k) || /\(ms\)/i.test(entry.label || '')) {
-      return `${(n / 1000).toFixed(n < 1000 ? 2 : 1)} сек`;
-    }
-    // Минуты -> часы и минуты
-    if (/minutes$/i.test(k)) {
-      if (n <= 0) return 'без лимита';
-      const h = Math.floor(n / 60), m = Math.round(n % 60);
-      return h > 0 ? `${h} ч ${String(m).padStart(2, '0')} мин` : `${m} мин`;
-    }
-    // Секунды
-    if (/seconds$/i.test(k)) {
-      return `${n} сек`;
-    }
-    // Проценты 0..100 (например AlertThreshold, Quantity)
-    if (/(percent|quantity|alertthreshold)/i.test(k)) {
-      return `${n}%`;
-    }
-    return '';
-  }
-
-  // =========================================================================
-  // Сеть — ВСЕ POST идут через apiPost с Content-Type: application/json
-  // =========================================================================
-  async function apiGet(url) {
-    const resp = await fetch(url, { method: 'GET' });
-    const text = await resp.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-    if (!resp.ok) {
-      const msg = (data && data.error) ? data.error : `Ошибка сервера (${resp.status})`;
-      throw Object.assign(new Error(msg), { status: resp.status, data });
-    }
-    return data;
-  }
-
-  async function apiPost(url, payload = {}) {
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload ?? {}),
-    });
-    const text = await resp.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-    if (!resp.ok) {
-      const msg = (data && data.error) ? data.error : `Ошибка сервера (${resp.status})`;
-      throw Object.assign(new Error(msg), { status: resp.status, data });
-    }
-    return data;
-  }
-
-  function toast(msg, type = 'ok', ms = 3200) {
-    const box = document.getElementById('toasts');
-    const el = document.createElement('div');
-    el.className = `toast ${type}`;
-    el.textContent = msg;
-    box.appendChild(el);
-    setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 220); }, ms);
-  }
-
-  // =========================================================================
-  // Горячие клавиши -> System.Windows.Forms.Keys
-  // =========================================================================
-  const COMMON_KEYS = [
-    'None', 'Insert', 'Pause', 'Home', 'End', 'PageUp', 'PageDown', 'Delete', 'Space', 'Tab',
-    'Q','W','E','R','T','Y','A','S','D','F','G','Z','X','C','V','B',
-    'D1','D2','D3','D4','D5','D6','D7','D8','D9','D0',
-    'F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12',
-    'LButton','RButton','MButton','XButton1','XButton2',
-    'Oemtilde','OemMinus','Oemplus'
-  ];
-
-  function keyboardEventToWinFormsKey(e) {
-    const code = e.code || '';
-    if (/^Key([A-Z])$/.test(code)) return code.slice(3);
-    if (/^Digit([0-9])$/.test(code)) return 'D' + code.slice(5);
-    if (/^F([1-9]|1[0-2])$/.test(code)) return code;
-    if (/^Numpad([0-9])$/.test(code)) return 'NumPad' + code.slice(6);
-    const map = {
-      Space: 'Space', Tab: 'Tab', Enter: 'Return', Backspace: 'Back',
-      Insert: 'Insert', Delete: 'Delete', Home: 'Home', End: 'End',
-      PageUp: 'PageUp', PageDown: 'PageDown', Pause: 'Pause',
-      ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
-      Backquote: 'Oemtilde', Minus: 'OemMinus', Equal: 'Oemplus',
-      BracketLeft: 'OemOpenBrackets', BracketRight: 'Oem6',
-      Semicolon: 'Oem1', Quote: 'Oem7', Comma: 'Oemcomma', Period: 'OemPeriod', Slash: 'OemQuestion',
-      Backslash: 'Oem5', ShiftLeft: 'LShiftKey', ShiftRight: 'RShiftKey',
-      ControlLeft: 'LControlKey', ControlRight: 'RControlKey', AltLeft: 'LMenu', AltRight: 'RMenu',
-    };
-    return map[code] || null;
-  }
-
-  function stopHotkeyRecording() {
-    if (!state.recordingHotkey) return;
-    const { cleanup, btn, prevVal } = state.recordingHotkey;
-    cleanup();
-    btn.classList.remove('recording');
-    btn.textContent = prevVal || 'None';
-    state.recordingHotkey = null;
-  }
-
-  // =========================================================================
-  // Сохранение настройки с откатом
-  // =========================================================================
-  async function saveSetting(key, value, onRollback, silent = false) {
-    try {
-      await apiPost('/api/settings', { key, value });
-      if (state.settingsFlat[key]) state.settingsFlat[key].value = value;
-      updateGroupsCache(state.settingsGroups, key, value);
-      if (!silent) toast('Сохранено', 'ok', 1600);
-      return true;
-    } catch (err) {
-      toast(`Ошибка сохранения: ${err.message}`, 'err', 4200);
-      if (onRollback) onRollback();
-      return false;
-    }
-  }
-
-  function updateGroupsCache(groups, key, value) {
-    for (const g of groups) {
-      for (const s of (g.settings || [])) {
-        if (s.key === key) { s.value = value; return true; }
-      }
-      if (g.subgroups && updateGroupsCache(g.subgroups, key, value)) return true;
-    }
-    return false;
-  }
-
-  // =========================================================================
-  // Универсальный элемент настройки (чистый русский + единицы + подсказка)
-  // =========================================================================
-  function createSettingRow(entry) {
-    const tr = translateSetting(entry);
-    const row = document.createElement('div');
-    row.className = 'setting-row';
-    row.dataset.key = entry.key;
-
-    const info = document.createElement('div');
-    info.className = 'setting-info';
-    info.title = `Ключ настройки: ${entry.key}`;
-
-    const title = document.createElement('div');
-    title.className = 'setting-name';
-    title.textContent = tr.label;
-    info.appendChild(title);
-
-    if (tr.desc) {
-      const desc = document.createElement('div');
-      desc.className = 'setting-desc';
-      desc.textContent = tr.desc;
-      info.appendChild(desc);
-    }
-
-    const ctrl = document.createElement('div');
-    ctrl.className = 'setting-ctrl';
-
-    if (entry.type === 'toggle') {
-      const lbl = document.createElement('label');
-      lbl.className = 'switch';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = !!entry.value;
-      const sl = document.createElement('span');
-      sl.className = 'slider';
-      lbl.append(cb, sl);
-      cb.addEventListener('change', async () => {
-        const prev = !cb.checked;
-        const ok = await saveSetting(entry.key, cb.checked, () => {
-          cb.checked = prev;
-          flashRowError(row);
-        });
-        if (ok && entry.key === 'running') refreshStatusOnce();
-      });
-      ctrl.appendChild(lbl);
-    } else if (entry.type === 'range_int' || entry.type === 'range_float') {
-      const isFloat = entry.type === 'range_float';
-      const min = (entry.min !== null && entry.min !== undefined) ? Number(entry.min) : null;
-      const max = (entry.max !== null && entry.max !== undefined) ? Number(entry.max) : null;
-      let lastSaved = Number(entry.value ?? 0);
-      if (!Number.isFinite(lastSaved)) lastSaved = min ?? 0;
-
-      const unitPill = document.createElement('span');
-      unitPill.className = 'unit-pill';
-      const updateUnit = (v) => {
-        const u = formatHumanUnit(entry, v);
-        unitPill.textContent = u;
-        unitPill.classList.toggle('hidden', !u);
-      };
-      updateUnit(lastSaved);
-
-      const numInput = document.createElement('input');
-      numInput.type = 'text';
-      numInput.inputMode = 'decimal';
-      numInput.className = 'input input-num';
-      numInput.value = isFloat ? formatFloat(lastSaved) : String(Math.round(lastSaved));
-
-      let slider = null;
-      if (min !== null && max !== null && Number.isFinite(min) && Number.isFinite(max) && max > min) {
-        slider = document.createElement('input');
-        slider.type = 'range';
-        slider.className = 'range-slider';
-        slider.min = String(min);
-        slider.max = String(max);
-        slider.step = isFloat ? ((max - min) <= 2 ? '0.05' : '0.5') : '1';
-        slider.value = String(lastSaved);
-        slider.addEventListener('input', () => {
-          const sv = Number(slider.value);
-          numInput.value = isFloat ? formatFloat(sv) : String(Math.round(sv));
-          numInput.classList.remove('invalid');
-          updateUnit(sv);
-        });
-        slider.addEventListener('change', () => commitNumber(slider.value));
-        ctrl.appendChild(slider);
-      }
-
-      async function commitNumber(rawStr) {
-        const cleaned = String(rawStr ?? '').trim().replace(',', '.');
-        if (cleaned === '' || !/^-?\d+(\.\d+)?$/.test(cleaned)) {
-          numInput.classList.add('invalid');
-          toast(`Введите корректное число${min !== null && max !== null ? ` (от ${min} до ${max})` : ''}`, 'err');
-          numInput.value = isFloat ? formatFloat(lastSaved) : String(Math.round(lastSaved));
-          if (slider) slider.value = String(lastSaved);
-          updateUnit(lastSaved);
-          flashRowError(row);
-          return;
-        }
-        let val = Number(cleaned);
-        if (!Number.isFinite(val)) {
-          numInput.classList.add('invalid');
-          numInput.value = String(lastSaved);
-          flashRowError(row);
-          return;
-        }
-        if (!isFloat) val = Math.round(val);
-        if (min !== null && val < min) { val = min; toast(`Ограничено минимумом (${min})`, 'info', 2000); }
-        if (max !== null && val > max) { val = max; toast(`Ограничено максимумом (${max})`, 'info', 2000); }
-        numInput.classList.remove('invalid');
-        numInput.value = isFloat ? formatFloat(val) : String(val);
-        if (slider) slider.value = String(val);
-        updateUnit(val);
-        if (val === lastSaved) return;
-
-        const prev = lastSaved;
-        const ok = await saveSetting(entry.key, val, () => {
-          lastSaved = prev;
-          numInput.value = isFloat ? formatFloat(prev) : String(prev);
-          if (slider) slider.value = String(prev);
-          updateUnit(prev);
-          numInput.classList.add('invalid');
-          flashRowError(row);
-        });
-        if (ok) lastSaved = val;
-      }
-
-      numInput.addEventListener('change', () => commitNumber(numInput.value));
-      numInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); numInput.blur(); } });
-
-      ctrl.append(numInput, unitPill);
-      if (min !== null && max !== null) {
-        const hint = document.createElement('span');
-        hint.className = 'range-hint';
-        hint.textContent = `${min}..${max}`;
-        ctrl.appendChild(hint);
-      }
-    } else if (entry.type === 'list') {
-      const sel = document.createElement('select');
-      sel.className = 'select';
-      let lastSaved = entry.value ?? '';
-      let opts = Array.isArray(entry.options) ? [...entry.options] : [];
-      if (entry.key === 'farming.farmStrategy' && opts.length === 0) {
-        opts = ['Alch & Go', 'Stacked Deck'];
-      }
-      if (lastSaved !== '' && !opts.includes(lastSaved)) {
-        const curOpt = document.createElement('option');
-        curOpt.value = lastSaved;
-        curOpt.textContent = `${FARM_STRATEGY_LABELS[lastSaved] || RU_MODES[lastSaved] || lastSaved} (текущее)`;
-        sel.appendChild(curOpt);
-      }
-      if (opts.length === 0 && lastSaved === '') {
-        const emptyOpt = document.createElement('option');
-        emptyOpt.value = '';
-        emptyOpt.textContent = '— список подгрузится из игры —';
-        sel.appendChild(emptyOpt);
-      }
-      for (const optVal of opts) {
-        const o = document.createElement('option');
-        o.value = optVal;
-        o.textContent = FARM_STRATEGY_LABELS[optVal] || RU_MODES[optVal] || optVal;
-        sel.appendChild(o);
-      }
-      sel.value = lastSaved;
-      sel.addEventListener('change', async () => {
-        const nextVal = sel.value;
-        const prev = lastSaved;
-        const ok = await saveSetting(entry.key, nextVal, () => {
-          sel.value = prev;
-          flashRowError(row);
-        });
-        if (ok) { lastSaved = nextVal; syncFarmQuickCard(); }
-      });
-      ctrl.appendChild(sel);
-    } else if (entry.type === 'hotkey') {
-      const wrap = document.createElement('div');
-      wrap.className = 'hotkey-wrap';
-      let lastSaved = String(entry.value || 'None');
-
-      const recBtn = document.createElement('button');
-      recBtn.type = 'button';
-      recBtn.className = 'hotkey-btn';
-      recBtn.title = 'Нажмите сюда, затем нажмите нужную клавишу на клавиатуре (Esc — отмена)';
-      recBtn.textContent = lastSaved === 'None' ? 'Назначить...' : lastSaved;
-
-      const manualSel = document.createElement('select');
-      manualSel.className = 'select';
-      manualSel.title = 'Или выберите клавишу вручную из списка';
-      const keySet = new Set(COMMON_KEYS);
-      if (lastSaved && !keySet.has(lastSaved)) keySet.add(lastSaved);
-      for (const k of keySet) {
-        const o = document.createElement('option');
-        o.value = k;
-        o.textContent = k === 'None' ? 'Не назначена' : k;
-        manualSel.appendChild(o);
-      }
-      manualSel.value = lastSaved;
-
-      const clearBtn = document.createElement('button');
-      clearBtn.type = 'button';
-      clearBtn.className = 'btn btn-sm';
-      clearBtn.textContent = 'Сброс';
-
-      async function applyKey(newKey) {
-        if (!newKey) return;
-        const prev = lastSaved;
-        recBtn.textContent = newKey === 'None' ? 'Назначить...' : newKey;
-        if (![...manualSel.options].some(o => o.value === newKey)) {
-          const o = document.createElement('option');
-          o.value = newKey; o.textContent = newKey;
-          manualSel.appendChild(o);
-        }
-        manualSel.value = newKey;
-        const ok = await saveSetting(entry.key, newKey, () => {
-          lastSaved = prev;
-          recBtn.textContent = prev === 'None' ? 'Назначить...' : prev;
-          manualSel.value = prev;
-          flashRowError(row);
-        });
-        if (ok) lastSaved = newKey;
-      }
-
-      recBtn.addEventListener('click', () => {
-        if (state.recordingHotkey && state.recordingHotkey.btn === recBtn) {
-          stopHotkeyRecording();
-          return;
-        }
-        stopHotkeyRecording();
-        recBtn.classList.add('recording');
-        recBtn.textContent = 'Нажмите клавишу...';
-        const handler = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          if (e.code === 'Escape') {
-            stopHotkeyRecording();
-            toast('Запись клавиши отменена', 'info', 1600);
-            return;
-          }
-          const mapped = keyboardEventToWinFormsKey(e);
-          if (!mapped) {
-            toast(`Клавиша ${e.code} не поддерживается — выберите вручную`, 'info', 2600);
-            stopHotkeyRecording();
-            return;
-          }
-          const prev = lastSaved;
-          stopHotkeyRecording();
-          lastSaved = prev;
-          applyKey(mapped);
-        };
-        window.addEventListener('keydown', handler, true);
-        state.recordingHotkey = {
-          key: entry.key,
-          btn: recBtn,
-          prevVal: lastSaved === 'None' ? 'Назначить...' : lastSaved,
-          cleanup: () => window.removeEventListener('keydown', handler, true),
-        };
-      });
-
-      manualSel.addEventListener('change', () => { stopHotkeyRecording(); applyKey(manualSel.value); });
-      clearBtn.addEventListener('click', () => { stopHotkeyRecording(); applyKey('None'); });
-      wrap.append(recBtn, manualSel, clearBtn);
-      ctrl.appendChild(wrap);
-    } else {
-      const inp = document.createElement('input');
-      inp.type = 'text';
-      inp.className = 'input input-text';
-      let lastSaved = String(entry.value ?? '');
-      inp.value = lastSaved;
-
-      const saveBtn = document.createElement('button');
-      saveBtn.type = 'button';
-      saveBtn.className = 'btn btn-sm';
-      saveBtn.textContent = 'Сохранить';
-
-      async function commitText() {
-        const val = inp.value;
-        if (val === lastSaved) return;
-        const prev = lastSaved;
-        const ok = await saveSetting(entry.key, val, () => {
-          inp.value = prev;
-          flashRowError(row);
-        });
-        if (ok) { lastSaved = val; syncFarmQuickCard(); }
-      }
-
-      saveBtn.addEventListener('click', commitText);
-      inp.addEventListener('change', commitText);
-      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commitText(); } });
-      ctrl.append(inp, saveBtn);
-
-      if (/(pos|position|anchor|coord)/i.test(entry.key)) {
-        const capBtn = document.createElement('button');
-        capBtn.type = 'button';
-        capBtn.className = 'btn btn-sm';
-        capBtn.title = 'Записать текущие координаты персонажа из игры';
-        capBtn.textContent = '📍 Позиция';
-        capBtn.addEventListener('click', async () => {
-          try {
-            const res = await apiPost('/api/capture-position', { setting: entry.key });
-            if (res && res.position) {
-              inp.value = res.position;
-              lastSaved = res.position;
-              if (state.settingsFlat[entry.key]) state.settingsFlat[entry.key].value = res.position;
-              toast(`Координаты записаны: ${res.position}`);
-            }
-          } catch (err) { toast(`Ошибка захвата позиции: ${err.message}`, 'err'); }
-        });
-        ctrl.appendChild(capBtn);
-      }
-    }
-
-    row.append(info, ctrl);
-    return row;
-  }
-
-  function flashRowError(row) {
-    row.classList.add('error');
-    setTimeout(() => row.classList.remove('error'), 1800);
-  }
-  function formatFloat(n) { return Number.isFinite(n) ? String(Math.round(n * 1000) / 1000) : '0'; }
-  function escHtml(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
-
-  function renderGroupBox(group, openByDefault = true, filterFn = null, customTitle = null) {
-    const totalCount = countGroupSettings(group, filterFn);
-    if (totalCount === 0) return null;
-
-    const det = document.createElement('details');
-    det.className = 'group-box';
-    if (openByDefault) det.open = true;
-
-    const sum = document.createElement('summary');
-    const titleRu = customTitle || translateGroup(group.path, group.name);
-    sum.title = `Раздел: ${group.path || 'general'}`;
-    sum.innerHTML = `<span>${escHtml(titleRu)}</span><span class="badge">${totalCount}</span>`;
-    det.appendChild(sum);
-
-    const body = document.createElement('div');
-    body.className = 'group-body';
-
-    const list = document.createElement('div');
-    list.className = 'settings-list';
-    for (const s of (group.settings || [])) {
-      if (filterFn && !filterFn(s)) continue;
-      list.appendChild(createSettingRow(s));
-    }
-    if (list.children.length > 0) body.appendChild(list);
-
-    for (const sub of (group.subgroups || [])) {
-      const subBox = renderGroupBox(sub, false, filterFn);
-      if (subBox) { subBox.classList.add('mt-8'); body.appendChild(subBox); }
-    }
-
-    det.appendChild(body);
-    return det;
-  }
-
-  function countGroupSettings(g, filterFn) {
-    let c = 0;
-    for (const s of (g.settings || [])) if (!filterFn || filterFn(s)) c++;
-    for (const sub of (g.subgroups || [])) c += countGroupSettings(sub, filterFn);
-    return c;
-  }
-
-  function findGroupByPath(path, groups = state.settingsGroups) {
-    for (const g of groups) {
-      if ((g.path || '') === path) return g;
-      if (g.subgroups && g.subgroups.length) {
-        const found = findGroupByPath(path, g.subgroups);
-        if (found) return found;
-      }
-    }
-    return null;
-  }
-
-  // =========================================================================
-  // Загрузка настроек и синхронизация карточки фарма на Главной
-  // =========================================================================
-  async function loadSettings() {
-    try {
-      const [flat, groups] = await Promise.all([
-        apiGet('/api/settings'),
-        apiGet('/api/settings/groups').catch(() => null),
-      ]);
-      state.settingsFlat = flat || {};
-      state.settingsGroups = Array.isArray(groups) && groups.length > 0
-        ? groups
-        : buildGroupsFromFlat(state.settingsFlat);
-      syncFarmQuickCard();
-      renderCurrentTab();
-    } catch (err) {
-      toast(`Ошибка загрузки настроек: ${err.message}`, 'err');
-    }
-  }
-
-  function buildGroupsFromFlat(flat) {
-    const byTop = new Map();
-    for (const entry of Object.values(flat)) {
-      const parts = entry.key.split('.');
-      const gPath = parts.length > 1 ? parts[0] : '';
-      if (!byTop.has(gPath)) byTop.set(gPath, { name: gPath || 'General', path: gPath, settings: [], subgroups: [] });
-      byTop.get(gPath).settings.push(entry);
-    }
-    return [...byTop.values()];
-  }
-
-  function syncFarmQuickCard() {
-    const S = state.settingsFlat;
-
-    // 1. Стратегия (НИКОГДА не пустой!)
-    const stratSel = document.getElementById('farmStrategySelect');
-    const stratEntry = S['farming.farmStrategy'];
-    const stratOpts = (stratEntry && Array.isArray(stratEntry.options) && stratEntry.options.length > 0)
-      ? [...stratEntry.options]
-      : ['Alch & Go', 'Stacked Deck'];
-    const curStrat = (stratEntry && stratEntry.value) ? stratEntry.value : stratOpts[0];
-    if (curStrat && !stratOpts.includes(curStrat)) stratOpts.unshift(curStrat);
-    stratSel.innerHTML = '';
-    for (const o of stratOpts) {
-      const opt = document.createElement('option');
-      opt.value = o;
-      opt.textContent = FARM_STRATEGY_LABELS[o] || o;
-      stratSel.appendChild(opt);
-    }
-    stratSel.value = curStrat;
-
-    // 2. Карта (всегда с «Любая карта» + сохранённое значение)
-    const mapSel = document.getElementById('farmMapSelect');
-    const mapCustom = document.getElementById('farmMapCustom');
-    const mapEntry = S['farming.mapName'];
-    const curMap = ((mapEntry && mapEntry.value) || '').replace(/^\u2605\s*/, '').trim();
-    const rawMaps = (mapEntry && Array.isArray(mapEntry.options)) ? mapEntry.options : [];
-    const seen = new Set();
-    const cleanMaps = [''];
-    for (const rm of rawMaps) {
-      const c = (rm || '').replace(/^\u2605\s*/, '').trim();
-      if (c && !seen.has(c.toLowerCase())) { seen.add(c.toLowerCase()); cleanMaps.push(c); }
-    }
-    if (curMap && !seen.has(curMap.toLowerCase())) cleanMaps.push(curMap);
-    mapSel.innerHTML = '';
-    for (const m of cleanMaps) {
-      const opt = document.createElement('option');
-      opt.value = m;
-      opt.textContent = m || 'Любая подходящая карта';
-      mapSel.appendChild(opt);
-    }
-    mapSel.value = curMap;
-    if (document.activeElement !== mapCustom) mapCustom.value = curMap;
-
-    // 3. Witness / Atlas Tree / Min Tier
-    if (S['farming.witnessType']) document.getElementById('farmWitness').value = S['farming.witnessType'].value || 'None';
-    if (S['farming.atlasTreePreset']) document.getElementById('farmAtlasTree').value = String(S['farming.atlasTreePreset'].value ?? 0);
-    if (S['mapRolling.minMapTier']) document.getElementById('farmMinTier').value = String(S['mapRolling.minMapTier'].value ?? 0);
-
-    // 4. Нити PoE 3.30
-    const thName = document.getElementById('farmThreadName');
-    if (S['mapDevice.threadName'] && document.activeElement !== thName) thName.value = S['mapDevice.threadName'].value || '';
-    if (S['mapDevice.threadCount']) document.getElementById('farmThreadCount').value = String(S['mapDevice.threadCount'].value ?? 0);
-
-    // 5. Слоты Map Device 1..5
-    for (let i = 1; i <= 5; i++) {
-      const el = document.getElementById('farmScarab' + i);
-      const entry = S['mapDevice.slot' + i];
-      if (el && entry && document.activeElement !== el) el.value = entry.value || '';
-    }
-
-    // 6. Тонкая настройка стратегии
-    renderFarmTuning(curStrat);
-  }
-
-  function renderFarmTuning(strategyName) {
-    const box = document.getElementById('farmTuningContainer');
-    if (!box) return;
-    box.innerHTML = '';
-    const shownAbove = new Set([
-      'farming.farmStrategy', 'farming.mapName', 'farming.witnessType', 'farming.atlasTreePreset',
-      'mapRolling.minMapTier', 'mapDevice.threadName', 'mapDevice.threadCount',
-      'mapDevice.slot1', 'mapDevice.slot2', 'mapDevice.slot3', 'mapDevice.slot4', 'mapDevice.slot5',
-    ]);
-    const stratPrefix = FARM_STRATEGY_PREFIX[strategyName];
-    for (const entry of Object.values(state.settingsFlat)) {
-      if (shownAbove.has(entry.key)) continue;
-      if ((entry.key.startsWith('farming.') && !entry.key.includes('.stackedDeck.')) ||
-          (stratPrefix && entry.key.startsWith(stratPrefix))) {
-        box.appendChild(createSettingRow(entry));
-      }
-    }
-    if (box.children.length === 0) {
-      box.innerHTML = '<div class="muted">Дополнительных параметров для этой стратегии нет.</div>';
-    }
-  }
-
-  // =========================================================================
-  // Отрисовка вкладок
-  // =========================================================================
-  function renderCurrentTab() {
-    if (state.tab === 'modes') renderModesTab();
-    else if (state.tab === 'build') renderBuildTab();
-    else if (state.tab === 'loot') renderLootTab();
-    else if (state.tab === 'stash') renderStashTab();
-    else if (state.tab === 'mechanics') renderMechanicsTab();
-    else if (state.tab === 'general') renderGeneralTab();
-    else if (state.tab === 'all') renderAllSettingsTab();
-    else if (state.tab === 'history') loadHistoryTab();
-  }
-
-  // --- 2. Режим фарма ---
-  const MODE_TABS = [
-    { id: 'farming', label: 'Фарм карт' },
-    { id: 'atlasProgression', label: 'Прогрессия Атласа' },
-    { id: 'run', label: 'Управление забегом' },
-    { id: 'boss', label: 'Боссы' },
-    { id: 'simulacrum', label: 'Симулякрум' },
-    { id: 'blight', label: 'Скверна / Блайт' },
-    { id: 'heist', label: 'Кража / Хейст' },
-    { id: 'labyrinth', label: 'Лабиринт' },
-    { id: 'follower', label: 'Фолловер' },
-  ];
-
-  function renderModesTab() {
-    const bar = document.getElementById('modeSubtabs');
-    bar.innerHTML = '';
-    for (const t of MODE_TABS) {
-      const b = document.createElement('button');
-      b.className = `subtab ${state.modeSubtab === t.id ? 'active' : ''}`;
-      b.textContent = t.label;
-      b.onclick = () => { state.modeSubtab = t.id; renderModesTab(); };
-      bar.appendChild(b);
-    }
-    const body = document.getElementById('modeSettingsBody');
-    body.innerHTML = '';
-
-    if (state.modeSubtab === 'labyrinth') {
-      const labCard = document.createElement('div');
-      labCard.className = 'card';
-      labCard.innerHTML = `
-        <div class="card-title">
-          <span>Оценка прибыльности камней Лабиринта (poe.ninja)</span>
-          <button class="btn btn-sm btn-primary" id="btnLoadLabGems">💎 Рассчитать прибыль камней</button>
-        </div>
-        <div id="labGemsOut" class="muted">Нажмите кнопку, чтобы рассчитать среднюю выгоду трансфигурации камней.</div>`;
-      body.appendChild(labCard);
-      labCard.querySelector('#btnLoadLabGems').onclick = loadLabGems;
-    }
-
-    const g = findGroupByPath(state.modeSubtab);
-    if (g) {
-      const box = renderGroupBox(g, true);
-      if (box) body.appendChild(box);
-    } else {
-      body.innerHTML += '<div class="card muted">Настройки для этого раздела не найдены.</div>';
-    }
-  }
-
-  async function loadLabGems() {
-    const out = document.getElementById('labGemsOut');
-    if (!out) return;
-    out.textContent = 'Загрузка данных...';
-    try {
-      const data = await apiGet('/api/lab/gems');
-      const rows = Array.isArray(data) ? data : (data?.topGems || data?.gems || data?.entries || []);
-      if (!rows || rows.length === 0) {
-        out.innerHTML = '<div class="muted">Нет данных о камнях (возможно, цены poe.ninja ещё загружаются).</div>';
-        return;
-      }
-      out.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Камень</th><th>Цвет</th><th>Сред. прибыль (c)</th><th>Цена базы (c)</th></tr></thead><tbody>${
-        rows.slice(0, 40).map(r => `<tr><td><b>${escHtml(r.name || r.baseName || r.gemName || '—')}</b></td><td>${escHtml(r.color || '—')}</td><td style="color:var(--accent)">${Number(r.expectedProfit ?? r.profit ?? r.ev ?? 0).toFixed(1)}</td><td>${Number(r.baseCost ?? r.cost ?? 0).toFixed(1)}</td></tr>`).join('')
-      }</tbody></table></div>`;
-    } catch (err) {
-      out.innerHTML = `<span style="color:var(--red)">Ошибка: ${escHtml(err.message)}</span>`;
-    }
-  }
-
-  // --- 3. Билд, умения и фласки ---
-  function renderBuildTab() {
-    const buildGroup = findGroupByPath('build');
-    const flasksBox = document.getElementById('buildFlasksCard');
-    const combatBox = document.getElementById('buildCombatCard');
-    const grid = document.getElementById('skillSlotsGrid');
-    flasksBox.innerHTML = '';
-    combatBox.innerHTML = '';
-    grid.innerHTML = '';
-
-    if (buildGroup) {
-      const flaskSettings = (buildGroup.settings || []).filter(s => /flask/i.test(s.key));
-      const combatSettings = (buildGroup.settings || []).filter(s => !/flask/i.test(s.key));
-
-      const fGroup = renderGroupBox({ name: 'Фласки (Жизнь, Экстренное лечение, Мана)', path: 'build.flasks', settings: flaskSettings, subgroups: [] }, true, null, '🧪 Фласки (Жизнь, Экстренный порог, Кровотечение, Мана)');
-      if (fGroup) flasksBox.appendChild(fGroup);
-
-      const cGroup = renderGroupBox({ name: 'Передвижение и бой', path: 'build', settings: combatSettings, subgroups: [] }, true, null, '⚔ Передвижение, дистанция боя и защита');
-      if (cGroup) combatBox.appendChild(cGroup);
-
-      const skillSubs = (buildGroup.subgroups || []).filter(sg => /^build\.skill\d+$/i.test(sg.path));
-      for (const sg of skillSubs) {
-        const card = document.createElement('div');
-        card.className = 'skill-card';
-        const roleEntry = (sg.settings || []).find(s => s.key.endsWith('.role'));
-        const keyEntry = (sg.settings || []).find(s => s.key.endsWith('.key'));
-        card.innerHTML = `<div class="skill-head"><span>${escHtml(translateGroup(sg.path, sg.name))}</span><span class="badge gold">${escHtml(keyEntry?.value || 'None')} • ${escHtml(roleEntry?.value || 'Disabled')}</span></div>`;
-        const list = document.createElement('div');
-        list.className = 'settings-list';
-        for (const s of (sg.settings || [])) list.appendChild(createSettingRow(s));
-        card.appendChild(list);
-        grid.appendChild(card);
-      }
-    }
-    renderDetectedSkills();
-  }
-
-  function renderDetectedSkills() {
-    const list = document.getElementById('detectedSkillsList');
-    const cnt = document.getElementById('detectedSkillsCount');
-    const bar = state.status && state.status.skillBar;
-    if (!Array.isArray(bar) || bar.length === 0) {
-      cnt.textContent = '0 умений';
-      list.innerHTML = '<div class="muted">Зайдите персонажем на карту или в убежище, чтобы панель скиллов считалась из игры.</div>';
-      return;
-    }
-    cnt.textContent = `${bar.length} умений`;
-    list.innerHTML = bar.map(s => {
-      const tags = [];
-      if (s.isChanneling) tags.push('Удержание');
-      if (s.isInstant) tags.push('Мгновенное');
-      if (s.isVaalSkill) tags.push('Ваал');
-      if (s.isTotem) tags.push('Тотем');
-      if (s.isCry) tags.push('Клич');
-      if (s.isAttack) tags.push('Атака');
-      else if (s.isSpell) tags.push('Заклинание');
-      return `<div class="detected-skill-row">
-        <div class="row"><span class="key-cap">${escHtml(s.key || `#${s.slotIndex}`)}</span><b>${escHtml(s.skillName || s.internalName)}</b></div>
-        <span class="badge blue">${escHtml(tags.join(' • ') || 'Умение')}</span>
-      </div>`;
+  applyPeriod('p24', p.day);
+  applyPeriod('p7', p.week);
+  applyPeriod('p30', p.month);
+
+  // Row 3 Loot Table
+  const grossDiv = s.grossDivines ?? s.totalDivines ?? 0;
+  const netDiv = s.netDivines ?? (grossDiv - expDiv);
+  $('sessionTotalPill').textContent = `Лут: ${fmtDiv(grossDiv, 2)} • Расход: ${fmtDiv(expDiv, 2)} • Чист.: ${fmtDiv(netDiv, 2)}`;
+  const tbody = $('lootTbody');
+  const rows = Array.isArray(s.loot) ? s.loot : [];
+  if (rows.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="3" class="empty-state">Ожидание добычи в текущей сессии…</td></tr>';
+  } else {
+    tbody.innerHTML = rows.map(item => {
+      const [cls, sym] = itemBadge(item.name);
+      const safeUrl = (typeof item.iconUrl === 'string' && item.iconUrl.startsWith('https://')) ? esc(item.iconUrl) : '';
+      const iconHtml = safeUrl
+        ? `<span class="item-icon-wrap"><img class="item-icon" src="${safeUrl}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.outerHTML='<span class=\\'item-badge ${cls}\\'>${sym}</span>'"></span>`
+        : `<span class="item-badge ${cls}">${sym}</span>`;
+      return `<tr>
+        <td><div class="item-cell">${iconHtml}<span>${esc(item.name)}</span></div></td>
+        <td class="num qty">${fmtInt(item.quantity)}</td>
+        <td class="num val">${(Number(item.divineValue) || 0).toFixed(2)} div</td>
+      </tr>`;
     }).join('');
   }
 
-  // --- 4. Фильтр лута ---
-  function renderLootTab() {
-    const body = document.getElementById('lootSettingsBody');
-    body.innerHTML = '';
-    const g = findGroupByPath('loot');
-    if (g) { const box = renderGroupBox(g, true); if (box) body.appendChild(box); }
+  // Footer
+  $('footerLeft').textContent = `AutoExile • ExileCore 3.30 • Подключение: ${location.host}`;
+  const stLine = [s.phase, s.status].filter(Boolean).join(' — ');
+  $('footerRight').textContent = `${stLine || 'Готов к работе'} • 1 div = ${Math.round(cpd)}c`;
+}
+
+async function pollSummary() {
+  try {
+    const data = await apiGet('/api/stats/summary');
+    setLiveState(true);
+    renderSummary(data);
+  } catch {
+    setLiveState(false);
   }
+}
 
-  // --- 5. Тайник, карты и Нити 3.30 ---
-  const STASH_TABS = [
-    { id: 'stash', label: 'Тайник и вкладки' },
-    { id: 'mapRolling', label: 'Ролл и опасные моды карт' },
-    { id: 'mapDevice', label: 'Map Device и Нити 3.30' },
-    { id: 'faustus', label: 'Фаустус (обмен валюты)' },
-  ];
-
-  function renderStashTab() {
-    const bar = document.getElementById('stashSubtabs');
-    bar.innerHTML = '';
-    for (const t of STASH_TABS) {
-      const b = document.createElement('button');
-      b.className = `subtab ${state.stashSubtab === t.id ? 'active' : ''}`;
-      b.textContent = t.label;
-      b.onclick = () => { state.stashSubtab = t.id; renderStashTab(); };
-      bar.appendChild(b);
-    }
-    const body = document.getElementById('stashSettingsBody');
-    body.innerHTML = '';
-    const g = findGroupByPath(state.stashSubtab);
-    if (g) { const box = renderGroupBox(g, true); if (box) body.appendChild(box); }
-  }
-
-  // --- 6. Механики лиг ---
-  const MECH_TABS = [
-    { id: 'ultimatum', path: 'mechanics.ultimatum', label: 'Ультиматум' },
-    { id: 'eldritchAltar', path: 'mechanics.eldritchAltar', label: 'Элдрич-алтари' },
-    { id: 'harvest', path: 'mechanics.harvest', label: 'Харвест' },
-    { id: 'wishes', path: 'mechanics.wishes', label: 'Желания' },
-    { id: 'essence', path: 'mechanics.essence', label: 'Эссенции' },
-    { id: 'ritual', path: 'mechanics.ritual', label: 'Ритуал' },
-    { id: 'augury', path: 'mechanics.augury', label: 'Авгурия' },
-    { id: 'interactables', path: 'mechanics.interactables', label: 'Сундуки и объекты' },
-    { id: 'blight', path: 'blight', label: 'Скверна / Башни' },
-  ];
-
-  function renderMechanicsTab() {
-    const bar = document.getElementById('mechSubtabs');
-    bar.innerHTML = '';
-    for (const t of MECH_TABS) {
-      const b = document.createElement('button');
-      b.className = `subtab ${state.mechSubtab === t.id ? 'active' : ''}`;
-      b.textContent = t.label;
-      b.onclick = () => { state.mechSubtab = t.id; renderMechanicsTab(); };
-      bar.appendChild(b);
-    }
-    const body = document.getElementById('mechSettingsBody');
-    body.innerHTML = '';
-
-    const active = MECH_TABS.find(t => t.id === state.mechSubtab) || MECH_TABS[0];
-    const g = findGroupByPath(active.path);
-    if (g) { const box = renderGroupBox(g, true); if (box) body.appendChild(box); }
-
-    if (active.id === 'ultimatum') {
-      const card = document.createElement('div');
-      card.className = 'card';
-      card.innerHTML = `
-        <div class="card-title">
-          <span>Опасность модов Ультиматума (0 = безопасно, 10 = избегать любой ценой)</span>
-          <input id="ultModFilter" class="input" placeholder="Поиск мода..." style="width:210px">
-        </div>
-        <div id="ultModsContainer" class="muted">Загрузка списка модов...</div>`;
-      body.appendChild(card);
-      loadUltimatumMods(card);
-    } else if (active.id === 'eldritchAltar') {
-      const card = document.createElement('div');
-      card.className = 'card';
-      card.innerHTML = `
-        <div class="card-title">
-          <span>Веса модов Элдрич-алтарей (плюс = полезно, минус = опасно)</span>
-          <input id="altarModFilter" class="input" placeholder="Поиск мода..." style="width:210px">
-        </div>
-        <div id="altarModsContainer" class="muted">Загрузка списка модов...</div>`;
-      body.appendChild(card);
-      loadAltarMods(card);
-    }
-  }
-
-  async function loadUltimatumMods(card) {
-    const box = card.querySelector('#ultModsContainer');
-    const filterInp = card.querySelector('#ultModFilter');
-    try {
-      const mods = await apiGet('/api/ultimatum-mods');
-      const draw = () => {
-        const q = (filterInp.value || '').trim().toLowerCase();
-        const filtered = mods.filter(m => !q || m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q));
-        box.innerHTML = '<div class="table-wrap"><table><thead><tr><th>Мод Ультиматума</th><th>По умолч.</th><th>Опасность (0–10)</th><th></th></tr></thead><tbody></tbody></table></div>';
-        const tbody = box.querySelector('tbody');
-        for (const m of filtered) {
-          const tr = document.createElement('tr');
-          tr.innerHTML = `<td title="${escHtml(m.id)}"><b>${escHtml(m.name)}</b></td><td>${m.defaultDanger}</td><td><input type="number" min="0" max="10" class="input input-num" value="${m.currentDanger}"></td><td><button class="btn btn-sm">Сброс</button></td>`;
-          const inp = tr.querySelector('input');
-          const rst = tr.querySelector('button');
-          inp.onchange = async () => {
-            const v = Math.max(0, Math.min(10, parseInt(inp.value, 10) || 0));
-            inp.value = String(v);
-            try {
-              await apiPost('/api/ultimatum-mods', { id: m.id, danger: v });
-              m.currentDanger = v;
-              toast(`Сохранено: опасность ${v}`, 'ok', 1600);
-            } catch (e) { toast(e.message, 'err'); inp.value = String(m.currentDanger); }
-          };
-          rst.onclick = async () => {
-            try {
-              await apiPost('/api/ultimatum-mods', { id: m.id, danger: m.defaultDanger });
-              m.currentDanger = m.defaultDanger; inp.value = String(m.defaultDanger);
-              toast('Сброшено к значению по умолчанию', 'ok', 1600);
-            } catch (e) { toast(e.message, 'err'); }
-          };
-          tbody.appendChild(tr);
+function connectWs() {
+  try {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/api/ws`);
+    state.ws = ws;
+    ws.onopen = () => setLiveState(true);
+    ws.onmessage = (ev) => {
+      try {
+        const st = JSON.parse(ev.data);
+        applyRunBadge(st.running, st.inGame);
+        const areaPart = st.area ? ` • ${st.area}` : '';
+        $('sessionSub').textContent = `Лига 3.30 • ${st.mode || 'Wave Farming'}${areaPart}`;
+        const stLine = [st.phase, st.status].filter(Boolean).join(' — ');
+        if (stLine) {
+          const cpd = st.chaosPerDivine ? ` • 1 div = ${Math.round(st.chaosPerDivine)}c` : '';
+          $('footerRight').textContent = stLine + cpd;
         }
-      };
-      filterInp.oninput = draw;
-      draw();
-    } catch (err) { box.innerHTML = `<span style="color:var(--red)">Ошибка загрузки: ${escHtml(err.message)}</span>`; }
+      } catch {}
+    };
+    ws.onclose = () => {
+      setLiveState(false);
+      setTimeout(connectWs, 3000);
+    };
+  } catch {
+    setTimeout(connectWs, 3000);
   }
+}
 
-  async function loadAltarMods(card) {
-    const box = card.querySelector('#altarModsContainer');
-    const filterInp = card.querySelector('#altarModFilter');
-    try {
-      const mods = await apiGet('/api/altar-mods');
-      const draw = () => {
-        const q = (filterInp.value || '').trim().toLowerCase();
-        const filtered = mods.filter(m => !q || m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q));
-        box.innerHTML = '<div class="table-wrap"><table><thead><tr><th>Мод алтаря</th><th>По умолч.</th><th>Вес</th><th></th></tr></thead><tbody></tbody></table></div>';
-        const tbody = box.querySelector('tbody');
-        for (const m of filtered) {
-          const tr = document.createElement('tr');
-          const color = m.currentWeight > 0 ? 'var(--green)' : (m.currentWeight < 0 ? 'var(--red)' : 'var(--text-dim)');
-          tr.innerHTML = `<td title="${escHtml(m.id)}"><b style="color:${color}">${escHtml(m.name)}</b></td><td>${m.defaultWeight}</td><td><input type="number" min="-1000" max="1000" class="input input-num" value="${m.currentWeight}"></td><td><button class="btn btn-sm">Сброс</button></td>`;
-          const inp = tr.querySelector('input');
-          const rst = tr.querySelector('button');
-          inp.onchange = async () => {
-            const v = parseInt(inp.value, 10);
-            if (!Number.isFinite(v)) { inp.value = String(m.currentWeight); return; }
-            try {
-              await apiPost('/api/altar-mods', { id: m.id, weight: v });
-              m.currentWeight = v;
-              toast(`Вес обновлён: ${v}`, 'ok', 1600);
-            } catch (e) { toast(e.message, 'err'); inp.value = String(m.currentWeight); }
-          };
-          rst.onclick = async () => {
-            try {
-              await apiPost('/api/altar-mods', { id: m.id, weight: m.defaultWeight });
-              m.currentWeight = m.defaultWeight; inp.value = String(m.defaultWeight);
-              toast('Вес сброшен', 'ok', 1600);
-            } catch (e) { toast(e.message, 'err'); }
-          };
-          tbody.appendChild(tr);
-        }
-      };
-      filterInp.oninput = draw;
-      draw();
-    } catch (err) { box.innerHTML = `<span style="color:var(--red)">Ошибка загрузки: ${escHtml(err.message)}</span>`; }
+/* Settings Drawer */
+function openDrawer() {
+  $('drawerBackdrop').classList.add('open');
+  $('settingsDrawer').classList.add('open');
+  loadProfiles();
+  loadStrategies();
+  loadSettingsGroups();
+}
+
+function closeDrawer() {
+  $('drawerBackdrop').classList.remove('open');
+  $('settingsDrawer').classList.remove('open');
+}
+
+async function loadProfiles() {
+  try {
+    const data = await apiGet('/api/profiles');
+    state.activeProfile = data.active || '';
+    state.profiles = data.profiles || [];
+    const sel = $('profileSelect');
+    sel.innerHTML = state.profiles.map(p => `<option value="${esc(p)}" ${p === state.activeProfile ? 'selected' : ''}>${esc(p)}</option>`).join('');
+  } catch {}
+}
+
+async function loadStrategies() {
+  try {
+    const data = await apiGet('/api/strategies');
+    state.activeStrategy = data.active || '';
+    state.strategies = data.strategies || [];
+    state.strategySummaries = data.summaries || [];
+    const opts = state.strategies.length > 0
+      ? state.strategies.map(s => `<option value="${esc(s)}" ${s === state.activeStrategy ? 'selected' : ''}>${esc(s)}</option>`).join('')
+      : '<option value="">— нет пресетов —</option>';
+    const hSel = $('headerStrategySelect');
+    const dSel = $('strategySelect');
+    if (hSel) hSel.innerHTML = opts;
+    if (dSel) dSel.innerHTML = opts;
+    updateStrategyHint();
+  } catch {}
+}
+
+function updateStrategyHint() {
+  const hint = $('strategyMetaHint');
+  if (!hint) return;
+  const info = state.strategySummaries.find(x => x.name === state.activeStrategy);
+  if (!info) { hint.textContent = ''; return; }
+  const mechs = (info.mechanics || []).join(', ') || '—';
+  const mapTxt = info.mapName ? `Карта: ${info.mapName}` : 'Карта: авто';
+  const treeTxt = info.atlasTreePreset ? `Атлас #${info.atlasTreePreset}` : '';
+  hint.textContent = [info.mode, mapTxt, treeTxt, `Механики: ${mechs}`].filter(Boolean).join(' • ');
+}
+
+async function switchStrategy(name) {
+  if (!name) return;
+  try {
+    const res = await apiPost('/api/strategies/switch', { name });
+    state.activeStrategy = res.active || name;
+    await loadStrategies();
+    if ($('settingsDrawer').classList.contains('open')) loadSettingsGroups();
+    toast(`Стратегия: ${state.activeStrategy}`);
+  } catch (err) {
+    toast(err.message, true);
+    loadStrategies();
   }
+}
 
-  // --- 7. Общие, защита и клавиши ---
-  function renderGeneralTab() {
-    const body = document.getElementById('generalSettingsBody');
-    body.innerHTML = '';
-    const gen = findGroupByPath('');
-    if (gen) {
-      const mainItems = (gen.settings || []).filter(s => s.type !== 'hotkey' && !ADVANCED_KEYS.has(s.key));
-      const mainHotkeys = (gen.settings || []).filter(s => s.type === 'hotkey' && !ADVANCED_KEYS.has(s.key));
-      const advItems = (gen.settings || []).filter(s => ADVANCED_KEYS.has(s.key));
-
-      const bMain = renderGroupBox({ name: 'Основные и безопасность', path: '', settings: mainItems, subgroups: [] }, true, null, '🛡 Основные настройки и защита мыши');
-      if (bMain) body.appendChild(bMain);
-
-      const bKeys = renderGroupBox({ name: 'Горячие клавиши', path: 'hotkeys', settings: mainHotkeys, subgroups: [] }, true, null, '⌨ Горячие клавиши управления');
-      if (bKeys) body.appendChild(bKeys);
-
-      const notif = findGroupByPath('notifications');
-      if (notif) { const bn = renderGroupBox(notif, true); if (bn) body.appendChild(bn); }
-
-      const threat = findGroupByPath('threat');
-      if (threat) { const bt = renderGroupBox(threat, false); if (bt) body.appendChild(bt); }
-
-      const bAdv = renderGroupBox({ name: 'Дополнительно', path: 'advanced', settings: advItems, subgroups: [] }, false, null, '🔧 Дополнительно и отладка (редко требуется)');
-      if (bAdv) body.appendChild(bAdv);
-    }
+async function loadSettingsGroups() {
+  try {
+    const data = await apiGet('/api/settings/groups');
+    state.settingsGroups = Array.isArray(data) ? data : (data.groups || []);
+    renderSettingsGroups($('settingsSearch').value || '');
+  } catch (e) {
+    $('settingsGroups').innerHTML = `<div class="empty-state">Ошибка загрузки настроек: ${esc(e.message)}</div>`;
   }
+}
 
-  // --- 8. Все настройки (авто) ---
-  function renderAllSettingsTab() {
-    const body = document.getElementById('allSettingsBody');
-    body.innerHTML = '';
-    for (const g of state.settingsGroups) {
-      const box = renderGroupBox(g, false);
-      if (box) body.appendChild(box);
-    }
+function flattenGroups(groups, query) {
+  const q = query.trim().toLowerCase();
+  const out = [];
+  const walk = (g) => {
+    const items = (g.settings || []).filter(s => {
+      if (!q) return true;
+      return (s.key || '').toLowerCase().includes(q) || (s.name || '').toLowerCase().includes(q);
+    });
+    if (items.length > 0) out.push({ name: g.name || g.path || 'Параметры', items });
+    (g.children || []).forEach(walk);
+  };
+  groups.forEach(walk);
+  return out;
+}
+
+function renderSettingsGroups(query = '') {
+  const container = $('settingsGroups');
+  const groups = flattenGroups(state.settingsGroups, query);
+  if (groups.length === 0) {
+    container.innerHTML = '<div class="empty-state">Ничего не найдено</div>';
+    return;
   }
+  container.innerHTML = '';
+  groups.forEach((grp, idx) => {
+    const box = document.createElement('div');
+    box.className = 'group-box' + (!query && idx > 1 ? ' collapsed' : '');
+    const head = document.createElement('div');
+    head.className = 'group-head';
+    head.innerHTML = `<span>${esc(grp.name)}</span><span style="color:var(--text-dim);font-size:12px">${grp.items.length}</span>`;
+    head.onclick = () => box.classList.toggle('collapsed');
+    box.appendChild(head);
 
-  // --- 9. История ---
-  async function loadHistoryTab() {
-    const body = document.getElementById('historyBody');
-    body.innerHTML = '<div class="card muted">Загрузка истории...</div>';
-    try {
-      const data = await apiGet(`/api/history/${state.histSubtab}?limit=100`);
-      if (!Array.isArray(data) || data.length === 0) {
-        body.innerHTML = '<div class="card muted">Записей пока нет.</div>';
-        return;
-      }
-      if (state.histSubtab === 'loot') {
-        body.innerHTML = `<div class="card"><div class="table-wrap"><table><thead><tr><th>Время</th><th>Предмет</th><th>Цена (c)</th><th>Слоты</th><th>Локация</th><th>Режим</th></tr></thead><tbody>${
-          data.map(r => `<tr><td>${fmtTime(r.time)}</td><td><b>${escHtml(r.itemName)}</b></td><td style="color:var(--accent)">${Number(r.chaosValue || 0).toFixed(1)}</td><td>${r.slots ?? 1}</td><td>${escHtml(r.area || '—')}</td><td>${escHtml(RU_MODES[r.mode] || r.mode || '—')}</td></tr>`).join('')
-        }</tbody></table></div></div>`;
-      } else if (state.histSubtab === 'runs') {
-        body.innerHTML = `<div class="card"><div class="table-wrap"><table><thead><tr><th>#</th><th>Начало</th><th>Режим</th><th>Локация</th><th>Волны</th><th>Смерти</th><th>Хаосы</th><th>Лут</th><th>Статус</th></tr></thead><tbody>${
-          data.map(r => `<tr><td>${r.id}</td><td>${fmtTime(r.startTime)}</td><td>${escHtml(RU_MODES[r.mode] || r.mode)}</td><td>${escHtml(r.area || '—')}</td><td>${r.highestWave || 0}</td><td>${r.deaths || 0}</td><td style="color:var(--accent)">${Number(r.totalChaos || 0).toFixed(1)}</td><td>${r.itemsLooted || 0}</td><td>${r.completed ? '<span class="badge green">Завершён</span>' : '<span class="badge">Прерван</span>'}</td></tr>`).join('')
-        }</tbody></table></div></div>`;
+    const list = document.createElement('div');
+    list.className = 'group-items';
+    grp.items.forEach(entry => {
+      const row = document.createElement('div');
+      row.className = 'setting-row';
+      row.innerHTML = `<div class="setting-info"><div class="setting-name">${esc(entry.name || entry.key)}</div><div class="setting-key">${esc(entry.key)}</div></div>`;
+      const ctrl = document.createElement('div');
+      ctrl.className = 'setting-ctrl';
+
+      if (entry.type === 'bool' || typeof entry.value === 'boolean') {
+        ctrl.innerHTML = `<label class="switch"><input type="checkbox" ${entry.value ? 'checked' : ''}><span class="slider"></span></label>`;
+        const cb = ctrl.querySelector('input');
+        cb.onchange = async () => {
+          try {
+            await apiPost('/api/settings', { [entry.key]: cb.checked });
+            entry.value = cb.checked;
+            toast('Сохранено');
+          } catch (e) { cb.checked = !cb.checked; toast(e.message, true); }
+        };
+      } else if (Array.isArray(entry.options) && entry.options.length > 0) {
+        const sel = document.createElement('select');
+        sel.innerHTML = entry.options.map(o => `<option value="${esc(o)}" ${String(o) === String(entry.value) ? 'selected' : ''}>${esc(o)}</option>`).join('');
+        sel.onchange = async () => {
+          try {
+            await apiPost('/api/settings', { [entry.key]: sel.value });
+            entry.value = sel.value;
+            toast('Сохранено');
+          } catch (e) { toast(e.message, true); }
+        };
+        ctrl.appendChild(sel);
+      } else if (entry.type === 'int' || entry.type === 'float' || typeof entry.value === 'number') {
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.step = entry.type === 'int' ? '1' : 'any';
+        inp.value = entry.value ?? 0;
+        inp.onchange = async () => {
+          const val = entry.type === 'int' ? parseInt(inp.value, 10) : parseFloat(inp.value);
+          if (!Number.isFinite(val)) return;
+          try {
+            await apiPost('/api/settings', { [entry.key]: val });
+            entry.value = val;
+            toast('Сохранено');
+          } catch (e) { toast(e.message, true); }
+        };
+        ctrl.appendChild(inp);
       } else {
-        body.innerHTML = `<div class="card"><div class="table-wrap"><table><thead><tr><th>Время</th><th>Тип</th><th>Сообщение</th><th>Детали</th></tr></thead><tbody>${
-          data.map(r => `<tr><td>${fmtTime(r.time)}</td><td><span class="badge">${escHtml(r.type)}</span></td><td>${escHtml(r.message)}</td><td class="muted">${escHtml(r.details || '')}</td></tr>`).join('')
-        }</tbody></table></div></div>`;
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.value = entry.value ?? '';
+        inp.onchange = async () => {
+          try {
+            await apiPost('/api/settings', { [entry.key]: inp.value });
+            entry.value = inp.value;
+            toast('Сохранено');
+          } catch (e) { toast(e.message, true); }
+        };
+        ctrl.appendChild(inp);
       }
-    } catch (err) {
-      body.innerHTML = `<div class="card" style="color:var(--red)">Ошибка загрузки истории: ${escHtml(err.message)}</div>`;
-    }
-  }
-
-  function fmtTime(t) {
-    if (!t) return '—';
-    const d = new Date(t);
-    if (isNaN(d.getTime())) return String(t);
-    return d.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  }
-
-  function fmtSec(sec) {
-    sec = Math.max(0, Math.floor(Number(sec) || 0));
-    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
-    return h > 0 ? `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}` : `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
-  }
-
-  // =========================================================================
-  // Глобальный живой поиск (ищет и по-русски, и по английским ключам)
-  // =========================================================================
-  function runGlobalSearch(rawQuery) {
-    const q = (rawQuery || '').trim().toLowerCase();
-    const overlay = document.getElementById('searchOverlay');
-    const views = document.querySelectorAll('.tab-view');
-    if (!q) {
-      overlay.classList.add('hidden');
-      views.forEach(v => v.classList.toggle('hidden', v.id !== `tab-${state.tab}`));
-      return;
-    }
-    views.forEach(v => v.classList.add('hidden'));
-    overlay.classList.remove('hidden');
-
-    const matches = [];
-    for (const entry of Object.values(state.settingsFlat)) {
-      const tr = translateSetting(entry);
-      const hay = `${tr.label} ${tr.desc} ${entry.key} ${entry.label || ''} ${entry.description || ''}`.toLowerCase();
-      if (hay.includes(q)) matches.push(entry);
-    }
-
-    document.getElementById('searchCount').textContent = `Найдено параметров: ${matches.length}`;
-    const box = document.getElementById('searchResults');
-    box.innerHTML = '';
-    if (matches.length === 0) {
-      box.innerHTML = '<div class="card muted">По вашему запросу ничего не найдено.</div>';
-      return;
-    }
-    for (const m of matches.slice(0, 80)) box.appendChild(createSettingRow(m));
-  }
-
-  // =========================================================================
-  // WebSocket статус и Мини-карта с зумом
-  // =========================================================================
-  function connectWs() {
-    try {
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${location.host}/api/ws`);
-      state.ws = ws;
-      ws.onopen = () => {
-        state.wsConnected = true;
-        const dot = document.getElementById('connDot');
-        dot.classList.add('ok'); dot.textContent = 'Подключено';
-      };
-      ws.onmessage = (ev) => { try { applyStatus(JSON.parse(ev.data)); } catch {} };
-      ws.onclose = () => {
-        state.wsConnected = false;
-        const dot = document.getElementById('connDot');
-        dot.classList.remove('ok'); dot.textContent = 'Переподкл...';
-        setTimeout(connectWs, 2000);
-      };
-      ws.onerror = () => { try { ws.close(); } catch {} };
-    } catch { setTimeout(connectWs, 3000); }
-  }
-
-  async function refreshStatusOnce() {
-    try { applyStatus(await apiGet('/api/status')); } catch {}
-  }
-
-  function applyStatus(st) {
-    if (!st) return;
-    state.status = st;
-
-    const pill = document.getElementById('botStatusPill');
-    if (!st.inGame) { pill.className = 'status-pill offline'; pill.textContent = 'Не в игре'; }
-    else if (st.running) { pill.className = 'status-pill running'; pill.textContent = '● Работает'; }
-    else { pill.className = 'status-pill paused'; pill.textContent = '❚❚ На паузе'; }
-
-    document.getElementById('areaBadge').textContent = `Локация: ${st.area || '—'}`;
-    document.getElementById('dashAreaName').textContent = st.area || '—';
-
-    const elapsedStr = fmtSec(st.runtimeActiveSeconds);
-    document.getElementById('runtimeElapsedBig').textContent = elapsedStr;
-    if (st.runtimeMaxMinutes > 0) {
-      const remStr = fmtSec(st.runtimeRemainingSeconds);
-      const pct = Math.min(100, Math.round((st.runtimeActiveSeconds / (st.runtimeMaxMinutes * 60)) * 100));
-      document.getElementById('timerBadge').textContent = `Таймер: ${elapsedStr} (ост. ${remStr})`;
-      document.getElementById('runtimeRemainingText').textContent = `осталось ${remStr} из ${st.runtimeMaxMinutes} мин`;
-      document.getElementById('runtimeBar').style.width = `${pct}%`;
-    } else {
-      document.getElementById('timerBadge').textContent = `Таймер: ${elapsedStr}`;
-      document.getElementById('runtimeRemainingText').textContent = 'без лимита';
-      document.getElementById('runtimeBar').style.width = '0%';
-    }
-
-    const modeSel = document.getElementById('topModeSelect');
-    if (st.mode && document.activeElement !== modeSel) {
-      if (![...modeSel.options].some(o => o.value === st.mode)) {
-        modeSel.add(new Option(RU_MODES[st.mode] || st.mode, st.mode));
-      }
-      modeSel.value = st.mode;
-    }
-
-    // Показ релевантной карточки режима
-    const isFarm = st.mode === 'Wave Farming' || st.mode === 'Atlas Progression' || st.mode === 'Idle';
-    document.getElementById('farmQuickCard').classList.toggle('hidden', !isFarm);
-    document.getElementById('simCard').classList.toggle('hidden', st.mode !== 'Simulacrum');
-    document.getElementById('bossCard').classList.toggle('hidden', st.mode !== 'Boss');
-    document.getElementById('labCard').classList.toggle('hidden', st.mode !== 'Labyrinth');
-
-    document.getElementById('farmModeHintBadge').textContent = RU_MODES[st.mode] || st.mode || 'Фарм';
-    document.getElementById('farmRuns').textContent = String(st.farmRuns ?? st.mapsCompleted ?? 0);
-    document.getElementById('farmPhase').textContent = st.farmPhase || st.phase || st.status || '—';
-
-    if (st.mode === 'Simulacrum') {
-      document.getElementById('simWave').textContent = String(st.simWave || '—');
-      document.getElementById('simDeaths').textContent = String(st.simDeaths || 0);
-      document.getElementById('simRuns').textContent = String(st.simRuns || 0);
-      document.getElementById('simAvgWaves').textContent = Number(st.simAvgWaves || 0).toFixed(1);
-    } else if (st.mode === 'Boss') {
-      document.getElementById('bossRuns').textContent = String(st.bossRuns || 0);
-      document.getElementById('bossDrops').textContent = String(st.bossDrops || 0);
-      document.getElementById('bossDeaths').textContent = String(st.bossDeaths || 0);
-      document.getElementById('bossChaosHr').textContent = `${Math.round(st.bossChaosPerHour || 0)} c/ч`;
-    } else if (st.mode === 'Labyrinth') {
-      document.getElementById('labIzaro').textContent = `${st.labIzaroEncounters || 0}/3`;
-      document.getElementById('labRuns').textContent = String(st.labRuns || 0);
-      document.getElementById('labGems').textContent = String(st.labGemsTransformed || 0);
-      document.getElementById('labProfit').textContent = `${Math.round(st.labTotalProfit || 0)} c`;
-    }
-
-    // HP / ES / Mana
-    const toPct = (v) => Math.max(0, Math.min(100, Math.round((v || 0) * ((v || 0) <= 1.01 ? 100 : 1))));
-    const hp = toPct(st.hpPercent), es = toPct(st.esPercent), mp = toPct(st.manaPercent);
-    document.getElementById('hpBar').style.width = `${hp}%`; document.getElementById('hpText').textContent = `${hp}%`;
-    document.getElementById('esBar').style.width = `${es}%`; document.getElementById('esText').textContent = `${es}%`;
-    document.getElementById('mpBar').style.width = `${mp}%`; document.getElementById('mpText').textContent = `${mp}%`;
-
-    // Бой и исследование
-    const cb = document.getElementById('stCombatBadge');
-    cb.textContent = st.inCombat ? `В бою (${st.nearbyMonsters || 0})` : 'Спокойно';
-    cb.className = st.inCombat ? 'badge red' : 'badge green';
-    document.getElementById('stMonsters').textContent = String(st.nearbyMonsters || 0);
-    document.getElementById('stTarget').textContent = st.combatTarget || '—';
-    document.getElementById('stCoverage').textContent = `${Math.round((st.explorationCoverage || 0) * 100)}%`;
-    document.getElementById('stNav').textContent = st.isNavigating ? `Точка ${st.waypointIndex}/${st.waypointTotal}` : `Регионов: ${st.explorationRegions || 0}`;
-    document.getElementById('stStatus').textContent = st.status || '—';
-    document.getElementById('stDecision').textContent = st.decision || '—';
-
-    // Лут (в Divine и Хаосах)
-    const divRate = st.chaosPerDivine > 0 ? st.chaosPerDivine : 0;
-    const sessChaos = Number(st.sessionChaos || 0);
-    const cph = Number(st.chaosPerHour || 0);
-    document.getElementById('stSessionDiv').textContent = divRate > 0 ? (sessChaos / divRate).toFixed(2) : '0.00';
-    document.getElementById('stDivHr').textContent = divRate > 0 ? (cph / divRate).toFixed(2) : '0.00';
-    document.getElementById('stChaos').textContent = `${Math.round(sessChaos)} c`;
-    document.getElementById('stItems').textContent = String(st.itemsLooted || 0);
-    document.getElementById('stMaps').textContent = String(st.mapsCompleted || 0);
-    document.getElementById('stLootNearby').textContent = String(st.lootCandidates || 0);
-
-    // Мини-карта
-    const phasePill = document.getElementById('mapPhasePill');
-    if (st.phase) { phasePill.style.display = 'block'; phasePill.textContent = st.phase; }
-    else { phasePill.style.display = 'none'; }
-
-    if (state.tab === 'build') renderDetectedSkills();
-    if (st.areaHash && st.areaHash !== state.terrainAreaHash) loadMapTerrain();
-    drawMinimap();
-  }
-
-  async function loadMapTerrain() {
-    try {
-      const t = await apiGet('/api/map/terrain');
-      if (t && t.data && t.width > 0 && t.height > 0) {
-        const bin = atob(t.data);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        state.terrain = { width: t.width, height: t.height, originX: t.originX, originY: t.originY, bytes };
-        state.terrainAreaHash = t.areaHash || (state.status && state.status.areaHash) || 0;
-        drawMinimap();
-      }
-    } catch {}
-  }
-
-  function drawMinimap() {
-    const canvas = document.getElementById('mapCanvas');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    const W = canvas.width, H = canvas.height;
-    ctx.fillStyle = '#080a10';
-    ctx.fillRect(0, 0, W, H);
-
-    const t = state.terrain;
-    const st = state.status;
-    if (!t) {
-      document.getElementById('mapInfo').textContent = 'Ожидание карты из игры...';
-      return;
-    }
-
-    const baseScale = Math.min(W / t.width, H / t.height);
-    const scale = baseScale * state.mapZoom;
-    const pxGrid = (st && st.playerGridX) ? st.playerGridX : (t.originX + t.width / 2);
-    const pyGrid = (st && st.playerGridY) ? st.playerGridY : (t.originY + t.height / 2);
-
-    let offX, offY;
-    if (state.mapZoom <= 1.05) {
-      offX = (W - t.width * scale) / 2;
-      offY = (H - t.height * scale) / 2;
-    } else {
-      offX = W / 2 - (pxGrid - t.originX) * scale;
-      offY = H / 2 - (t.height - 1 - (pyGrid - t.originY)) * scale;
-    }
-
-    const toX = (gx) => offX + (gx - t.originX) * scale;
-    const toY = (gy) => offY + (t.height - 1 - (gy - t.originY)) * scale;
-
-    const cellSz = Math.max(1, Math.ceil(scale));
-    for (let y = 0; y < t.height; y++) {
-      const py = offY + (t.height - 1 - y) * scale;
-      if (py + cellSz < 0 || py > H) continue;
-      const rowOff = y * t.width;
-      for (let x = 0; x < t.width; x++) {
-        const v = t.bytes[rowOff + x];
-        if (v === 0) continue;
-        const px = offX + x * scale;
-        if (px + cellSz < 0 || px > W) continue;
-        const explored = (v & 8) !== 0;
-        const base = v & 7;
-        ctx.fillStyle = base === 6 ? (explored ? '#233248' : '#161e2b') : (explored ? '#394861' : '#202938');
-        ctx.fillRect(px, py, cellSz, cellSz);
-      }
-    }
-
-    if (st && Array.isArray(st.navPath) && st.navPath.length > 1) {
-      ctx.strokeStyle = '#f09a43';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      st.navPath.forEach((p, i) => {
-        const px = toX(p[0]), py = toY(p[1]);
-        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-      });
-      ctx.stroke();
-    }
-
-    if (st && Array.isArray(st.entities)) {
-      for (const e of st.entities) {
-        const ex = toX(e.x), ey = toY(e.y);
-        if (e.t === 'm' || e.t === 'monster') ctx.fillStyle = e.r === 'Unique' ? '#c084fc' : (e.r === 'Rare' ? '#f5c542' : '#eb5757');
-        else if (e.t === 'l' || e.t === 'loot' || e.t === 'chest') ctx.fillStyle = '#f5c542';
-        else if (e.t === 'portal') ctx.fillStyle = '#86efac';
-        else if (e.t === 'altar') ctx.fillStyle = '#22d3ee';
-        else ctx.fillStyle = '#52a4f5';
-        ctx.beginPath();
-        ctx.arc(ex, ey, e.r === 'Unique' ? 4.2 : 2.8, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    if (st && (st.playerGridX || st.playerGridY)) {
-      ctx.fillStyle = '#38c172';
-      ctx.beginPath();
-      ctx.arc(toX(st.playerGridX), toY(st.playerGridY), 4.8, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.3; ctx.stroke();
-    }
-
-    document.getElementById('mapInfo').textContent =
-      `Зум: ${state.mapZoom.toFixed(1)}x | Врагов: ${st?.nearbyMonsters || 0} | Координаты: (${Math.round(pxGrid)}, ${Math.round(pyGrid)})`;
-  }
-
-  async function refreshDashEvents() {
-    try {
-      const evs = await apiGet('/api/history/events?limit=25');
-      const box = document.getElementById('dashEventsLog');
-      if (!Array.isArray(evs) || evs.length === 0) {
-        box.innerHTML = '<div class="muted">Событий пока нет.</div>';
-        return;
-      }
-      box.innerHTML = evs.map(e => {
-        const cls = /err|fail|death/i.test(e.type) ? 'err' : (/loot|complete|start/i.test(e.type) ? 'good' : 'warn');
-        return `<div class="log-item ${cls}"><span class="muted">${fmtTime(e.time)}</span> [${escHtml(e.type)}] ${escHtml(e.message)}</div>`;
-      }).join('');
-    } catch {}
-  }
-
-  // =========================================================================
-  // Профили
-  // =========================================================================
-  async function loadProfiles() {
-    try {
-      const data = await apiGet('/api/profiles');
-      state.profiles = data || { active: '', profiles: [] };
-      const sel = document.getElementById('profileSelect');
-      sel.innerHTML = '';
-      for (const p of (state.profiles.profiles || [])) {
-        const o = document.createElement('option');
-        o.value = p; o.textContent = p === state.profiles.active ? `${p} (активный)` : p;
-        sel.appendChild(o);
-      }
-      sel.value = state.profiles.active;
-    } catch (err) { toast(`Ошибка загрузки профилей: ${err.message}`, 'err'); }
-  }
-
-  function openModal(title, bodyHtml, onConfirm) {
-    const bd = document.getElementById('modalBackdrop');
-    document.getElementById('modalTitle').textContent = title;
-    document.getElementById('modalBody').innerHTML = bodyHtml;
-    bd.classList.add('open');
-    const btnOk = document.getElementById('modalConfirm');
-    const btnNo = document.getElementById('modalCancel');
-    const close = () => { bd.classList.remove('open'); btnOk.onclick = null; btnNo.onclick = null; };
-    btnNo.onclick = close;
-    btnOk.onclick = async () => { const keep = await onConfirm(); if (!keep) close(); };
-  }
-
-  // =========================================================================
-  // Привязка обработчиков
-  // =========================================================================
-  function bindEvents() {
-    // Навигация
-    document.querySelectorAll('#mainNav .nav-btn').forEach(btn => {
-      btn.onclick = () => {
-        stopHotkeyRecording();
-        state.tab = btn.dataset.tab;
-        document.getElementById('globalSearch').value = '';
-        document.getElementById('searchOverlay').classList.add('hidden');
-        document.querySelectorAll('#mainNav .nav-btn').forEach(b => b.classList.toggle('active', b === btn));
-        document.querySelectorAll('.tab-view').forEach(v => v.classList.toggle('hidden', v.id !== `tab-${state.tab}`));
-        renderCurrentTab();
-      };
+      row.appendChild(ctrl);
+      list.appendChild(row);
     });
+    box.appendChild(list);
+    container.appendChild(box);
+  });
+}
 
-    // Поиск
-    const searchInp = document.getElementById('globalSearch');
-    searchInp.oninput = () => runGlobalSearch(searchInp.value);
-    document.getElementById('btnClearSearch').onclick = () => { searchInp.value = ''; runGlobalSearch(''); };
-
-    // Старт / Стоп / Режим
-    document.getElementById('btnStartBot').onclick = async () => {
-      try { await apiPost('/api/control', { action: 'start' }); toast('Бот запущен'); setTimeout(refreshStatusOnce, 250); }
-      catch (err) { toast(err.message, 'err'); }
-    };
-    document.getElementById('btnStopBot').onclick = async () => {
-      try { await apiPost('/api/control', { action: 'stop' }); toast('Бот остановлен', 'info'); setTimeout(refreshStatusOnce, 250); }
-      catch (err) { toast(err.message, 'err'); }
-    };
-    document.getElementById('topModeSelect').onchange = async (e) => {
-      try {
-        await apiPost('/api/control', { action: 'setMode', value: e.target.value });
-        toast(`Режим: ${RU_MODES[e.target.value] || e.target.value}`);
-        setTimeout(refreshStatusOnce, 250);
-      } catch (err) { toast(err.message, 'err'); }
-    };
-
-    // Зум и легенда карты
-    document.getElementById('btnZoomIn').onclick = () => { state.mapZoom = Math.min(5, state.mapZoom * 1.3); drawMinimap(); };
-    document.getElementById('btnZoomOut').onclick = () => { state.mapZoom = Math.max(0.6, state.mapZoom * 0.77); drawMinimap(); };
-    document.getElementById('btnZoomReset').onclick = () => { state.mapZoom = 1.0; drawMinimap(); };
-    document.getElementById('btnMapLegend').onclick = () => {
-      const l = document.getElementById('mapLegendPop');
-      l.style.display = l.style.display === 'block' ? 'none' : 'block';
-    };
-
-    // Быстрая карточка фарма на Главной
-    document.getElementById('farmStrategySelect').onchange = async (e) => {
-      await saveSetting('farming.farmStrategy', e.target.value);
-      renderFarmTuning(e.target.value);
-    };
-    document.getElementById('farmMapSelect').onchange = async (e) => {
-      const clean = (e.target.value || '').replace(/^\u2605\s*/, '').trim();
-      document.getElementById('farmMapCustom').value = clean;
-      await saveSetting('farming.mapName', clean);
-    };
-    document.getElementById('farmMapCustom').onchange = async (e) => {
-      const clean = (e.target.value || '').replace(/^\u2605\s*/, '').trim();
-      await saveSetting('farming.mapName', clean);
-      syncFarmQuickCard();
-    };
-    document.getElementById('farmWitness').onchange = (e) => saveSetting('farming.witnessType', e.target.value);
-    document.getElementById('farmAtlasTree').onchange = (e) => saveSetting('farming.atlasTreePreset', parseInt(e.target.value, 10) || 0);
-    document.getElementById('farmMinTier').onchange = (e) => saveSetting('mapRolling.minMapTier', parseInt(e.target.value, 10) || 0);
-    document.getElementById('farmThreadName').onchange = (e) => saveSetting('mapDevice.threadName', e.target.value.trim());
-    document.getElementById('farmThreadCount').onchange = (e) => saveSetting('mapDevice.threadCount', parseInt(e.target.value, 10) || 0);
-    for (let i = 1; i <= 5; i++) {
-      document.getElementById('farmScarab' + i).onchange = (e) => saveSetting('mapDevice.slot' + i, e.target.value.trim());
+async function loadEvents() {
+  const el = $('tabEvents');
+  try {
+    const evs = await apiGet('/api/history/events?limit=60');
+    if (!Array.isArray(evs) || evs.length === 0) {
+      el.innerHTML = '<div class="empty-state">Событий пока нет</div>';
+      return;
     }
-    document.getElementById('btnStrategyDefaults').onclick = async () => {
-      const strat = document.getElementById('farmStrategySelect').value;
-      const defs = FARM_STRATEGY_DEFAULTS[strat] || { scarabs: ['', '', '', '', ''], witness: 'None', atlasTree: 0 };
-      for (let i = 0; i < 5; i++) {
-        const v = (defs.scarabs && defs.scarabs[i]) || '';
-        document.getElementById('farmScarab' + (i + 1)).value = v;
-        await saveSetting('mapDevice.slot' + (i + 1), v, null, true);
-      }
-      toast('Слоты устройства картходца сброшены по стратегии');
-    };
-
-    // Сбросы и события
-    document.getElementById('btnResetRuntime').onclick = async () => {
-      try { await apiPost('/api/runtime/reset', {}); toast('Таймер сброшен'); setTimeout(refreshStatusOnce, 200); }
-      catch (err) { toast(err.message, 'err'); }
-    };
-    document.getElementById('btnResetLoot').onclick = async () => {
-      try { await apiPost('/api/loot/reset', {}); toast('Статистика лута сброшена'); setTimeout(refreshStatusOnce, 200); }
-      catch (err) { toast(err.message, 'err'); }
-    };
-    document.getElementById('btnRefreshDashEvents').onclick = refreshDashEvents;
-
-    // Discord тест
-    document.getElementById('btnDiscordTest').onclick = async () => {
-      try { await apiPost('/api/action/discord-test', {}); toast('Тест отправлен в Discord'); }
-      catch (err) { toast(`Ошибка Discord: ${err.message}`, 'err'); }
-    };
-
-    // Сканер врагов рядом
-    document.getElementById('btnScanMonsters').onclick = async () => {
-      const box = document.getElementById('monstersScanBox');
-      box.classList.remove('hidden');
-      box.innerHTML = '<div class="muted">Сканирование ближайших врагов...</div>';
-      try {
-        const list = await apiGet('/api/nearby-monsters');
-        if (!Array.isArray(list) || list.length === 0) {
-          box.innerHTML = '<div class="card-title"><span>Ближайшие враги</span><button class="btn btn-sm" onclick="this.closest(\'.card\').classList.add(\'hidden\')">✕</button></div><div class="muted">Врагов рядом не найдено.</div>';
-          return;
-        }
-        box.innerHTML = '<div class="card-title"><span>Нажмите на врага, чтобы добавить в чёрный список</span><button class="btn btn-sm" id="closeMonBox">✕</button></div><div class="row" id="monChips"></div>';
-        box.querySelector('#closeMonBox').onclick = () => box.classList.add('hidden');
-        const chips = box.querySelector('#monChips');
-        for (const m of list) {
-          const b = document.createElement('button');
-          b.className = 'btn btn-sm';
-          b.textContent = `+ ${m.name} (${m.rarity}, ${Math.round(m.distance)}м)`;
-          b.onclick = async () => {
-            const cur = (state.settingsFlat['build.blacklistedEnemies']?.value || '').trim();
-            const parts = cur ? cur.split(',').map(x => x.trim()).filter(Boolean) : [];
-            if (!parts.some(p => p.toLowerCase() === m.name.toLowerCase())) {
-              parts.push(m.name);
-              const ok = await saveSetting('build.blacklistedEnemies', parts.join(', '));
-              if (ok) renderBuildTab();
-            } else { toast('Уже в чёрном списке', 'info'); }
-          };
-          chips.appendChild(b);
-        }
-      } catch (err) { box.innerHTML = `<span style="color:var(--red)">Ошибка: ${escHtml(err.message)}</span>`; }
-    };
-
-    // Баффы персонажа
-    document.getElementById('btnScanBuffs').onclick = async () => {
-      const box = document.getElementById('buffsScanBox');
-      box.classList.remove('hidden');
-      box.innerHTML = '<div class="muted">Чтение баффов...</div>';
-      try {
-        const list = await apiGet('/api/player-buffs');
-        box.innerHTML = `<div class="card-title"><span>Текущие баффы персонажа (${list.length})</span><button class="btn btn-sm" id="closeBuffBox">✕</button></div><div class="row">${
-          list.length ? list.map(b => `<span class="badge">${escHtml(b)}</span>`).join('') : '<span class="muted">Активных баффов нет</span>'
-        }</div>`;
-        box.querySelector('#closeBuffBox').onclick = () => box.classList.add('hidden');
-      } catch (err) { box.innerHTML = `<span style="color:var(--red)">Ошибка: ${escHtml(err.message)}</span>`; }
-    };
-
-    // Поиск уников poe.ninja
-    const doNinja = async () => {
-      const q = document.getElementById('ninjaSearchInput').value.trim();
-      const out = document.getElementById('ninjaResults');
-      if (q.length < 2) { toast('Введите минимум 2 буквы', 'info'); return; }
-      out.innerHTML = '<div class="muted">Поиск...</div>';
-      try {
-        const res = await apiGet(`/api/ninja/uniques?q=${encodeURIComponent(q)}`);
-        if (!Array.isArray(res) || res.length === 0) { out.innerHTML = '<div class="muted">Ничего не найдено.</div>'; return; }
-        out.innerHTML = `<div class="table-wrap" style="max-height:240px"><table><thead><tr><th>Предмет</th><th>Категория</th><th>Цена (c)</th></tr></thead><tbody>${
-          res.map(r => `<tr><td><b>${escHtml(r.name)}</b></td><td class="muted">${escHtml(r.category || '')}</td><td style="color:var(--accent)">${Number(r.chaos || 0).toFixed(1)}</td></tr>`).join('')
-        }</tbody></table></div>`;
-      } catch (err) { out.innerHTML = `<span style="color:var(--red)">Ошибка: ${escHtml(err.message)}</span>`; }
-    };
-    document.getElementById('btnNinjaSearch').onclick = doNinja;
-    document.getElementById('ninjaSearchInput').onkeydown = (e) => { if (e.key === 'Enter') doNinja(); };
-
-    // Все настройки: развернуть / свернуть
-    document.getElementById('btnExpandAll').onclick = () => document.querySelectorAll('#allSettingsBody details').forEach(d => d.open = true);
-    document.getElementById('btnCollapseAll').onclick = () => document.querySelectorAll('#allSettingsBody details').forEach(d => d.open = false);
-
-    // История
-    document.querySelectorAll('#historySubtabs .subtab').forEach(b => {
-      b.onclick = () => {
-        state.histSubtab = b.dataset.hist;
-        document.querySelectorAll('#historySubtabs .subtab').forEach(x => x.classList.toggle('active', x === b));
-        loadHistoryTab();
-      };
-    });
-    document.getElementById('btnRefreshHistory').onclick = loadHistoryTab;
-
-    // Профили
-    document.getElementById('profileSelect').onchange = async (e) => {
-      const name = e.target.value;
-      if (!name || name === state.profiles.active) return;
-      try {
-        await apiPost('/api/profiles/switch', { name });
-        toast(`Профиль переключён на «${name}»`);
-        await loadProfiles();
-        await loadSettings();
-      } catch (err) { toast(err.message, 'err'); e.target.value = state.profiles.active; }
-    };
-
-    document.getElementById('btnProfileCreate').onclick = () => {
-      openModal('Создать профиль', `
-        <div class="muted" style="margin-bottom:8px">Текущие настройки сохранятся в новый профиль.</div>
-        <input id="mProfName" class="input" style="width:100%" placeholder="Название профиля">
-        <label class="row mt-8"><input type="checkbox" id="mProfSwitch" checked> Переключиться сразу</label>`,
-      async () => {
-        const name = document.getElementById('mProfName').value.trim();
-        const switchTo = document.getElementById('mProfSwitch').checked;
-        if (!name) { toast('Введите название профиля', 'err'); return true; }
-        try {
-          await apiPost('/api/profiles/create', { name, switchTo });
-          toast(`Профиль «${name}» создан`);
-          await loadProfiles();
-          if (switchTo) await loadSettings();
-        } catch (err) { toast(err.message, 'err'); return true; }
-      });
-    };
-
-    document.getElementById('btnProfileRename').onclick = () => {
-      const cur = state.profiles.active;
-      openModal('Переименовать профиль', `
-        <div class="muted" style="margin-bottom:8px">Текущее имя: <b>${escHtml(cur)}</b></div>
-        <input id="mRenameNew" class="input" style="width:100%" value="${escHtml(cur)}" placeholder="Новое название">`,
-      async () => {
-        const to = document.getElementById('mRenameNew').value.trim();
-        if (!to || to === cur) { toast('Введите новое название', 'err'); return true; }
-        try {
-          await apiPost('/api/profiles/rename', { from: cur, to });
-          toast(`Профиль переименован в «${to}»`);
-          await loadProfiles();
-        } catch (err) { toast(err.message, 'err'); return true; }
-      });
-    };
-
-    document.getElementById('btnProfileDelete').onclick = () => {
-      const others = (state.profiles.profiles || []).filter(p => p !== state.profiles.active);
-      if (others.length === 0) { toast('Нельзя удалить единственный активный профиль', 'info'); return; }
-      openModal('Удалить профиль', `
-        <div class="muted" style="margin-bottom:8px">Выберите неактивный профиль для удаления:</div>
-        <select id="mDelSel" class="select" style="width:100%">${others.map(p => `<option value="${escHtml(p)}">${escHtml(p)}</option>`).join('')}</select>`,
-      async () => {
-        const name = document.getElementById('mDelSel').value;
-        try {
-          await apiPost('/api/profiles/delete', { name });
-          toast(`Профиль «${name}» удалён`);
-          await loadProfiles();
-        } catch (err) { toast(err.message, 'err'); return true; }
-      });
-    };
-
-    document.getElementById('btnProfileExport').onclick = () => {
-      const name = state.profiles.active;
-      if (name) window.location.href = `/api/profiles/export?name=${encodeURIComponent(name)}`;
-    };
-
-    const fileInput = document.getElementById('profileFileInput');
-    document.getElementById('btnProfileImport').onclick = () => { fileInput.value = ''; fileInput.click(); };
-    fileInput.onchange = async () => {
-      const file = fileInput.files && fileInput.files[0];
-      if (!file) return;
-      const defaultName = file.name.replace(/\.json$/i, '');
-      const text = await file.text();
-      openModal('Импорт профиля', `
-        <div class="muted" style="margin-bottom:8px">Имя профиля (не должно совпадать с активным):</div>
-        <input id="mImpName" class="input" style="width:100%" value="${escHtml(defaultName)}">`,
-      async () => {
-        const name = document.getElementById('mImpName').value.trim();
-        if (!name) { toast('Введите имя профиля', 'err'); return true; }
-        try {
-          await apiPost('/api/profiles/import', { name, json: text });
-          toast(`Профиль «${name}» импортирован`);
-          await loadProfiles();
-        } catch (err) {
-          if (err.status === 409) {
-            toast('Нельзя импортировать в активный профиль! Сначала переключитесь на другой или введите новое имя.', 'err', 5200);
-          } else { toast(err.message, 'err', 4500); }
-          return true;
-        }
-      });
-    };
-
-    document.getElementById('btnReloadAll').onclick = async () => {
-      await Promise.all([loadProfiles(), loadSettings(), refreshStatusOnce()]);
-      toast('Настройки обновлены');
-    };
+    el.innerHTML = evs.map(e => {
+      const t = (e.time || '').slice(11, 19);
+      return `<div class="event-row"><span class="event-time">${esc(t)}</span><span class="event-type">${esc(e.type)}</span><span class="event-msg">${esc(e.message)}</span></div>`;
+    }).join('');
+  } catch (e) {
+    el.innerHTML = `<div class="empty-state">Ошибка: ${esc(e.message)}</div>`;
   }
+}
 
-  // =========================================================================
-  // Старт
-  // =========================================================================
-  async function init() {
-    bindEvents();
-    await Promise.all([loadProfiles(), loadSettings(), refreshStatusOnce(), refreshDashEvents()]);
-    loadMapTerrain();
-    connectWs();
-    setInterval(() => { if (!state.wsConnected) refreshStatusOnce(); }, 2500);
-    setInterval(() => { if (state.tab === 'dashboard') refreshDashEvents(); }, 8000);
-  }
+/* Bind UI actions */
+$('btnToggleRun').onclick = async () => {
+  try {
+    await apiPost('/api/control', { action: state.running ? 'stop' : 'start' });
+    setTimeout(pollSummary, 250);
+  } catch (e) { toast(e.message, true); }
+};
 
-  init();
-})();
+$('btnReset').onclick = async () => {
+  if (!confirm('Сбросить счётчики текущей сессии? (История за 24ч/неделю/месяц сохранится)')) return;
+  try {
+    await apiPost('/api/loot/reset');
+    toast('Сессия сброшена');
+    pollSummary();
+  } catch (e) { toast(e.message, true); }
+};
+
+$('btnSettings').onclick = openDrawer;
+$('btnCloseDrawer').onclick = closeDrawer;
+$('drawerBackdrop').onclick = closeDrawer;
+
+document.querySelectorAll('.dtab').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.dtab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.dataset.tab;
+    $('tabSettings').style.display = tab === 'settings' ? 'block' : 'none';
+    $('tabEvents').style.display = tab === 'events' ? 'flex' : 'none';
+    if (tab === 'events') loadEvents();
+  };
+});
+
+$('settingsSearch').oninput = (e) => renderSettingsGroups(e.target.value);
+
+$('profileSelect').onchange = async (e) => {
+  try {
+    await apiPost('/api/profiles/switch', { name: e.target.value });
+    toast(`Профиль: ${e.target.value}`);
+    loadSettingsGroups();
+  } catch (err) { toast(err.message, true); }
+};
+
+$('btnNewProfile').onclick = async () => {
+  const name = prompt('Название нового профиля:');
+  if (!name || !name.trim()) return;
+  try {
+    await apiPost('/api/profiles/create', { name: name.trim() });
+    toast(`Создан профиль ${name.trim()}`);
+    loadProfiles();
+  } catch (err) { toast(err.message, true); }
+};
+
+$('headerStrategySelect').onchange = (e) => switchStrategy(e.target.value);
+$('strategySelect').onchange = (e) => switchStrategy(e.target.value);
+
+$('btnUpdateStrategy').onclick = async () => {
+  const target = state.activeStrategy || prompt('Название стратегии для сохранения:');
+  if (!target || !target.trim()) return;
+  try {
+    await apiPost('/api/strategies/save', { name: target.trim(), setActive: true });
+    toast(`Стратегия «${target.trim()}» обновлена`);
+    loadStrategies();
+  } catch (err) { toast(err.message, true); }
+};
+
+$('btnNewStrategy').onclick = async () => {
+  const name = prompt('Название новой стратегии (например: Breach, Legion, BossRush):');
+  if (!name || !name.trim()) return;
+  try {
+    await apiPost('/api/strategies/save', { name: name.trim(), setActive: true });
+    toast(`Сохранена стратегия «${name.trim()}»`);
+    loadStrategies();
+  } catch (err) { toast(err.message, true); }
+};
+
+$('btnDelStrategy').onclick = async () => {
+  const sel = $('strategySelect');
+  const name = prompt('Удалить какую стратегию? (активную удалить нельзя):', state.strategies.find(s => s !== state.activeStrategy) || '');
+  if (!name || !name.trim()) return;
+  if (!confirm(`Удалить стратегию «${name.trim()}»?`)) return;
+  try {
+    await apiPost('/api/strategies/delete', { name: name.trim() });
+    toast(`Удалена «${name.trim()}»`);
+    loadStrategies();
+  } catch (err) { toast(err.message, true); }
+};
+
+pollSummary();
+loadStrategies();
+setInterval(pollSummary, 2500);
+connectWs();
 </script>
 </body>
 </html>

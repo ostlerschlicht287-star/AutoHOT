@@ -57,6 +57,9 @@ namespace AutoExile.Mechanics
             _mechanics.Add(mechanic);
         }
 
+        public T? GetMechanic<T>() where T : class, IMapMechanic =>
+            _mechanics.OfType<T>().FirstOrDefault();
+
         /// <summary>
         /// Check if all Required mechanics have been completed (or failed/abandoned).
         /// Used by WaveFarmMode to decide if map is "done".
@@ -105,7 +108,7 @@ namespace AutoExile.Mechanics
 
                 var mode = GetMechanicMode(mechanic, ctx.Settings.Mechanics);
                 bool allowBossOnlyAugury = mechanic is AuguryMechanic && ctx.Settings.Mechanics.Augury.InvokeFatesAtBoss.Value;
-                if ((mode == MechanicMode.Skip && !allowBossOnlyAugury) || mechanic is WishesMechanic) continue;
+                if (mode == MechanicMode.Skip && !allowBossOnlyAugury) continue;
 
                 if (mechanic.Detect(ctx) && !_detected.Contains(mechanic))
                 {
@@ -117,18 +120,21 @@ namespace AutoExile.Mechanics
                 }
             }
 
-            // Strict mechanic priority order: Harvest (#0, highest priority) -> Legion (#1) -> other -> Augury Cauldrons (#3).
+            // Strict mechanic priority order: Harvest (#0) -> Mirage/Wishes (#1) -> Legion (#2) -> other (#3) -> Augury Cauldrons (#4).
             IMapMechanic? best = null;
             int bestRank = int.MaxValue;
             foreach (var m in _detected)
             {
-                if (m.IsComplete || m is WishesMechanic) continue;
+                if (m.IsComplete) continue;
                 int rank = m switch
                 {
+                    DeliriumMechanic => -1,
                     HarvestMechanic => 0,
-                    LegionMechanic => 1,
-                    AuguryMechanic => 3,
-                    _ => 2,
+                    WishesMechanic => 1,
+                    AbyssMechanic => 2,
+                    LegionMechanic => 3,
+                    AuguryMechanic => 5,
+                    _ => 4,
                 };
                 if (rank < bestRank)
                 {
@@ -410,6 +416,8 @@ namespace AutoExile.Mechanics
             // Fall back to user settings
             return mechanic.Name switch
             {
+                "Delirium" => ParseMode(settings.Delirium.Mode.Value),
+                "Abyss" => ParseMode(settings.Abyss.Mode.Value),
                 "Ultimatum" => ParseMode(settings.Ultimatum.Mode.Value),
                 "Harvest" => ParseMode(settings.Harvest.Mode.Value),
                 "Wishes" => ParseMode(settings.Wishes.Mode.Value),

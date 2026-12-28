@@ -934,9 +934,9 @@ namespace AutoExile.Systems
                 if (hasZeroCooldownSpeedSkill && ms.CanCrossTerrain && hasCooldown)
                     continue;
 
-                // Respect profile MinCastIntervalMs with a safe floor (240ms for zero-CD WB, 900ms for CD skills);
+                // Respect profile MinCastIntervalMs with a safe floor (160ms for zero-CD WB, 900ms for CD skills);
                 // combined with live Actor animation tracking in _dashActive so WB never cancels mid-swing.
-                int minRetryMs = Math.Max(ms.MinCastIntervalMs, hasCooldown ? 900 : 240);
+                int minRetryMs = Math.Max(ms.MinCastIntervalMs, hasCooldown ? 900 : 160);
                 if ((DateTime.Now - ms.LastUsedAt).TotalMilliseconds < minRetryMs)
                 {
                     sawReadyButCooling = true;
@@ -1774,7 +1774,7 @@ namespace AutoExile.Systems
                 if (hasZeroCooldownSpeedSkill && ms.CanCrossTerrain && hasCooldown)
                     continue;
 
-                int minRetryMs = Math.Max(ms.MinCastIntervalMs, hasCooldown ? 900 : 240);
+                int minRetryMs = Math.Max(ms.MinCastIntervalMs, hasCooldown ? 900 : 160);
                 if ((DateTime.Now - ms.LastUsedAt).TotalMilliseconds < minRetryMs)
                     continue;
                 if (ReserveInstantBlinkForCombat &&

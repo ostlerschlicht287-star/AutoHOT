@@ -432,8 +432,8 @@ namespace AutoExile.Mechanics
             // Run combat in case stragglers appear
             ctx.Combat.Tick(ctx);
 
-            // Scan for loot periodically
-            if ((DateTime.Now - _lastLootScan).TotalMilliseconds >= 500)
+            // Scan for loot rapidly
+            if ((DateTime.Now - _lastLootScan).TotalMilliseconds >= 70)
             {
                 ctx.Loot.Scan(gc);
                 _lastLootScan = DateTime.Now;
@@ -450,14 +450,20 @@ namespace AutoExile.Mechanics
                         ctx.Loot.MarkFailed(_pendingLootId, "picked up");
                     ctx.Log($"[Essence] Picked up: {_pendingLootName} ({_pendingLootValue:F0}c)");
                     _pendingLootName = null;
+                    _lootStartTime = DateTime.Now;
+                    ctx.Loot.Scan(gc);
+                    _lastLootScan = DateTime.Now;
                 }
                 else if (result == InteractionResult.Failed && _pendingLootId > 0)
                 {
                     ctx.Loot.MarkFailed(_pendingLootId);
                     _pendingLootName = null;
                 }
-                Status = $"Looting ({elapsed:F1}s)";
-                return MechanicResult.InProgress;
+                if (ctx.Interaction.IsBusy)
+                {
+                    Status = $"Looting ({elapsed:F1}s)";
+                    return MechanicResult.InProgress;
+                }
             }
 
             // Pick up nearby items
@@ -470,14 +476,12 @@ namespace AutoExile.Mechanics
                     _pendingLootName = candidate.ItemName;
                     _pendingLootValue = candidate.ChaosValue;
                     Status = $"Picking up: {candidate.ItemName}";
-                    // Reset loot timer when we find items
-                    _lootStartTime = DateTime.Now;
                     return MechanicResult.InProgress;
                 }
             }
 
-            // Done looting after timeout with no items to pick up
-            if (elapsed >= settings.LootSweepSeconds.Value)
+            // Done looting after timeout with no items to pick up (hard cap 15s)
+            if (elapsed >= 15.0 || (!ctx.Loot.HasLootNearby && elapsed >= settings.LootSweepSeconds.Value))
             {
                 SetPhase(EssencePhase.Complete, "Loot sweep done");
                 ctx.Log("[Essence] Loot sweep complete, encounter done");

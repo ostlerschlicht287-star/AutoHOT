@@ -36,10 +36,10 @@ namespace AutoExile.WebServer
         public DataStore? DataStore { get; set; }
         public Systems.MapDatabase? MapDatabase { get; set; }
         public ProfileManager? ProfileManager { get; set; }
+        public StrategyManager? StrategyManager { get; set; }
         public Systems.RuntimeTracker? Runtime { get; set; }
         public Systems.NinjaPriceService? NinjaPrice { get; set; }
         public Systems.LootTracker? LootTracker { get; set; }
-        public Systems.GemValuationService? GemValuation { get; set; }
 
         /// <summary>Delegate to scan nearby hostile monsters. Returns (RenderName, Rarity, GridDistance) tuples. Set by BotCore.</summary>
         public Func<List<(string Name, string Rarity, float Distance)>>? ScanNearbyMonsters { get; set; }
@@ -98,17 +98,6 @@ namespace AutoExile.WebServer
             var trimmed = contentType.Trim();
             return trimmed.Equals("application/json", StringComparison.OrdinalIgnoreCase)
                 || trimmed.StartsWith("application/json;", StringComparison.OrdinalIgnoreCase);
-        }
-
-        // Cached terrain data — pushed from BotCore on area change
-        private volatile MapTerrainData? _cachedTerrain;
-        private long _cachedTerrainAreaHash;
-
-        /// <summary>Update cached terrain data (called from tick thread on area change).</summary>
-        public void UpdateTerrain(MapTerrainData terrain, long areaHash)
-        {
-            _cachedTerrain = terrain;
-            _cachedTerrainAreaHash = areaHash;
         }
 
         private static readonly JsonSerializerOptions JsonOpts = new()
@@ -347,6 +336,11 @@ namespace AutoExile.WebServer
                         await ServeJson(resp, _currentStatus);
                         break;
 
+                    // Dashboard summary (session + 24h / 7d / 30d + session loot breakdown)
+                    case "/api/stats/summary" when method == "GET":
+                        await HandleStatsSummary(resp);
+                        break;
+
                     // Control
                     case "/api/control" when method == "POST":
                         await HandleControl(req, resp);
@@ -361,11 +355,6 @@ namespace AutoExile.WebServer
                         break;
                     case "/api/settings" when method == "POST":
                         await HandleSetSettings(req, resp);
-                        break;
-
-                    // Map
-                    case "/api/map/terrain" when method == "GET":
-                        await HandleMapTerrain(resp);
                         break;
 
                     // History
@@ -406,9 +395,6 @@ namespace AutoExile.WebServer
                         if (ok) await ServeJson(resp, new { ok = true });
                         break;
                     }
-                    case "/api/lab/gems" when method == "GET":
-                        await HandleLabGemValuation(resp);
-                        break;
                     case "/api/nearby-monsters" when method == "GET":
                         await HandleNearbyMonsters(resp);
                         break;
@@ -456,6 +442,29 @@ namespace AutoExile.WebServer
                         await HandleProfileImport(req, resp);
                         break;
 
+                    // Strategy Presets — farming/mechanics presets separate from character profiles
+                    case "/api/strategies" when method == "GET":
+                        var stratNames = StrategyManager?.ListStrategies() ?? new List<string>();
+                        await ServeJson(resp, new
+                        {
+                            active = StrategyManager?.ActiveStrategyName ?? "",
+                            strategies = stratNames,
+                            summaries = stratNames.Select(n => StrategyManager!.GetSummary(n)).ToList(),
+                        });
+                        break;
+                    case "/api/strategies/switch" when method == "POST":
+                        await HandleStrategySwitch(req, resp);
+                        break;
+                    case "/api/strategies/save" when method == "POST":
+                        await HandleStrategySave(req, resp);
+                        break;
+                    case "/api/strategies/rename" when method == "POST":
+                        await HandleStrategyRename(req, resp);
+                        break;
+                    case "/api/strategies/delete" when method == "POST":
+                        await HandleStrategyDelete(req, resp);
+                        break;
+
                     case "/api/capture-position" when method == "POST":
                         await HandleCapturePosition(req, resp);
                         break;
@@ -487,6 +496,89 @@ namespace AutoExile.WebServer
             {
                 try { resp.Close(); } catch { }
             }
+        }
+
+        // ====================================================================
+        // Strategy Presets — farming/mechanics presets separate from Profiles
+        // ====================================================================
+
+        private async Task HandleStrategySwitch(HttpListenerRequest req, HttpListenerResponse resp)
+        {
+            var body = await ReadBody(req);
+            var data = JsonSerializer.Deserialize<JsonElement>(body);
+            var name = data.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+            if (string.IsNullOrWhiteSpace(name) || Settings == null || StrategyManager == null)
+            {
+                resp.StatusCode = 400;
+                await ServeJson(resp, new { error = "Invalid strategy name" });
+                return;
+            }
+            var (dispatched, result) = await ExecuteOnTickAsync(resp, () =>
+            {
+                var (ok, applied, skipped) = StrategyManager.SwitchStrategy(Settings, name);
+                if (ok) ProfileManager?.SaveActive(Settings);
+                return (ok, applied, skipped, active: StrategyManager.ActiveStrategyName);
+            });
+            if (!dispatched) return;
+            if (!result.ok) { resp.StatusCode = 404; await ServeJson(resp, new { error = "Strategy not found" }); return; }
+            await ServeJson(resp, new { ok = true, active = result.active, applied = result.applied, skipped = result.skipped });
+        }
+
+        private async Task HandleStrategySave(HttpListenerRequest req, HttpListenerResponse resp)
+        {
+            var body = await ReadBody(req);
+            var data = JsonSerializer.Deserialize<JsonElement>(body);
+            var name = data.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+            var description = data.TryGetProperty("description", out var dEl) ? dEl.GetString() : null;
+            var setActive = !data.TryGetProperty("setActive", out var saEl) || saEl.GetBoolean();
+            if (string.IsNullOrWhiteSpace(name) || Settings == null || StrategyManager == null)
+            {
+                resp.StatusCode = 400;
+                await ServeJson(resp, new { error = "Invalid strategy name" });
+                return;
+            }
+            var (dispatched, ok) = await ExecuteOnTickAsync(resp, () =>
+                StrategyManager.SaveStrategy(Settings, name, setActive, description));
+            if (!dispatched) return;
+            if (!ok) { resp.StatusCode = 400; await ServeJson(resp, new { error = "Failed to save strategy" }); return; }
+            await ServeJson(resp, new { ok = true, active = StrategyManager.ActiveStrategyName });
+        }
+
+        private async Task HandleStrategyRename(HttpListenerRequest req, HttpListenerResponse resp)
+        {
+            var body = await ReadBody(req);
+            var data = JsonSerializer.Deserialize<JsonElement>(body);
+            var oldName = data.TryGetProperty("oldName", out var oEl) ? (oEl.GetString() ?? "") : "";
+            var newName = data.TryGetProperty("newName", out var nEl) ? (nEl.GetString() ?? "") : "";
+            if (string.IsNullOrWhiteSpace(oldName) || string.IsNullOrWhiteSpace(newName) || StrategyManager == null)
+            {
+                resp.StatusCode = 400;
+                await ServeJson(resp, new { error = "Invalid names" });
+                return;
+            }
+            var (dispatched, ok) = await ExecuteOnTickAsync(resp, () =>
+                StrategyManager.RenameStrategy(oldName, newName));
+            if (!dispatched) return;
+            if (!ok) { resp.StatusCode = 400; await ServeJson(resp, new { error = "Rename failed" }); return; }
+            await ServeJson(resp, new { ok = true, active = StrategyManager.ActiveStrategyName });
+        }
+
+        private async Task HandleStrategyDelete(HttpListenerRequest req, HttpListenerResponse resp)
+        {
+            var body = await ReadBody(req);
+            var data = JsonSerializer.Deserialize<JsonElement>(body);
+            var name = data.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+            if (string.IsNullOrWhiteSpace(name) || StrategyManager == null)
+            {
+                resp.StatusCode = 400;
+                await ServeJson(resp, new { error = "Invalid name" });
+                return;
+            }
+            var (dispatched, ok) = await ExecuteOnTickAsync(resp, () =>
+                StrategyManager.DeleteStrategy(name));
+            if (!dispatched) return;
+            if (!ok) { resp.StatusCode = 400; await ServeJson(resp, new { error = "Cannot delete active or missing strategy" }); return; }
+            await ServeJson(resp, new { ok = true, active = StrategyManager.ActiveStrategyName });
         }
 
         // ====================================================================
@@ -770,24 +862,72 @@ namespace AutoExile.WebServer
             }
         }
 
-        private async Task HandleMapTerrain(HttpListenerResponse resp)
+        private async Task HandleStatsSummary(HttpListenerResponse resp)
         {
-            var terrain = _cachedTerrain;
-            if (terrain == null)
-            {
-                resp.StatusCode = 503;
-                await ServeJson(resp, new { error = "No terrain data available" });
-                return;
-            }
+            var cpd = _currentStatus?.ChaosPerDivine ?? 0f;
+            if (cpd <= 0) cpd = (float)(LootTracker?.PriceService?.ChaosPerDivine ?? 200.0);
+            if (cpd <= 0) cpd = 200f;
+
+            var periods = DataStore?.GetPeriodStats(cpd) ?? new PeriodStatsBundle();
+            var tracker = LootTracker;
+            var sessionChaos = tracker?.TotalChaosValue ?? 0;
+            var sessionExpenseChaos = tracker?.TotalExpenseChaos ?? 0;
+            var sessionNetChaos = sessionChaos - sessionExpenseChaos;
+            var sessionMapBuyChaos = tracker?.TotalMapBuyChaos ?? 0;
+            var sessionDiv = sessionChaos / cpd;
+            var sessionExpenseDiv = sessionExpenseChaos / cpd;
+            var sessionNetDiv = sessionNetChaos / cpd;
+            var sessionDurSec = (int)(tracker?.SessionDuration.TotalSeconds ?? 0);
+            var hours = sessionDurSec > 5 ? (sessionDurSec / 3600.0) : 0;
+            var divPerHour = hours > 0 ? (sessionDiv / hours) : 0;
+            var netDivPerHour = hours > 0 ? (sessionNetDiv / hours) : 0;
+            var divLast30m = (tracker?.ChaosLast30Minutes ?? 0) / cpd;
+            var netDivLast30m = (tracker?.NetChaosLast30Minutes ?? 0) / cpd;
 
             await ServeJson(resp, new
             {
-                width = terrain.Width,
-                height = terrain.Height,
-                originX = terrain.OriginX,
-                originY = terrain.OriginY,
-                areaHash = _cachedTerrainAreaHash,
-                data = Convert.ToBase64String(terrain.Data),
+                chaosPerDivine = Math.Round(cpd, 1),
+                session = new
+                {
+                    number = tracker?.SessionNumber ?? 1,
+                    running = _currentStatus?.Running ?? false,
+                    inGame = _currentStatus?.InGame ?? false,
+                    mode = _currentStatus?.Mode ?? "Idle",
+                    area = _currentStatus?.Area ?? "",
+                    phase = _currentStatus?.Phase ?? "",
+                    status = _currentStatus?.Status ?? "",
+                    durationSeconds = sessionDurSec,
+                    mapsCompleted = tracker?.MapsCompleted ?? 0,
+                    mapsFailed = tracker?.MapsFailed ?? 0,
+                    mapsPerHour = Math.Round(tracker?.MapsPerHour ?? 0, 1),
+                    avgMapSeconds = Math.Round(tracker?.AverageMapSeconds ?? 0, 0),
+                    deaths = tracker?.SessionDeaths ?? 0,
+                    totalChaos = Math.Round(sessionChaos, 1),
+                    totalDivines = Math.Round(sessionDiv, 2),
+                    grossDivines = Math.Round(sessionDiv, 2),
+                    expenseChaos = Math.Round(sessionExpenseChaos, 1),
+                    expenseDivines = Math.Round(sessionExpenseDiv, 2),
+                    netChaos = Math.Round(sessionNetChaos, 1),
+                    netDivines = Math.Round(sessionNetDiv, 2),
+                    mapBuyChaos = Math.Round(sessionMapBuyChaos, 1),
+                    mapBuyDivines = Math.Round(sessionMapBuyChaos / cpd, 2),
+                    chaosPerHour = Math.Round(tracker?.ChaosPerHour ?? 0, 0),
+                    netChaosPerHour = Math.Round(tracker?.NetChaosPerHour ?? 0, 0),
+                    divinesPerHour = Math.Round(divPerHour, 2),
+                    grossDivinesPerHour = Math.Round(divPerHour, 2),
+                    netDivinesPerHour = Math.Round(netDivPerHour, 2),
+                    divinesLast30m = Math.Round(divLast30m, 2),
+                    netDivinesLast30m = Math.Round(netDivLast30m, 2),
+                    itemsLooted = tracker?.TotalItemsLooted ?? 0,
+                    loot = tracker?.GetSessionLootSummary(cpd) ?? new List<Systems.SessionLootEntry>(),
+                    expenses = tracker?.GetSessionExpenseSummary(cpd) ?? new List<Systems.SessionLootEntry>(),
+                },
+                periods = new
+                {
+                    day = periods.Last24h,
+                    week = periods.Last7d,
+                    month = periods.Last30d,
+                },
             });
         }
 
@@ -1013,33 +1153,6 @@ namespace AutoExile.WebServer
                 lastScanned = db?.GetEntry(name)?.LastScanned,
             }).ToList();
             await ServeJson(resp, result, pretty: true);
-        }
-
-        private async Task HandleLabGemValuation(HttpListenerResponse resp)
-        {
-            var ninja = NinjaPrice;
-            var gem = GemValuation;
-            if (ninja == null)
-            {
-                resp.StatusCode = 503;
-                await ServeJson(resp, new { error = "NinjaPrice service not available" });
-                return;
-            }
-            if (!ninja.IsLoaded)
-            {
-                resp.StatusCode = 503;
-                await ServeJson(resp, new { error = $"Ninja prices not loaded yet (status: {ninja.Status})" });
-                return;
-            }
-            if (gem == null)
-            {
-                resp.StatusCode = 503;
-                await ServeJson(resp, new { error = "GemValuation service not available" });
-                return;
-            }
-
-            var report = gem.GenerateReport(ninja, topN: 100);
-            await ServeJson(resp, report, pretty: true);
         }
 
         private async Task HandleNearbyMonsters(HttpListenerResponse resp)
@@ -1292,15 +1405,6 @@ namespace AutoExile.WebServer
         public int RuntimeRemainingSeconds { get; init; } // 0 when expired or no limit
         public int RuntimeMaxMinutes { get; init; }
 
-        // Simulacrum stats (populated only when mode is Simulacrum)
-        public int SimWave { get; init; }
-        public bool SimWaveActive { get; init; }
-        public int SimDeaths { get; init; }
-        public int SimRuns { get; init; }
-        public float SimAvgWaves { get; init; }
-        public string SimAvgRunTime { get; init; } = "";
-        public string SimRunTime { get; init; } = "";
-
         // Boss stats (populated only when mode is Boss)
         public int BossRuns { get; init; }
         public int BossDeaths { get; init; }
@@ -1315,22 +1419,10 @@ namespace AutoExile.WebServer
         public int FarmRuns { get; init; }
         public string FarmPhase { get; init; } = "";
 
-        // Labyrinth stats (populated only when mode is Labyrinth)
-        public int LabIzaroEncounters { get; init; }
-        public int LabDeaths { get; init; }
-        public int LabRuns { get; init; }
-        public int LabGemsTransformed { get; init; }
-        public float LabTotalProfit { get; init; }
-        public string LabSelectedGem { get; init; } = "";
-
         public long Timestamp { get; init; }
-
-        // Map overlay (included in WebSocket updates)
         public float PlayerGridX { get; init; }
         public float PlayerGridY { get; init; }
         public long AreaHash { get; init; }
-        public List<MapEntity>? Entities { get; init; }
-        public List<float[]>? NavPath { get; init; }
 
         // Detected skill bar (from game, for settings UI)
         public List<DetectedSkillSlot>? SkillBar { get; init; }

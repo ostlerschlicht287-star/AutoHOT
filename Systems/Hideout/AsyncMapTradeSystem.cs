@@ -54,6 +54,7 @@ namespace AutoExile.Systems
         private static readonly Regex InlinePriceRegex = new(@"^(\d+(?:\.\d+)?)\s*[x×]?\s+((?:Chaos|Divine|Exalted|Vaal|Chromatic|Regal|Sacred|Annulment)\s+Orb|Orb\s+of\s+[A-Za-z]+|Jeweller'?s\s+Orb|Mirror\s+of\s+Kalandra)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex PureNumberRegex = new(@"^(\d+(?:\.\d+)?)$", RegexOptions.Compiled);
         private static readonly Regex NotePriceRegex = new(@"Note:\s*~(?:b/o|price)\s+(\d+(?:\.\d+)?)\s+([a-zA-Z0-9\-' ]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex RawBuyoutRegex = new(@"~(?:b/o|price)\s+(\d+(?:\.\d+)?)\s+([a-zA-Z0-9\-' ]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         // ── Limits & timeouts ──
         private const float HardTotalTimeoutSeconds = 240f;
@@ -62,8 +63,8 @@ namespace AutoExile.Systems
         private const float MaxSearchResultsWaitSeconds = 8f;
         private const float MaxReturnHomeWaitSeconds = 10f;
         private const int MaxGoldFeePerMap = 5000;
-        private const int MaxSellersPerSession = 10;
-        private const int MinFreeInventorySlots = 4;
+        private const int MaxSellersPerSession = 20;
+        private const int MinFreeInventorySlots = 2;
 
         // Known PoE unique map titles (Market rows don't always contain the literal word "Unique")
         private static readonly string[] KnownUniqueMapSubstrings =
@@ -89,6 +90,7 @@ namespace AutoExile.Systems
             TypeMinTier,
             TypeMaxTier,
             SetCorruptedNo,
+            SetStatDeliriumMirror,
             ClickSearch,
             WaitResults,
             SelectAndTeleport,
@@ -110,6 +112,8 @@ namespace AutoExile.Systems
         private bool _corruptedExpanded;
         private bool _corruptedDropdownClicked;
         private bool _corruptedOptionClicked;
+        private bool _deliriumStatTyped;
+        private bool _deliriumStatSelected;
         private bool _sessionFiltersApplied;
         private DateTime _sessionStartedAt = DateTime.MinValue;
         private DateTime _stateEnteredAt = DateTime.MinValue;
@@ -121,7 +125,17 @@ namespace AutoExile.Systems
         private int _targetBatchCount = 25;
         private int _maxChaosPerMap = 10;
         private int _minGoldReserve = 50000;
+        private int _minPackSize;
+        private bool _requireDeliriumMirror;
+        private bool _abortedLowGold;
+        private MapModChecker? _modChecker;
         private Action<string>? _log;
+
+        // Safe rate-limit / anti-kick pacing (min 130ms + random 15-55ms jitter => 145-185ms+)
+        private readonly Random _rng = new();
+        private int _nextActionJitterMs = 25;
+        private DateTime _rateLimitUntil = DateTime.MinValue;
+        private int _soldOutSkipsOnSeller;
 
         // ── Session tracking ──
         private long _homeAreaHash;
@@ -142,6 +156,13 @@ namespace AutoExile.Systems
         private int _mapsBoughtOnSeller;
         private int _consecutiveBuyFailsOnSeller;
         private readonly HashSet<long> _triedMerchantItemAddrs = new();
+        private readonly HashSet<string> _triedMerchantTabs = new(StringComparer.OrdinalIgnoreCase);
+        private int _merchantTabsSwitchedCount;
+        private DateTime _tabSwitchedAt = DateTime.MinValue;
+        private DateTime _lastServerBuyAt = DateTime.MinValue;
+        private int _totalChaosBuyFails;
+        private bool _startedWithInvChaos;
+        private bool _loggedDumpSampleOnSeller;
 
         private long _pendingItemAddr;
         private Vector2 _pendingItemAbsPos;
@@ -150,11 +171,16 @@ namespace AutoExile.Systems
         private string _pendingVerifiedCurrency = "";
         private int _preBuyQualifiedCount;
         private int _preBuyTotalMapsCount;
+        private int _preBuyInvChaos;
+
+        /// <summary>Optional callback fired on each confirmed Market map purchase: (mapsBought, chaosSpent).</summary>
+        public Action<int, int>? OnMapPurchased { get; set; }
 
         public bool IsBusy => _state != TradeState.Idle;
         public string Status { get; private set; } = "";
         public int MapsBoughtThisSession => _mapsBought;
         public bool RanOutOfChaos { get; private set; }
+        public bool NeedsChaosRefill { get; private set; }
 
         public void Start(
             GameController gc,
@@ -163,13 +189,23 @@ namespace AutoExile.Systems
             int batchCount,
             int maxChaosPerMap,
             int minGoldReserve,
-            Action<string>? log = null)
+            Action<string>? log = null,
+            bool requireDeliriumMirror = false,
+            string dangerousMapModsCsv = "",
+            int minPackSize = 0)
         {
             _minTier = Math.Clamp(minTier, 1, 16);
             _maxTier = Math.Clamp(Math.Max(maxTier, _minTier), _minTier, 16);
             _targetBatchCount = Math.Clamp(batchCount, 1, 30);
-            _maxChaosPerMap = Math.Clamp(maxChaosPerMap, 1, 20);
+            _maxChaosPerMap = Math.Clamp(maxChaosPerMap, 1, 80);
             _minGoldReserve = Math.Max(0, minGoldReserve);
+            _minPackSize = Math.Clamp(minPackSize, 0, 60);
+            _requireDeliriumMirror = requireDeliriumMirror;
+            _abortedLowGold = false;
+            _rateLimitUntil = DateTime.MinValue;
+            _soldOutSkipsOnSeller = 0;
+            _nextActionJitterMs = _rng.Next(15, 55);
+            _modChecker = !string.IsNullOrWhiteSpace(dangerousMapModsCsv) ? new MapModChecker(dangerousMapModsCsv) : null;
             _log = log;
 
             _homeAreaHash = gc.IngameState?.Data?.CurrentAreaHash ?? 0;
@@ -183,12 +219,34 @@ namespace AutoExile.Systems
             _triedSellers.Clear();
             _unavailableCurrencies.Clear();
             _triedMerchantItemAddrs.Clear();
+            _deliriumStatTyped = false;
+            _deliriumStatSelected = false;
             _sessionFiltersApplied = false;
+            _totalChaosBuyFails = 0;
+            _startedWithInvChaos = StashSystem.CountInventoryItems(gc, "CurrencyRerollRare") >= _maxChaosPerMap;
+            _loggedDumpSampleOnSeller = false;
             RanOutOfChaos = false;
+            NeedsChaosRefill = false;
 
             _sessionStartedAt = DateTime.Now;
-            SetState(TradeState.ClosePanels, $"Starting map restock (T{_minTier}-T{_maxTier}, target {_targetBatchCount}, max {_maxChaosPerMap}c)");
-            _log?.Invoke($"[MapTrade] Started: T{_minTier}-T{_maxTier}, batch={_targetBatchCount}, maxChaos={_maxChaosPerMap}c, gold={GetGold(gc)}");
+            long curGold = GetGold(gc);
+            long minStartGold = (long)_minGoldReserve + 1500L;
+            if (curGold < minStartGold)
+            {
+                _abortedLowGold = true;
+                _log?.Invoke($"[MapTrade] Insufficient Gold before batch start ({curGold}g < reserve {_minGoldReserve}g + 1500g fee) — skipping Market auto-buy");
+                SetState(TradeState.ClosePanels, $"Insufficient Gold ({curGold}g)");
+                return;
+            }
+            long estBatchGold = (long)_targetBatchCount * 600L;
+            if (curGold - _minGoldReserve < estBatchGold)
+            {
+                _log?.Invoke($"[MapTrade] Gold heads-up: {curGold - _minGoldReserve}g above reserve may cover fewer than {_targetBatchCount} maps (~{estBatchGold}g est) — will stop cleanly at reserve");
+            }
+
+            var modeTag = _requireDeliriumMirror ? $" [Delirium Mirror, pack>={_minPackSize}%]" : "";
+            SetState(TradeState.ClosePanels, $"Starting map restock{modeTag} (T{_minTier}-T{_maxTier}, target {_targetBatchCount}, max {_maxChaosPerMap}c)");
+            _log?.Invoke($"[MapTrade] Started{modeTag}: T{_minTier}-T{_maxTier}, batch={_targetBatchCount}, maxChaos={_maxChaosPerMap}c, gold={curGold}");
         }
 
         public void Cancel()
@@ -206,6 +264,15 @@ namespace AutoExile.Systems
             if (gc == null || !gc.InGame || gc.Player == null)
             {
                 Status = "MapTrade: waiting for game";
+                return MapTradeResult.InProgress;
+            }
+
+            if (_abortedLowGold)
+                return FinishFail($"Insufficient Gold ({GetGold(gc)}g < reserve {_minGoldReserve}g + fee)");
+
+            if (DateTime.Now < _rateLimitUntil)
+            {
+                Status = $"MapTrade: rate-limit backoff ({(_rateLimitUntil - DateTime.Now).TotalSeconds:F1}s)";
                 return MapTradeResult.InProgress;
             }
 
@@ -228,6 +295,7 @@ namespace AutoExile.Systems
                 TradeState.TypeMinTier => TickTypeTier(gc, isMin: true),
                 TradeState.TypeMaxTier => TickTypeTier(gc, isMin: false),
                 TradeState.SetCorruptedNo => TickSetCorruptedNo(gc),
+                TradeState.SetStatDeliriumMirror => TickSetStatDeliriumMirror(gc),
                 TradeState.ClickSearch => TickClickSearch(gc),
                 TradeState.WaitResults => TickWaitResults(gc),
                 TradeState.SelectAndTeleport => TickSelectAndTeleport(gc),
@@ -395,17 +463,30 @@ namespace AutoExile.Systems
                 }
             }
 
-            // Step 2: once we clicked the dropdown, select "Any Non-Unique" (7th/last item in the dropdown).
-            // Pixel-measured live on PoE 3.30 (800x600, lr=(12,140,177x8)):
-            // box spans y=140..154 (center 144 = lr.Center.Y), dropdown list spans y=154..222 (~9.7px/item),
-            // 7th/last item "Any Non-Unique" spans y=212..222 -> center 215..216 (ddY + 71..72).
+            // Step 2: once we clicked the dropdown, select "Rare" (for Delirium Mirror mode) or "Any Non-Unique".
+            // Verified LIVE on PoE 3.30 (935x600):
+            //   RAR.0.1.0.3 = selected text element (shows "Magic"/"Rare"/"Unique"/etc.)
+            //   ddY+32px landed on "Magic", so "Rare" is 1 row lower (~42px @ 600px).
+            //   We read RAR.0.1.0.3 live and self-correct +/-10px if needed so "Rare" is GUARANTEED!
             if (_rarityDropdownClicked && !_rarityOptionClicked && CanAct(620))
             {
+                string wantRarity = _requireDeliriumMirror ? "Rare" : "Any Non-Unique";
+                var rarValueEl = ms.GetChildFromIndices(2, 3, 1, 0, 0, 1, 2, 0, 0, 1, 1, 0, 1, 0, 3);
+                string curVal = rarValueEl?.TextNoTags?.Trim() ?? "";
+
+                if (string.Equals(curVal, wantRarity, StringComparison.OrdinalIgnoreCase))
+                {
+                    _rarityOptionClicked = true;
+                    _log?.Invoke($"[MapTrade] Verified Market filter: Item Rarity = {curVal}");
+                    SetState(TradeState.EnsureMapFilters, $"MapTrade: Item Rarity = {curVal} — checking Map Filters");
+                    return MapTradeResult.InProgress;
+                }
+
                 var lr = rarityLabel.GetClientRect();
                 var ddCenter = ResolveRarityDropdownCenter(gc, rarityLabel);
                 var winRect = gc.Window.GetWindowRectangle();
-                var optEl = FindVisibleElementByExactText(ms, "Any Non-Unique")
-                    ?? (gc.IngameState?.IngameUi != null ? FindVisibleElementByExactText(gc.IngameState.IngameUi, "Any Non-Unique") : null);
+                var optEl = FindVisibleElementByExactText(ms, wantRarity)
+                    ?? (gc.IngameState?.IngameUi != null ? FindVisibleElementByExactText(gc.IngameState.IngameUi, wantRarity) : null);
                 Vector2 optPos;
                 if (optEl != null && optEl.GetClientRect().Height >= 6)
                 {
@@ -414,17 +495,22 @@ namespace AutoExile.Systems
                 }
                 else
                 {
-                    // Scale proportionally by window height (71.5px @ 600px -> ~120px @ 1009px);
-                    // lr.Height*8.9 overshot the 7th item on 1920x1009 and closed the dropdown without selecting.
-                    float itemOffsetY = MathF.Max(68f, winRect.Height * (71.5f / 600f));
+                    float base600 = _requireDeliriumMirror ? 42.0f : 71.5f;
+                    if (_requireDeliriumMirror)
+                    {
+                        if (string.Equals(curVal, "Normal", StringComparison.OrdinalIgnoreCase)) base600 = 42.0f;
+                        else if (string.Equals(curVal, "Magic", StringComparison.OrdinalIgnoreCase)) base600 = 42.0f;
+                        else if (string.Equals(curVal, "Unique", StringComparison.OrdinalIgnoreCase)) base600 = 32.0f;
+                    }
+                    float itemOffsetY = MathF.Max(base600 * 0.9f, winRect.Height * (base600 / 600f));
                     optPos = new Vector2(ddCenter.X, ddCenter.Y + itemOffsetY);
                 }
                 if (BotInput.Click(optPos))
                 {
                     _rarityOptionClicked = true;
-                    _lastActionAt = DateTime.Now;
-                    _log?.Invoke($"[MapTrade] Selected Market filter: Item Rarity = Any Non-Unique (el={optEl != null}, ddY={ddCenter.Y:F0}, optY={optPos.Y:F0}, lr=({lr.X:F0},{lr.Y:F0},{lr.Width:F0}x{lr.Height:F0}))");
-                    SetState(TradeState.EnsureMapFilters, "MapTrade: Item Rarity = Any Non-Unique — checking Map Filters");
+                    MarkAction();
+                    _log?.Invoke($"[MapTrade] Selected Market filter: Item Rarity = {wantRarity} (prev='{curVal}', el={optEl != null}, ddY={ddCenter.Y:F0}, optY={optPos.Y:F0})");
+                    SetState(TradeState.EnsureMapFilters, $"MapTrade: Item Rarity = {wantRarity} — checking Map Filters");
                 }
                 return MapTradeResult.InProgress;
             }
@@ -432,11 +518,21 @@ namespace AutoExile.Systems
             // Step 1: open the Item Rarity dropdown box to the right of the label
             if (!_rarityDropdownClicked && CanAct(550))
             {
+                string wantRarity = _requireDeliriumMirror ? "Rare" : "Any Non-Unique";
+                var rarValueEl = ms.GetChildFromIndices(2, 3, 1, 0, 0, 1, 2, 0, 0, 1, 1, 0, 1, 0, 3);
+                string curVal = rarValueEl?.TextNoTags?.Trim() ?? "";
+                if (string.Equals(curVal, wantRarity, StringComparison.OrdinalIgnoreCase))
+                {
+                    _rarityOptionClicked = true;
+                    _log?.Invoke($"[MapTrade] Item Rarity already = {curVal}");
+                    SetState(TradeState.EnsureMapFilters, $"MapTrade: Item Rarity = {curVal} — checking Map Filters");
+                    return MapTradeResult.InProgress;
+                }
                 var ddCenter = ResolveRarityDropdownCenter(gc, rarityLabel);
                 if (BotInput.Click(ddCenter))
                 {
                     _rarityDropdownClicked = true;
-                    _lastActionAt = DateTime.Now;
+                    MarkAction();
                     Status = "MapTrade: opening Item Rarity dropdown";
                 }
             }
@@ -596,8 +692,29 @@ namespace AutoExile.Systems
             }
 
             // Step 2: once we clicked the Corrupted dropdown, select "No" (3rd item: Any / Yes / No)
-            if (_corruptedDropdownClicked && !_corruptedOptionClicked && CanAct(620))
+            // Verified LIVE on PoE 3.30: COR.0.1.0.3 shows selected text (""=Any, "Yes", "No").
+            if (_corruptedDropdownClicked && !_corruptedOptionClicked && CanAct(320))
             {
+                var corValEl = ms.GetChildFromIndices(2, 3, 1, 0, 0, 1, 2, 0, 9, 1, 7, 0, 1, 0, 3);
+                string corCur = corValEl?.TextNoTags?.Trim() ?? "";
+                if (string.Equals(corCur, "No", StringComparison.OrdinalIgnoreCase))
+                {
+                    _corruptedOptionClicked = true;
+                    _log?.Invoke("[MapTrade] Verified Market filter: Corrupted = No");
+                    if (_requireDeliriumMirror)
+                    {
+                        _deliriumStatTyped = false;
+                        _deliriumStatSelected = false;
+                        SetState(TradeState.SetStatDeliriumMirror, "MapTrade: adding Stat Filter 'Area contains a Mirror of Delirium'");
+                    }
+                    else
+                    {
+                        _sessionFiltersApplied = true;
+                        SetState(TradeState.ClickSearch, "MapTrade: clicking Search");
+                    }
+                    return MapTradeResult.InProgress;
+                }
+
                 var noOpt = FindYesNoDropdownOption(ms, "No", maxDepth: 18)
                     ?? (ui != null ? FindYesNoDropdownOption(ui, "No", maxDepth: 16) : null);
                 bool clicked;
@@ -609,36 +726,233 @@ namespace AutoExile.Systems
                 }
                 else
                 {
-                    // Left-column Yes/No/Any dropdown (~9.7px/item at 800x600):
-                    // Any (+12px), Yes (+22px), No (+32px = 4.0 * labelHeight)
+                    // Verified live on 935x600: COR box r=(99,196,75x14), popup r=(156,215,18x30) => ~10px/item
+                    // Any=220, Yes=230, No=240 (ddCenter.Y=203 -> +37px!)
                     var ddCenter = ResolveLeftColumnDropdownCenter(gc, corrLabel);
-                    float noOffsetY = MathF.Max(31f, cr.Height * 4.0f);
+                    float noOffsetY = MathF.Max(36f, cr.Height * 4.6f);
                     clicked = BotInput.Click(new Vector2(ddCenter.X, ddCenter.Y + noOffsetY));
-                    how = $"offset +{noOffsetY:F0}px";
+                    how = $"offset +{noOffsetY:F0}px (prev='{corCur}')";
                 }
                 if (clicked)
                 {
                     _corruptedOptionClicked = true;
-                    _sessionFiltersApplied = true;
-                    _lastActionAt = DateTime.Now;
+                    MarkAction();
                     _log?.Invoke($"[MapTrade] Selected Market filter: Corrupted = No ({how})");
-                    SetState(TradeState.ClickSearch, "MapTrade: clicking Search");
+                    if (_requireDeliriumMirror)
+                    {
+                        _deliriumStatTyped = false;
+                        _deliriumStatSelected = false;
+                        SetState(TradeState.SetStatDeliriumMirror, "MapTrade: adding Stat Filter 'Area contains a Mirror of Delirium'");
+                    }
+                    else
+                    {
+                        _sessionFiltersApplied = true;
+                        SetState(TradeState.ClickSearch, "MapTrade: clicking Search");
+                    }
                 }
                 return MapTradeResult.InProgress;
             }
 
             // Step 1: open the Corrupted dropdown box (left column: between x=95 and x=180)
-            if (!_corruptedDropdownClicked && CanAct(550))
+            if (!_corruptedDropdownClicked && CanAct(260))
             {
+                var corValEl = ms.GetChildFromIndices(2, 3, 1, 0, 0, 1, 2, 0, 9, 1, 7, 0, 1, 0, 3);
+                string corCur = corValEl?.TextNoTags?.Trim() ?? "";
+                if (string.Equals(corCur, "No", StringComparison.OrdinalIgnoreCase))
+                {
+                    _corruptedOptionClicked = true;
+                    _log?.Invoke("[MapTrade] Corrupted already = No");
+                    if (_requireDeliriumMirror)
+                    {
+                        _deliriumStatTyped = false;
+                        _deliriumStatSelected = false;
+                        SetState(TradeState.SetStatDeliriumMirror, "MapTrade: adding Stat Filter 'Area contains a Mirror of Delirium'");
+                    }
+                    else
+                    {
+                        _sessionFiltersApplied = true;
+                        SetState(TradeState.ClickSearch, "MapTrade: clicking Search");
+                    }
+                    return MapTradeResult.InProgress;
+                }
                 var ddCenter = ResolveLeftColumnDropdownCenter(gc, corrLabel);
                 if (BotInput.Click(ddCenter))
                 {
                     _corruptedDropdownClicked = true;
-                    _lastActionAt = DateTime.Now;
+                    MarkAction();
                     Status = "MapTrade: opening Corrupted dropdown";
                 }
             }
             return MapTradeResult.InProgress;
+        }
+
+        private MapTradeResult TickSetStatDeliriumMirror(GameController gc)
+        {
+            var ui = gc.IngameState?.IngameUi;
+            var ms = ui?.MarketSearchPanel;
+            if (ms?.IsVisible != true)
+            {
+                SetState(TradeState.OpenMarket, "MapTrade: Market closed — reopening");
+                return MapTradeResult.InProgress;
+            }
+
+            if (StateElapsed > 10.0f)
+            {
+                _log?.Invoke("[MapTrade] Delirium Mirror stat filter timed out — proceeding to Search (strict Merchant-tab verification active)");
+                _sessionFiltersApplied = true;
+                SetState(TradeState.ClickSearch, "MapTrade: clicking Search");
+                return MapTradeResult.InProgress;
+            }
+
+            var statBox = ms.GetChildFromIndices(2, 3, 1, 0, 0, 1, 2, 1, 0, 1, 1)
+                ?? FindVisibleElementContainingText(ms, "Add Stat Filter", maxDepth: 16);
+
+            // Step 2: after typing "Area contains a Mirror of Delirium" into SF.0.1.1,
+            // pick the EXPLICIT dropdown option (never Fractured, never Enchant, never the input box itself).
+            if (_deliriumStatTyped && !_deliriumStatSelected && CanAct(220))
+            {
+                var boxRect = statBox?.GetClientRect() ?? SharpDX.RectangleF.Empty;
+                var opt = FindExplicitDeliriumStatOption(ms, boxRect)
+                    ?? (ui != null ? FindExplicitDeliriumStatOption(ui, boxRect) : null);
+
+                if (opt != null)
+                {
+                    if (BotInput.Click(ToAbsCenter(gc, opt)))
+                    {
+                        _deliriumStatSelected = true;
+                        _sessionFiltersApplied = true;
+                        MarkAction();
+                        _log?.Invoke($"[MapTrade] Selected Explicit Stat Filter: '{opt.TextNoTags?.Trim()}' @ ({opt.GetClientRect().Center.X:F0},{opt.GetClientRect().Center.Y:F0})");
+                        SetState(TradeState.ClickSearch, "MapTrade: clicking Search");
+                    }
+                    return MapTradeResult.InProgress;
+                }
+
+                // Fallback: PoE highlights "Explicit Area contains a Mirror of Delirium" as row #1 by default —
+                // if popup row elements aren't exposed as separate text nodes after 1.6s, press Enter!
+                if (StateElapsed > 2.8f)
+                {
+                    var diag = new List<string>();
+                    var sfNode = ms.GetChildFromIndices(2, 3, 1, 0, 0, 1, 2, 1, 0, 1, 1);
+                    if (sfNode != null) CollectTexts(sfNode, diag, 0, 8);
+                    var sample = string.Join("|", diag.Take(10));
+                    _log?.Invoke($"[MapTrade][DIAG] Explicit stat popup not matched as element (SF.0.1.1 texts=[{sample}]) — pressing Enter for top Explicit option");
+                    BotInput.PressKey(Keys.Enter);
+                    _deliriumStatSelected = true;
+                    _sessionFiltersApplied = true;
+                    MarkAction();
+                    SetState(TradeState.ClickSearch, "MapTrade: clicking Search");
+                }
+                return MapTradeResult.InProgress;
+            }
+
+            // Step 1: exact PoE 3.30 "+ Add Stat Filter" input verified from [SF-DUMP]:
+            //   SF       = ms.2.3.1.0.0.1.2.1
+            //   SF.0.1.1 = ms.2.3.1.0.0.1.2.1.0.1.1  r=(8,408,334x14)
+            if (!_deliriumStatTyped && CanAct(260))
+            {
+                if (statBox != null && statBox.IsVisible)
+                {
+                    var msRect = ms.GetClientRect();
+                    var sr = statBox.GetClientRect();
+                    float viewportTop = msRect.Y + msRect.Height * 0.21f;
+                    float viewportBottom = msRect.Y + msRect.Height * 0.88f;
+                    if (sr.Center.Y > viewportBottom)
+                    {
+                        ClickFilterScrollbarDown(gc, ms);
+                        MarkAction();
+                        Status = "MapTrade: scrolling Stat Filters into view";
+                        return MapTradeResult.InProgress;
+                    }
+                    if (sr.Center.Y < viewportTop)
+                    {
+                        ClickFilterScrollbarUp(gc, ms);
+                        MarkAction();
+                        Status = "MapTrade: scrolling Stat Filters into view";
+                        return MapTradeResult.InProgress;
+                    }
+
+                    var clickPt = new Vector2(gc.Window.GetWindowRectangle().X + sr.Center.X, gc.Window.GetWindowRectangle().Y + sr.Center.Y);
+                    _log?.Invoke($"[MapTrade][DIAG] Typing 'Area contains a Mirror of Delirium' into SF.0.1.1 r=({sr.X:F0},{sr.Y:F0},{sr.Width:F0}x{sr.Height:F0})");
+                    if (BotInput.ClickAndTypeText(clickPt, "Area contains a Mirror of Delirium"))
+                    {
+                        _deliriumStatTyped = true;
+                        MarkAction();
+                        Status = "MapTrade: typing 'Area contains a Mirror of Delirium' stat filter";
+                    }
+                }
+            }
+            return MapTradeResult.InProgress;
+        }
+
+        /// <summary>
+        /// Finds the "Explicit Area contains a Mirror of Delirium" autocomplete dropdown option,
+        /// strictly skipping the input box itself as well as Fractured and Enchant variants.
+        /// </summary>
+        private static Element? FindExplicitDeliriumStatOption(Element root, SharpDX.RectangleF inputBoxRect)
+        {
+            var candidates = new List<(Element El, bool HasExplicit, float TopY)>();
+            Walk(root, 0);
+            if (candidates.Count == 0) return null;
+
+            // Prefer explicit tag match; otherwise take the topmost dropdown row (Explicit is always #1)
+            var best = candidates
+                .OrderByDescending(c => c.HasExplicit)
+                .ThenBy(c => c.TopY)
+                .First();
+            return best.El;
+
+            void Walk(Element el, int depth)
+            {
+                if (el == null || !el.IsVisible || depth > 18) return;
+                var t = el.TextNoTags?.Trim();
+                if (!string.IsNullOrEmpty(t)
+                    && t.Contains("Area contains a Mirror of Delirium", StringComparison.OrdinalIgnoreCase))
+                {
+                    var r = el.GetClientRect();
+                    bool overlapsInput = inputBoxRect.Width > 0
+                        && MathF.Abs(r.Center.Y - inputBoxRect.Center.Y) <= MathF.Max(8f, inputBoxRect.Height * 0.7f);
+                    if (!overlapsInput && r.Width >= 40 && r.Height >= 6 && r.Height <= 36)
+                    {
+                        var rowTexts = new List<string>();
+                        if (el.Parent != null) CollectTexts(el.Parent, rowTexts, 0, 3);
+                        else rowTexts.Add(t);
+                        string combined = string.Join(" ", rowTexts);
+
+                        bool isForbidden = combined.Contains("Fractured", StringComparison.OrdinalIgnoreCase)
+                            || combined.Contains("Enchant", StringComparison.OrdinalIgnoreCase);
+                        if (!isForbidden)
+                        {
+                            bool isExplicit = combined.Contains("Explicit", StringComparison.OrdinalIgnoreCase);
+                            candidates.Add((el, isExplicit, r.Y));
+                        }
+                    }
+                }
+                var kids = el.Children;
+                if (kids != null)
+                {
+                    for (int i = 0; i < kids.Count; i++)
+                        Walk(kids[i], depth + 1);
+                }
+            }
+        }
+
+        private static Element? FindVisibleElementContainingText(Element root, string substr, int depth = 0, int maxDepth = 14)
+        {
+            if (root == null || !root.IsVisible || depth > maxDepth) return null;
+            var t = root.TextNoTags?.Trim();
+            if (!string.IsNullOrEmpty(t) && t.Contains(substr, StringComparison.OrdinalIgnoreCase))
+                return root;
+            var kids = root.Children;
+            if (kids != null)
+            {
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    var found = FindVisibleElementContainingText(kids[i], substr, depth + 1, maxDepth);
+                    if (found != null) return found;
+                }
+            }
+            return null;
         }
 
         private MapTradeResult TickClickSearch(GameController gc)
@@ -650,7 +964,7 @@ namespace AutoExile.Systems
                 return MapTradeResult.InProgress;
             }
 
-            if (!CanAct(550)) return MapTradeResult.InProgress;
+            if (!CanAct(450)) return MapTradeResult.InProgress;
 
             var searchBtn = FindBottomSearchButton(ms);
             if (searchBtn == null)
@@ -663,7 +977,7 @@ namespace AutoExile.Systems
             _searchAttempts++;
             _scrollAttempts = 0;
             BotInput.Click(ToAbsCenter(gc, searchBtn));
-            _lastActionAt = DateTime.Now;
+            MarkAction();
             SetState(TradeState.WaitResults, $"MapTrade: waiting for T{_minTier}-T{_maxTier} search results");
             return MapTradeResult.InProgress;
         }
@@ -671,8 +985,20 @@ namespace AutoExile.Systems
         private MapTradeResult TickWaitResults(GameController gc)
         {
             var mr = gc.IngameState?.IngameUi?.MarketSearchResultsPanel;
-            if (mr?.IsVisible == true && StateElapsed >= 2.0f)
+            if (mr?.IsVisible == true && StateElapsed >= 1.15f)
             {
+                // Detect 429 / rate-limit throttling banner in Market results and back off cleanly
+                var mrTexts = new List<string>();
+                CollectTexts(mr, mrTexts, 0, 5);
+                if (mrTexts.Any(t => t.Contains("rate limit", StringComparison.OrdinalIgnoreCase) ||
+                                     t.Contains("too many", StringComparison.OrdinalIgnoreCase) ||
+                                     t.Contains("please wait", StringComparison.OrdinalIgnoreCase)))
+                {
+                    _rateLimitUntil = DateTime.Now.AddSeconds(5.0);
+                    _log?.Invoke("[MapTrade] Market 429/rate-limit message detected — backing off 5.0s");
+                    SetState(TradeState.ClickSearch, "MapTrade: rate-limit backoff (5s)");
+                    return MapTradeResult.InProgress;
+                }
                 var resultsContainer = FindSearchResultsPanel(mr);
                 var rowsContainer = resultsContainer?.GetChildFromIndices(3, 1, 0);
                 if (rowsContainer?.Children != null && rowsContainer.Children.Count > 0)
@@ -747,6 +1073,8 @@ namespace AutoExile.Systems
                 if (l.Tier < _minTier || l.Tier > _maxTier) continue;
                 if (string.IsNullOrWhiteSpace(l.Seller) || _triedSellers.Contains(l.Seller)) continue;
                 if (_unavailableCurrencies.Contains(l.Currency)) continue;
+                // Only travel for Chaos Orb listings when carrying Chaos so we never fail on Chromatics/etc.
+                if (!l.Currency.Contains("Chaos", StringComparison.OrdinalIgnoreCase)) continue;
                 if (!IsAllowedCurrencyPrice(l.Currency, l.Qty, _maxChaosPerMap)) continue;
                 if (l.GoldFee > MaxGoldFeePerMap) continue;
                 if (currentGold - l.GoldFee < _minGoldReserve) continue;
@@ -787,7 +1115,12 @@ namespace AutoExile.Systems
                 _preTeleportAreaHash = gc.IngameState?.Data?.CurrentAreaHash ?? 0;
                 _mapsBoughtOnSeller = 0;
                 _consecutiveBuyFailsOnSeller = 0;
+                _soldOutSkipsOnSeller = 0;
                 _triedMerchantItemAddrs.Clear();
+                _triedMerchantTabs.Clear();
+                _merchantTabsSwitchedCount = 0;
+                _tabSwitchedAt = DateTime.MinValue;
+                _pendingItemAbsPos = Vector2.Zero;
 
                 var absBtn = ToAbsCenter(gc, pick.Btn);
                 BotInput.Click(absBtn);
@@ -797,14 +1130,30 @@ namespace AutoExile.Systems
                 return MapTradeResult.InProgress;
             }
 
-            // No eligible listing visible in current scroll viewport — try scrolling down up to 10 times
-            if (_scrollAttempts < 10)
+            // No eligible listing visible in current scroll viewport — scroll TOWARD the remaining eligible listings!
+            if (_scrollAttempts < 24 && eligibleRows.Count > 0)
+            {
+                bool anyBelow = eligibleRows.Any(l => l.TravelButton!.GetClientRect().Center.Y > vpRect.Bottom - 8);
+                bool anyAbove = eligibleRows.Any(l => l.TravelButton!.GetClientRect().Center.Y < vpRect.Top + 8);
+                if (anyBelow || anyAbove)
+                {
+                    _scrollAttempts++;
+                    int delta = anyBelow ? -480 : 480;
+                    var winRect = gc.Window.GetWindowRectangle();
+                    var scrollPos = new Vector2(winRect.X + vpRect.Center.X, winRect.Y + vpRect.Center.Y);
+                    BotInput.ScrollWheel(scrollPos, delta);
+                    MarkAction();
+                    Status = $"MapTrade: scrolling {(anyBelow ? "down" : "up")} to eligible listings ({_scrollAttempts}/24)";
+                    return MapTradeResult.InProgress;
+                }
+            }
+            else if (_scrollAttempts < 10)
             {
                 _scrollAttempts++;
                 var winRect = gc.Window.GetWindowRectangle();
                 var scrollPos = new Vector2(winRect.X + vpRect.Center.X, winRect.Y + vpRect.Center.Y);
-                BotInput.ScrollWheel(scrollPos, -360);
-                _lastActionAt = DateTime.Now;
+                BotInput.ScrollWheel(scrollPos, -420);
+                MarkAction();
                 Status = $"MapTrade: scrolling listings ({_scrollAttempts}/10)";
                 return MapTradeResult.InProgress;
             }
@@ -845,6 +1194,7 @@ namespace AutoExile.Systems
             if (ui?.PurchaseWindow?.IsVisible == true)
             {
                 _sellersVisited++;
+                _loggedDumpSampleOnSeller = false;
                 SetState(TradeState.InspectMerchantItem, $"MapTrade: browsing {_currentSeller}'s Merchant tab");
                 return MapTradeResult.InProgress;
             }
@@ -852,6 +1202,7 @@ namespace AutoExile.Systems
             if (curHash != 0 && curHash != _preTeleportAreaHash && gc.Area?.CurrentArea?.IsHideout == true)
             {
                 _sellersVisited++;
+                _loggedDumpSampleOnSeller = false;
                 SetState(TradeState.WaitMerchantWindow, $"MapTrade: arrived at {_currentSeller}'s hideout — waiting for Merchant tab");
                 return MapTradeResult.InProgress;
             }
@@ -915,33 +1266,110 @@ namespace AutoExile.Systems
                 return MapTradeResult.InProgress;
             }
 
-            if (!CanAct(220)) return MapTradeResult.InProgress;
+            if (!BotInput.CanAct) return MapTradeResult.InProgress;
 
             var candidate = FindNextCandidateMapInPurchaseWindow(pw);
             if (candidate == null)
             {
                 // PurchaseWindow often renders visibly ~0.5-1.5s BEFORE server items hydrate into its slots!
-                if (_mapsBoughtOnSeller == 0 && StateElapsed < 2.2f)
+                if (_mapsBoughtOnSeller == 0 && _merchantTabsSwitchedCount == 0 && StateElapsed < 1.35f)
                 {
                     Status = $"MapTrade: waiting for {_currentSeller}'s Merchant tab items ({StateElapsed:F1}s)";
                     return MapTradeResult.InProgress;
                 }
+                if (_merchantTabsSwitchedCount > 0 && (DateTime.Now - _tabSwitchedAt).TotalSeconds < 0.55)
+                {
+                    Status = $"MapTrade: hydrating {_currentSeller}'s sibling Merchant tab #{_merchantTabsSwitchedCount}";
+                    return MapTradeResult.InProgress;
+                }
+
+                // Check if this seller has MORE visible Merchant tabs with matching maps!
+                int maxExtraTabs = _mapsBoughtOnSeller > 0 ? 9 : 5;
+                if (_merchantTabsSwitchedCount < maxExtraTabs)
+                {
+                    var nextTab = FindNextUntriedMerchantTab(pw);
+                    if (nextTab != null)
+                    {
+                        // Wait for action cooldown instead of abandoning the seller's remaining tabs!
+                        if (!CanAct(160))
+                            return MapTradeResult.InProgress;
+
+                        _triedMerchantTabs.Add(nextTab.Value.Key);
+                        if (BotInput.Click(ToAbsCenter(gc, nextTab.Value.Element)))
+                        {
+                            _merchantTabsSwitchedCount++;
+                            _tabSwitchedAt = DateTime.Now;
+                            MarkAction();
+                            _log?.Invoke($"[MapTrade] Checking {_currentSeller}'s sibling Merchant tab '{nextTab.Value.Label}' ({_merchantTabsSwitchedCount}/{maxExtraTabs}) for more matching maps");
+                            Status = $"MapTrade: checking seller tab '{nextTab.Value.Label}'";
+                            return MapTradeResult.InProgress;
+                        }
+                        return MapTradeResult.InProgress;
+                    }
+                }
+
                 var (entCount, mapCount, mapSummary, tabSummary) = CountPurchaseWindowEntities(pw);
-                _log?.Invoke($"[MapTrade] No more eligible T{_minTier}-T{_maxTier} maps in {_currentSeller}'s tab (bought {_mapsBoughtOnSeller} here, {_mapsBought}/{_targetBatchCount} total, pwEntities={entCount}, pwMaps={mapCount} [{mapSummary}], pwTabs=[{tabSummary}])");
-                SetState(TradeState.ReturnHome, "MapTrade: seller tab finished — returning home");
+                _log?.Invoke($"[MapTrade] No more eligible T{_minTier}-T{_maxTier} maps in {_currentSeller}'s stash (bought {_mapsBoughtOnSeller} here across {_merchantTabsSwitchedCount + 1} tab(s), {_mapsBought}/{_targetBatchCount} total, pwEntities={entCount}, pwMaps={mapCount} [{mapSummary}], pwTabs=[{tabSummary}])");
+                SetState(TradeState.ReturnHome, "MapTrade: seller stash finished — returning home");
                 return MapTradeResult.InProgress;
             }
 
             _pendingItemAddr = candidate.Value.Address;
             _pendingItemAbsPos = ToAbsCenter(gc, candidate.Value.Element);
             _pendingItemTier = candidate.Value.Tier;
-            _triedMerchantItemAddrs.Add(_pendingItemAddr);
 
-            // Clear clipboard and hover + Ctrl+C to read the EXACT item price note BEFORE clicking!
+            // INSTANT MEMORY DUMP PATH: if Base.PublicPrice / Tooltip already gave us a verified safe price,
+            // skip HoverAndCopy + Ctrl+C completely and go straight to click-click-click!
+            if (candidate.Value.MemoryPriceVerified)
+            {
+                if (_unavailableCurrencies.Contains(candidate.Value.CurrencyNorm))
+                {
+                    _triedMerchantItemAddrs.Add(_pendingItemAddr);
+                    return MapTradeResult.InProgress;
+                }
+
+                // If carrying Chaos in inventory (no paid Currency tab), return home cleanly to refill 200c
+                // instead of wasting clicks when remaining inventory Chaos < next map price!
+                if (_startedWithInvChaos && candidate.Value.CurrencyNorm.Equals("Chaos Orb", StringComparison.OrdinalIgnoreCase))
+                {
+                    int invChaosNow = StashSystem.CountInventoryItems(gc, "CurrencyRerollRare");
+                    if (invChaosNow < (int)Math.Ceiling(candidate.Value.PriceQty))
+                    {
+                        if (_mapsBought > 0)
+                        {
+                            NeedsChaosRefill = true;
+                            _log?.Invoke($"[MapTrade] Inventory Chaos low ({invChaosNow}c < {candidate.Value.PriceQty:0.#}c) after buying {_mapsBought} maps — returning home to stash & refill 200c!");
+                            SetState(TradeState.ReturnHome, $"MapTrade: refilling Chaos ({_mapsBought} bought)");
+                            return MapTradeResult.InProgress;
+                        }
+                    }
+                }
+
+                int minServerGapMs = 125 + _nextActionJitterMs;
+                if ((DateTime.Now - _lastServerBuyAt).TotalMilliseconds < minServerGapMs)
+                    return MapTradeResult.InProgress;
+
+                _triedMerchantItemAddrs.Add(_pendingItemAddr);
+                _pendingVerifiedPrice = candidate.Value.PriceDesc;
+                _pendingVerifiedCurrency = candidate.Value.CurrencyNorm;
+                _preBuyQualifiedCount = CountQualifiedMapsInInventory(gc);
+                _preBuyTotalMapsCount = StashSystem.GetUsableInventoryMaps(gc).Count;
+                _preBuyInvChaos = StashSystem.CountInventoryItems(gc, "CurrencyRerollRare");
+
+                if (BotInput.CtrlClick(_pendingItemAbsPos))
+                {
+                    _lastServerBuyAt = DateTime.Now;
+                    MarkAction();
+                    SetState(TradeState.WaitBuyConfirm, $"MapTrade: fast-buying T{_pendingItemTier} map ({_pendingVerifiedPrice})");
+                }
+                return MapTradeResult.InProgress;
+            }
+
+            _triedMerchantItemAddrs.Add(_pendingItemAddr);
+            // Fallback when memory PublicPrice is unavailable: hover + Ctrl+C (0 server packets) to verify exact Note!
             ClearClipboard();
             if (BotInput.HoverAndCopy(_pendingItemAbsPos))
             {
-                _lastActionAt = DateTime.Now;
                 SetState(TradeState.VerifyMerchantItemPrice, $"MapTrade: verifying price of T{_pendingItemTier} map");
             }
             return MapTradeResult.InProgress;
@@ -949,13 +1377,13 @@ namespace AutoExile.Systems
 
         private MapTradeResult TickVerifyMerchantItemPrice(GameController gc)
         {
-            if (StateElapsed < 0.14f)
+            if (StateElapsed < 0.04f)
                 return MapTradeResult.InProgress;
 
             string clip = ReadClipboardText();
             if (string.IsNullOrWhiteSpace(clip))
             {
-                if (StateElapsed < 0.55f)
+                if (StateElapsed < 0.45f)
                     return MapTradeResult.InProgress;
 
                 _log?.Invoke($"[MapTrade] Could not read item price tooltip for T{_pendingItemTier} map — skipping for safety");
@@ -977,15 +1405,23 @@ namespace AutoExile.Systems
                 return MapTradeResult.InProgress;
             }
 
-            // Verified 100% safe! Buy with Ctrl+LeftClick!
+            // Pace ONLY actual server buy clicks (>= 130ms + jitter between server purchases) — instant after HoverAndCopy!
+            int minServerGapMs = 130 + _nextActionJitterMs;
+            if (!BotInput.CanAct || (DateTime.Now - _lastServerBuyAt).TotalMilliseconds < minServerGapMs)
+                return MapTradeResult.InProgress;
+
+            // Verified 100% safe! Cursor is already hovering on _pendingItemAbsPos right after HoverAndCopy
+            // so OS CtrlClick moves 0px and registers reliably on PoE 3.30 PurchaseWindow!
             _pendingVerifiedPrice = priceDesc;
             _pendingVerifiedCurrency = currencyNorm;
             _preBuyQualifiedCount = CountQualifiedMapsInInventory(gc);
             _preBuyTotalMapsCount = StashSystem.GetUsableInventoryMaps(gc).Count;
+            _preBuyInvChaos = StashSystem.CountInventoryItems(gc, "CurrencyRerollRare");
 
             if (BotInput.CtrlClick(_pendingItemAbsPos))
             {
-                _lastActionAt = DateTime.Now;
+                _lastServerBuyAt = DateTime.Now;
+                MarkAction();
                 SetState(TradeState.WaitBuyConfirm, $"MapTrade: buying T{_pendingItemTier} map ({priceDesc})");
             }
             return MapTradeResult.InProgress;
@@ -995,31 +1431,71 @@ namespace AutoExile.Systems
         {
             int curQualified = CountQualifiedMapsInInventory(gc);
             int curTotalMaps = StashSystem.GetUsableInventoryMaps(gc).Count;
-            bool bought = curQualified > _preBuyQualifiedCount || curTotalMaps > _preBuyTotalMapsCount;
+            int curInvChaos = StashSystem.CountInventoryItems(gc, "CurrencyRerollRare");
+            bool bought = curQualified > _preBuyQualifiedCount
+                || curTotalMaps > _preBuyTotalMapsCount
+                || (_startedWithInvChaos && _preBuyInvChaos > 0 && curInvChaos < _preBuyInvChaos);
 
             if (bought)
             {
                 _mapsBought++;
                 _mapsBoughtOnSeller++;
                 _consecutiveBuyFailsOnSeller = 0;
-                _log?.Invoke($"[MapTrade] Bought T{_pendingItemTier} map #{_mapsBought}/{_targetBatchCount} for {_pendingVerifiedPrice} (gold={GetGold(gc)})");
+                int chaosSpent = Math.Max(0, _preBuyInvChaos - curInvChaos);
+                if (chaosSpent == 0 && _pendingVerifiedCurrency.Contains("Chaos", StringComparison.OrdinalIgnoreCase))
+                {
+                    var mPrice = System.Text.RegularExpressions.Regex.Match(_pendingVerifiedPrice, @"^\s*(\d+)");
+                    if (mPrice.Success && int.TryParse(mPrice.Groups[1].Value, out int parsedC))
+                        chaosSpent = parsedC;
+                }
+                OnMapPurchased?.Invoke(1, chaosSpent);
+                _log?.Invoke($"[MapTrade] Bought T{_pendingItemTier} map #{_mapsBought}/{_targetBatchCount} for {_pendingVerifiedPrice} (spent={chaosSpent}c, invChaos={curInvChaos}c, gold={GetGold(gc)})");
+                if (_startedWithInvChaos && _mapsBought < _targetBatchCount && curInvChaos < 10)
+                {
+                    NeedsChaosRefill = true;
+                    _log?.Invoke($"[MapTrade] Inventory Chaos depleted ({curInvChaos}c left) after {_mapsBought} maps — returning home to stash & refill 200c!");
+                    SetState(TradeState.ReturnHome, $"MapTrade: refilling Chaos ({_mapsBought} bought)");
+                    return MapTradeResult.InProgress;
+                }
                 SetState(TradeState.InspectMerchantItem, $"MapTrade: bought {_mapsBought}/{_targetBatchCount} maps");
                 return MapTradeResult.InProgress;
             }
 
-            if (StateElapsed < 1.55f)
+            var pw = gc.IngameState?.IngameUi?.PurchaseWindow;
+            bool stillInTab = pw?.IsVisible == true && IsItemStillInPurchaseWindow(pw, _pendingItemAddr);
+            bool soldBanner = StateElapsed >= 0.22f && HasLotSoldOrUnavailableNotice(gc);
+
+            // Fast recovery when another player already bought this lot before our click landed:
+            // Wait 0.55s so PlayerInventories has time to reflect our own purchase before assuming another player bought it!
+            if ((StateElapsed >= 0.55f && !stillInTab) || soldBanner)
+            {
+                _soldOutSkipsOnSeller++;
+                _log?.Invoke($"[MapTrade] Lot already sold/removed by another player on {_currentSeller} (skip #{_soldOutSkipsOnSeller}) — trying next map");
+                if (_soldOutSkipsOnSeller >= 6)
+                {
+                    _soldOutSkipsOnSeller = 0;
+                    SetState(TradeState.ReturnHome, "MapTrade: seller tab picked clean — next seller");
+                }
+                else
+                {
+                    SetState(TradeState.InspectMerchantItem, "MapTrade: lot already sold — picking next map");
+                }
+                return MapTradeResult.InProgress;
+            }
+
+            if (StateElapsed < 1.25f)
             {
                 // PoE 3.27+/3.30 bait-and-switch protection: buying a second map at a different price
                 // in the same seller's Merchant tab shows a confirmation popup ("Confirm" / "Purchase" / "Accept").
                 // Because ValidateCopiedMapText ALREADY verified price <= _maxChaosPerMap, click Confirm once!
-                if (StateElapsed >= 0.35f && CanAct(450))
+                if (StateElapsed >= 0.18f && CanAct(180))
                 {
                     var confirmBtn = FindBuyConfirmPopupButton(gc);
                     if (confirmBtn != null)
                     {
                         var btnPos = ToAbsCenter(gc, confirmBtn);
                         BotInput.Click(btnPos);
-                        _lastActionAt = DateTime.Now;
+                        MarkAction();
                         _log?.Invoke($"[MapTrade] Confirmed price-difference popup for {_pendingVerifiedPrice}");
                         Status = $"MapTrade: confirming purchase ({_pendingVerifiedPrice})";
                     }
@@ -1027,13 +1503,28 @@ namespace AutoExile.Systems
                 return MapTradeResult.InProgress;
             }
 
-            // Purchase did not register (insufficient currency in stash, item sold, or tab locked)
+            // Real purchase failure (insufficient currency or tab lock)
             _consecutiveBuyFailsOnSeller++;
-            _log?.Invoke($"[MapTrade] Buy click did not add map (fail #{_consecutiveBuyFailsOnSeller} on {_currentSeller}, price={_pendingVerifiedPrice}, gold={GetGold(gc)}, freeSlots={CountFreeInventorySlots(gc)})");
+            bool isChaosFail = stillInTab && (
+                _pendingVerifiedCurrency.Contains("Chaos", StringComparison.OrdinalIgnoreCase) ||
+                _currentListingCurrency.Contains("Chaos", StringComparison.OrdinalIgnoreCase));
+            if (isChaosFail)
+                _totalChaosBuyFails++;
+
+            _log?.Invoke($"[MapTrade] Buy click did not add map (stillInTab={stillInTab}, fail #{_consecutiveBuyFailsOnSeller} on {_currentSeller}, chaosFails={_totalChaosBuyFails}, price={_pendingVerifiedPrice}, gold={GetGold(gc)}, freeSlots={CountFreeInventorySlots(gc)})");
+
+            if (_totalChaosBuyFails >= 2 && _mapsBought == 0)
+            {
+                RanOutOfChaos = true;
+                _unavailableCurrencies.Add("Chaos Orb");
+                _log?.Invoke("[MapTrade] Out of Chaos Orbs confirmed across 2 valid listings — returning home immediately for Faustus Divine->Chaos exchange!");
+                SetState(TradeState.ReturnHome, "MapTrade: out of Chaos — returning for Faustus exchange");
+                return MapTradeResult.InProgress;
+            }
 
             if (_consecutiveBuyFailsOnSeller >= 2)
             {
-                if (_mapsBoughtOnSeller == 0 && !string.IsNullOrEmpty(_pendingVerifiedCurrency))
+                if (stillInTab && _mapsBoughtOnSeller == 0 && !string.IsNullOrEmpty(_pendingVerifiedCurrency))
                 {
                     _unavailableCurrencies.Add(_pendingVerifiedCurrency);
                     if (!string.IsNullOrEmpty(_currentListingCurrency))
@@ -1075,7 +1566,17 @@ namespace AutoExile.Systems
             if (isHome)
             {
                 _returnHomeAttempts = 0;
+                int invChaosHome = StashSystem.CountInventoryItems(gc, "CurrencyRerollRare");
+                if (_startedWithInvChaos && _mapsBought > 0 && _mapsBought < _targetBatchCount && invChaosHome < _maxChaosPerMap)
+                {
+                    NeedsChaosRefill = true;
+                    _log?.Invoke($"[MapTrade] Back home with {_mapsBought}/{_targetBatchCount} maps and {invChaosHome}c in inv (< {_maxChaosPerMap}c) — pausing for stash & 200c refill");
+                    return BeginFinish(gc, true, "");
+                }
+
                 bool needMore = _mapsBought < _targetBatchCount
+                    && !RanOutOfChaos
+                    && !NeedsChaosRefill
                     && _sellersVisited < MaxSellersPerSession
                     && CountFreeInventorySlots(gc) > MinFreeInventorySlots
                     && GetGold(gc) >= _minGoldReserve
@@ -1154,14 +1655,34 @@ namespace AutoExile.Systems
 
             if (title == null || tier <= 0) return null;
 
-            // Reject non-standard / unique maps based on map title only
+            // Reject non-standard / unique / influenced maps based on map title and mod lines
             if (title.Contains("Blighted", StringComparison.OrdinalIgnoreCase)
                 || title.Contains("Blight-ravaged", StringComparison.OrdinalIgnoreCase)
                 || title.Contains("Synthesised", StringComparison.OrdinalIgnoreCase)
                 || title.Contains("Nightmare Map", StringComparison.OrdinalIgnoreCase)
+                || title.Contains("Shaper Guardian", StringComparison.OrdinalIgnoreCase)
+                || title.Contains("Elder Guardian", StringComparison.OrdinalIgnoreCase)
+                || title.Contains("Originator", StringComparison.OrdinalIgnoreCase)
                 || KnownUniqueMapSubstrings.Any(u => title.Contains(u, StringComparison.OrdinalIgnoreCase)))
             {
                 return null;
+            }
+
+            if (_requireDeliriumMirror)
+            {
+                var combined = string.Join("\n", texts);
+                if (combined.Contains("Unidentified", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("% Delirious", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("Area is influenced by", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("Map is occupied by", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("Elder Item", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("Shaper Item", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("Originator", StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+                if (_modChecker != null && !_modChecker.IsSafeText(combined, out _))
+                    return null;
             }
 
             // Price quantity + currency + Gold fee + seller
@@ -1461,11 +1982,77 @@ namespace AutoExile.Systems
             return null;
         }
 
-        private (Element Element, long Address, int Tier)? FindNextCandidateMapInPurchaseWindow(Element pw)
+        private readonly record struct MerchantCandidate(
+            Element Element,
+            long Address,
+            int Tier,
+            bool MemoryPriceVerified,
+            double PriceQty,
+            string CurrencyNorm,
+            string PriceDesc);
+
+        private bool TryExtractMemoryPrice(Element el, Entity ent, out double qty, out string currencyNorm, out string priceDesc, out string source, out string rawDiag)
         {
-            (Element Element, long Address, int Tier)? best = null;
+            qty = 0;
+            currencyNorm = "";
+            priceDesc = "";
+            source = "";
+            rawDiag = "";
+
+            string pubPrice = "";
+            try
+            {
+                if (ent.TryGetComponent<Base>(out var baseComp))
+                    pubPrice = baseComp?.PublicPrice?.Trim() ?? "";
+            }
+            catch { }
+
+            string tipText = "";
+            try { tipText = el.Tooltip?.TextNoTags?.Trim() ?? ""; } catch { }
+
+            rawDiag = $"pub='{pubPrice}', tipLen={tipText.Length}";
+
+            // 1. Direct Base.PublicPrice from entity memory (0ms, zero hovers!)
+            if (!string.IsNullOrEmpty(pubPrice))
+            {
+                var m = RawBuyoutRegex.Match(pubPrice);
+                if (!m.Success)
+                    m = InlinePriceRegex.Match(pubPrice);
+                if (m.Success
+                    && double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out qty)
+                    && qty > 0)
+                {
+                    currencyNorm = NormalizeCurrencyName(m.Groups[2].Value.Trim());
+                    priceDesc = $"{qty}x {currencyNorm}";
+                    source = "Base.PublicPrice";
+                    return true;
+                }
+            }
+
+            // 2. Secondary in-memory source: cached element tooltip text (if hydrated)
+            if (!string.IsNullOrEmpty(tipText))
+            {
+                var m = NotePriceRegex.Match(tipText);
+                if (!m.Success) m = RawBuyoutRegex.Match(tipText);
+                if (m.Success
+                    && double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out qty)
+                    && qty > 0)
+                {
+                    currencyNorm = NormalizeCurrencyName(m.Groups[2].Value.Trim());
+                    priceDesc = $"{qty}x {currencyNorm}";
+                    source = "Tooltip";
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private MerchantCandidate? FindNextCandidateMapInPurchaseWindow(Element pw)
+        {
+            (MerchantCandidate Cand, float SortScore)? best = null;
             Walk(pw, 0);
-            return best;
+            return best?.Cand;
 
             void Walk(Element el, int depth)
             {
@@ -1475,16 +2062,86 @@ namespace AutoExile.Systems
                 if (ent != null && ent.Address != 0 && !_triedMerchantItemAddrs.Contains(ent.Address))
                 {
                     int tier = StashSystem.GetMapTier(ent);
-                    if (ent.Path != null && ent.Path.Contains("Maps/MapKey", StringComparison.OrdinalIgnoreCase)
+                    bool eligible = ent.Path != null && ent.Path.Contains("Maps/MapKey", StringComparison.OrdinalIgnoreCase)
                         && tier >= _minTier && tier <= _maxTier
                         && !StashSystem.IsCorruptedItem(ent)
-                        && !(ent.TryGetComponent<Mods>(out var mods) && mods.ItemRarity == ItemRarity.Unique))
+                        && !MapModChecker.IsMirroredMap(ent)
+                        && !MapModChecker.HasMapInfluence(ent)
+                        && !(ent.TryGetComponent<Mods>(out var mods) && mods.ItemRarity == ItemRarity.Unique);
+
+                    if (eligible && _requireDeliriumMirror)
                     {
-                        var r = el.GetClientRect();
-                        if (r.Width >= 10 && r.Height >= 10)
+                        // 0-ms in-memory filter: identified Rare, NOT Mirrored/Unid/Influenced/Delirious,
+                        // has Mirror of Delirium, safe for build, and meets MinPackSize!
+                        // For 4-5 mod maps that will be Exalt-slammed to 6 mods, allow >= 14% pack size.
+                        int packSize = MapModChecker.GetPackSize(ent);
+                        bool hasMods = ent.TryGetComponent<Mods>(out var dMods);
+                        bool isId = hasMods && dMods!.Identified;
+                        bool isRare = hasMods && dMods!.ItemRarity == ItemRarity.Rare;
+                        int explicitCount = dMods?.ExplicitMods?.Count ?? 6;
+                        int effectiveMinPack = explicitCount < 6 ? Math.Min(_minPackSize, 14) : _minPackSize;
+                        bool hasMirror = isId && MapModChecker.HasDeliriumMirrorMod(ent);
+                        bool isDelirious = MapModChecker.IsDeliriousMap(ent);
+                        bool packOk = effectiveMinPack <= 0 || packSize <= 0 || packSize >= effectiveMinPack;
+                        bool isSafe = _modChecker == null || _modChecker.IsSafe(ent);
+                        bool okDeli = isId && isRare && hasMirror && !isDelirious && packOk && isSafe;
+                        if (!okDeli)
                         {
-                            if (best == null || tier > best.Value.Tier)
-                                best = (el, ent.Address, tier);
+                            if (isRare && isId)
+                            {
+                                var reasons = new List<string>();
+                                if (!hasMirror) reasons.Add("noMirror");
+                                if (isDelirious) reasons.Add("delirious");
+                                if (!packOk) reasons.Add($"pack={packSize}%<{effectiveMinPack}%");
+                                if (!isSafe) reasons.Add("unsafeMod");
+                                _log?.Invoke($"[MapTrade][DIAG] Skipped Rare T{tier} in {_currentSeller}'s tab: {string.Join(",", reasons)} (pack={packSize}%, mods={explicitCount})");
+                            }
+                            _triedMerchantItemAddrs.Add(ent.Address);
+                            eligible = false;
+                        }
+                    }
+
+                    if (eligible)
+                    {
+                        bool memPriceOk = false;
+                        double pQty = 0;
+                        string pCur = "";
+                        string pDesc = "";
+
+                        if (TryExtractMemoryPrice(el, ent, out pQty, out pCur, out pDesc, out var pSrc, out var rawDiag))
+                        {
+                            if (!_loggedDumpSampleOnSeller)
+                            {
+                                _loggedDumpSampleOnSeller = true;
+                                _log?.Invoke($"[MapTrade][DUMP] {_currentSeller} memory price HIT via {pSrc}: {pDesc} ({rawDiag})");
+                            }
+                            if (!IsAllowedCurrencyPrice(pCur, pQty, _maxChaosPerMap))
+                            {
+                                _log?.Invoke($"[MapTrade][DUMP] Instant-skipping T{tier} map: price '{pDesc}' > {_maxChaosPerMap}c (0 hovers)");
+                                _triedMerchantItemAddrs.Add(ent.Address);
+                                eligible = false;
+                            }
+                            else
+                            {
+                                memPriceOk = true;
+                            }
+                        }
+                        else if (!_loggedDumpSampleOnSeller)
+                        {
+                            _loggedDumpSampleOnSeller = true;
+                            _log?.Invoke($"[MapTrade][DUMP] {_currentSeller} memory price MISS ({rawDiag}) — using safe HoverAndCopy fallback");
+                        }
+
+                        if (eligible)
+                        {
+                            var r = el.GetClientRect();
+                            if (r.Width >= 10 && r.Height >= 10)
+                            {
+                                // Order top-to-bottom, left-to-right for ultra-fast click-click-click sweeps
+                                float sortScore = tier * 100000f - (r.Y * 4f + r.X);
+                                if (best == null || sortScore > best.Value.SortScore)
+                                    best = (new MerchantCandidate(el, ent.Address, tier, memPriceOk, pQty, pCur, pDesc), sortScore);
+                            }
                         }
                     }
                 }
@@ -1496,6 +2153,108 @@ namespace AutoExile.Systems
                         Walk(kids[i], depth + 1);
                 }
             }
+        }
+
+        private (Element Element, string Label, string Key)? FindNextUntriedMerchantTab(Element pw)
+        {
+            var pwRect = pw.GetClientRect();
+            if (pwRect.Width < 50 || pwRect.Height < 50) return null;
+
+            // Anchor directly to "Select Items To Buy" row Y (+/-12px) verified live on PoE 3.30:
+            // ALL real Merchant tabs sit on that exact horizontal strip (never grid item labels like "L:82"!).
+            var anchor = FindVisibleElementByExactText(pw, "Select Items To Buy", maxDepth: 8);
+            float tabMinY, tabMaxY;
+            if (anchor != null)
+            {
+                float ay = anchor.GetClientRect().Center.Y;
+                tabMinY = ay - 12f;
+                tabMaxY = ay + 12f;
+            }
+            else
+            {
+                tabMinY = pwRect.Y + pwRect.Height * 0.08f;
+                tabMaxY = pwRect.Y + pwRect.Height * 0.24f;
+            }
+
+            var tabs = new List<(Element El, string Label, string Key, float X, int Priority)>();
+            Walk(pw, 0);
+
+            if (tabs.Count <= 1) return null;
+
+            foreach (var tab in tabs.OrderByDescending(t => t.Priority).ThenBy(t => t.X))
+            {
+                if (_triedMerchantTabs.Contains(tab.Key)) continue;
+                if (IsObviouslyOverpricedTabName(tab.Label, _maxChaosPerMap))
+                {
+                    _triedMerchantTabs.Add(tab.Key);
+                    continue;
+                }
+                return (tab.El, tab.Label, tab.Key);
+            }
+            return null;
+
+            void Walk(Element el, int depth)
+            {
+                if (el == null || !el.IsVisible || depth > 6) return;
+                var txt = el.TextNoTags?.Trim();
+                if (!string.IsNullOrEmpty(txt) && txt.Length <= 24)
+                {
+                    bool isHeaderLabel = txt.Equals("Select Items To Buy", StringComparison.OrdinalIgnoreCase)
+                        || txt.Equals("Merchant", StringComparison.OrdinalIgnoreCase)
+                        || txt.Equals("Search", StringComparison.OrdinalIgnoreCase)
+                        || txt.Equals("Highlight", StringComparison.OrdinalIgnoreCase);
+                    if (!isHeaderLabel)
+                    {
+                        var r = el.GetClientRect();
+                        if (r.X >= pwRect.X + 4 && r.Right <= pwRect.Right - 4
+                            && r.Center.Y >= tabMinY && r.Center.Y <= tabMaxY
+                            && r.Width >= 4 && r.Height >= 8 && r.Height <= 30)
+                        {
+                            string key = $"{txt}@{(int)MathF.Round(r.Center.X / 8f)}";
+                            if (!tabs.Any(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                int prio = ScoreMerchantTabName(txt);
+                                tabs.Add((el, txt, key, r.Center.X, prio));
+                            }
+                        }
+                    }
+                }
+                var kids = el.Children;
+                if (kids != null)
+                {
+                    for (int i = 0; i < kids.Count; i++)
+                        Walk(kids[i], depth + 1);
+                }
+            }
+        }
+
+        private static int ScoreMerchantTabName(string label)
+        {
+            if (string.IsNullOrWhiteSpace(label)) return 0;
+            var s = label.Trim().ToLowerInvariant();
+            if (s.Contains("map") || s.Contains("deli") || s.Contains("t16") || s.Contains("карт") || s.Contains("地图"))
+                return 30;
+            if (Regex.IsMatch(s, @"^\d+\s*c$"))
+                return 20;
+            if (s.Contains("heist") || s.Contains("blueprint") || s.Contains("watcher") || s.Contains("jewel")
+                || s.Contains("джевел") || s.Contains("unique") || s.Contains("gem") || s.Contains("flask")
+                || s.Contains("scarab") || s.Contains("essence"))
+                return -20;
+            return 5;
+        }
+
+        private static bool IsObviouslyOverpricedTabName(string label, int maxChaosPerMap)
+        {
+            if (string.IsNullOrWhiteSpace(label)) return false;
+            var s = label.Trim();
+            // e.g. "1d", "2d", "5div", "1 divine"
+            if (Regex.IsMatch(s, @"^\d+(?:\.\d+)?\s*(?:d|div|divine|mirror|mir)\b", RegexOptions.IgnoreCase))
+                return true;
+            // e.g. "50c", "100c", "40 chaos"
+            var cm = Regex.Match(s, @"^(\d+)\s*(?:c|chaos)\b", RegexOptions.IgnoreCase);
+            if (cm.Success && int.TryParse(cm.Groups[1].Value, out int chaosVal) && chaosVal > maxChaosPerMap)
+                return true;
+            return false;
         }
 
         private bool ValidateCopiedMapText(string clip, out string priceDesc, out string currencyNorm, out string rejectReason)
@@ -1519,12 +2278,69 @@ namespace AutoExile.Systems
                 rejectReason = "Corrupted map";
                 return false;
             }
+            if (Regex.IsMatch(clip, @"(?m)^Mirrored\s*$"))
+            {
+                rejectReason = "Mirrored map";
+                return false;
+            }
+            if (Regex.IsMatch(clip, @"(?m)^Unidentified\s*$"))
+            {
+                rejectReason = "Unidentified map";
+                return false;
+            }
+            if (clip.Contains("Elder Item", StringComparison.OrdinalIgnoreCase)
+                || clip.Contains("Shaper Item", StringComparison.OrdinalIgnoreCase)
+                || clip.Contains("Crusader Item", StringComparison.OrdinalIgnoreCase)
+                || clip.Contains("Redeemer Item", StringComparison.OrdinalIgnoreCase)
+                || clip.Contains("Hunter Item", StringComparison.OrdinalIgnoreCase)
+                || clip.Contains("Warlord Item", StringComparison.OrdinalIgnoreCase)
+                || clip.Contains("Area is influenced by", StringComparison.OrdinalIgnoreCase)
+                || clip.Contains("Map is occupied by", StringComparison.OrdinalIgnoreCase)
+                || clip.Contains("Originator", StringComparison.OrdinalIgnoreCase))
+            {
+                rejectReason = "Influenced map (Elder/Shaper/Conqueror/Originator)";
+                return false;
+            }
             if (clip.Contains("Blighted Map", StringComparison.OrdinalIgnoreCase)
                 || clip.Contains("Blight-ravaged", StringComparison.OrdinalIgnoreCase)
                 || clip.Contains("Nightmare Map", StringComparison.OrdinalIgnoreCase))
             {
                 rejectReason = "Blighted/Nightmare map";
                 return false;
+            }
+
+            if (_requireDeliriumMirror)
+            {
+                if (!clip.Contains("Rarity: Rare", StringComparison.OrdinalIgnoreCase))
+                {
+                    rejectReason = "not Rare (Delirium mode)";
+                    return false;
+                }
+                if (clip.Contains("% Delirious", StringComparison.OrdinalIgnoreCase))
+                {
+                    rejectReason = "already Delirious (Delirium Orbs forbidden)";
+                    return false;
+                }
+                if (!clip.Contains("Area contains a Mirror of Delirium", StringComparison.OrdinalIgnoreCase))
+                {
+                    rejectReason = "missing 'Area contains a Mirror of Delirium'";
+                    return false;
+                }
+                if (_minPackSize > 0)
+                {
+                    var pm = Regex.Match(clip, @"Monster Pack Size:\s*\+?(\d+)%", RegexOptions.IgnoreCase);
+                    int minReq = Math.Min(_minPackSize, 14); // allow 4-5 mod maps (14%+) that will be Exalt-slammed
+                    if (pm.Success && int.TryParse(pm.Groups[1].Value, out int packPct) && packPct < minReq)
+                    {
+                        rejectReason = $"Pack Size {packPct}% < min {minReq}%";
+                        return false;
+                    }
+                }
+                if (_modChecker != null && !_modChecker.IsSafeText(clip, out var badMod))
+                {
+                    rejectReason = $"unsafe mod ({badMod})";
+                    return false;
+                }
             }
 
             var tierMatch = TierRegex.Match(clip);
@@ -1708,8 +2524,64 @@ namespace AutoExile.Systems
             }
         }
 
-        private bool CanAct(int cooldownMs) =>
-            BotInput.CanAct && (DateTime.Now - _lastActionAt).TotalMilliseconds >= cooldownMs;
+        private bool CanAct(int cooldownMs)
+        {
+            // Hard anti-kick / anti-429 floor: never below 130ms + random 15-55ms jitter (~145-185ms+)
+            int effectiveMs = Math.Max(cooldownMs, 130) + _nextActionJitterMs;
+            return BotInput.CanAct && (DateTime.Now - _lastActionAt).TotalMilliseconds >= effectiveMs;
+        }
+
+        private void MarkAction()
+        {
+            _lastActionAt = DateTime.Now;
+            _nextActionJitterMs = _rng.Next(15, 55);
+        }
+
+        private static bool IsItemStillInPurchaseWindow(Element pw, long itemAddress)
+        {
+            if (pw == null || itemAddress == 0) return false;
+            bool found = false;
+            Walk(pw, 0);
+            return found;
+
+            void Walk(Element el, int depth)
+            {
+                if (found || el == null || !el.IsVisible || depth > 10) return;
+                if (el.Entity?.Address == itemAddress)
+                {
+                    found = true;
+                    return;
+                }
+                var kids = el.Children;
+                if (kids != null)
+                {
+                    for (int i = 0; i < kids.Count && !found; i++)
+                        Walk(kids[i], depth + 1);
+                }
+            }
+        }
+
+        private static bool HasLotSoldOrUnavailableNotice(GameController gc)
+        {
+            try
+            {
+                var ui = gc.IngameState?.IngameUi;
+                if (ui == null) return false;
+                if (ui.PopUpWindow?.IsVisible == true)
+                {
+                    var texts = new List<string>();
+                    CollectTexts(ui.PopUpWindow, texts, 0, 6);
+                    if (texts.Any(t => t.Contains("no longer available", StringComparison.OrdinalIgnoreCase) ||
+                                       t.Contains("already been sold", StringComparison.OrdinalIgnoreCase) ||
+                                       t.Contains("already sold", StringComparison.OrdinalIgnoreCase) ||
+                                       t.Contains("item not found", StringComparison.OrdinalIgnoreCase) ||
+                                       t.Contains("does not exist", StringComparison.OrdinalIgnoreCase)))
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
 
         private float StateElapsed => (float)(DateTime.Now - _stateEnteredAt).TotalSeconds;
 

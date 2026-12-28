@@ -352,6 +352,87 @@ namespace AutoExile.Modes.WaveFarm.Tasks
         }
 
         /// <summary>
+        /// High-priority Shrine preemption called BEFORE normal combat engages.
+        /// Ensures unclaimed Shrines in sight (<= 52g, or Divine Shrine <= 75g) are clicked FIRST
+        /// so monsters stop receiving Shrine buffs / Divine invulnerability.
+        /// </summary>
+        public WaveTaskResult TryPreemptCombatForShrine(WaveTickFrame frame)
+        {
+            var ctx = frame.Ctx;
+            var gc = ctx.Game;
+            var safety = frame.Safety;
+            if (frame.AtlasBossRush || ctx.Interaction.IsBusy) return WaveTaskResult.Continue;
+            if (safety.DodgeUrgent || safety.EffectiveHpPercent < 0.62f)
+                return WaveTaskResult.Continue;
+
+            var inter = ctx.Settings.Mechanics.Interactables;
+            if (inter == null || !inter.IsEnabled(inter.Shrines))
+                return WaveTaskResult.Continue;
+
+            var playerPos = frame.PlayerPos;
+            Entity? bestShrine = null;
+            float bestDist = float.MaxValue;
+            bool bestIsDivine = false;
+
+            void CheckShrine(Entity? s)
+            {
+                if (!IsAvailableShrine(s)) return;
+                if (InteractionSystem.IsBlacklistedTrialEntity(s!)) return;
+                bool isDivine = (s!.RenderName != null && s.RenderName.Contains("Divine", StringComparison.OrdinalIgnoreCase)) ||
+                                (s.Path != null && s.Path.Contains("Divine", StringComparison.OrdinalIgnoreCase));
+                float maxRange = isDivine ? 75f : 52f;
+                float d = Vector2.Distance(playerPos, s.GridPosNum);
+                if (d > maxRange) return;
+                if (isDivine && !bestIsDivine)
+                {
+                    bestIsDivine = true;
+                    bestDist = d;
+                    bestShrine = s;
+                }
+                else if (isDivine == bestIsDivine && d < bestDist)
+                {
+                    bestDist = d;
+                    bestShrine = s;
+                }
+            }
+
+            foreach (var s in ctx.Entities.Shrines) CheckShrine(s);
+            if (gc.EntityListWrapper?.ValidEntitiesByType != null &&
+                gc.EntityListWrapper.ValidEntitiesByType.TryGetValue(EntityType.Shrine, out var liveS))
+            {
+                foreach (var s in liveS) CheckShrine(s);
+            }
+
+            if (bestShrine == null) return WaveTaskResult.Continue;
+
+            int tries = _interactableAbortCount.GetValueOrDefault(bestShrine.Id) + 1;
+            _interactableAbortCount[bestShrine.Id] = tries;
+            if (tries > 6)
+            {
+                _failedInteractables.Add(bestShrine.Id);
+                _radar.ForgetShrine((uint)bestShrine.Id);
+                ctx.Log($"[WorldTask] Skipping stuck Shrine '{bestShrine.RenderName ?? "Shrine"}' (id={bestShrine.Id}) after 6 priority attempts");
+                return WaveTaskResult.Continue;
+            }
+
+            ctx.Combat.ForceReleaseChannel();
+            if (ctx.Interaction.InteractWithEntity(bestShrine, ctx.Navigation))
+            {
+                if (ctx.Navigation.IsNavigating)
+                    ctx.Navigation.Stop(gc);
+                _pendingInteractableId = bestShrine.Id;
+                _pendingIsStrongbox = false;
+                _pendingTargetPos = bestShrine.GridPosNum;
+                _touchProgress();
+                ctx.Log($"[WorldTask] Priority-grabbing Shrine '{bestShrine.RenderName ?? "Shrine"}'{(bestIsDivine ? " [DIVINE]" : "")} before combat (id={bestShrine.Id}, dist={bestDist:F0}g)");
+                _setStatus($"Priority Shrine: {bestShrine.RenderName}", "World:ShrinePreempt");
+                return WaveTaskResult.Handled;
+            }
+
+            return WaveTaskResult.Continue;
+        }
+
+        /// <summary>
         /// Instant on-sight Shrine (Priority #1, <= 46g) & visible Eldritch Altar (Priority #2, <= 64g)
         /// grabber called even while InCombat (when mobs are at medium/long range > 19g and HP >= 72%).
         /// </summary>
@@ -1040,7 +1121,13 @@ namespace AutoExile.Modes.WaveFarm.Tasks
                 ctx.Perf.RecordFailure("interact", string.IsNullOrEmpty(reason) ? "(unknown)" : reason);
                 int fails = _interactableFailCount.GetValueOrDefault(_pendingInteractableId) + 1;
                 _interactableFailCount[_pendingInteractableId] = fails;
-                if (fails >= 3 || string.Equals(reason, "entity gone before click", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(reason, "entity left bubble", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Transient unload (e.g. Boss Arena transition or fast dash) — never blacklist or mark done!
+                    _interactableRetryAfter[_pendingInteractableId] = DateTime.Now.AddSeconds(0.5);
+                    ctx.Log($"[WorldTask] Interactable id={_pendingInteractableId} left bubble — keeping active for retry");
+                }
+                else if (fails >= 3 || string.Equals(reason, "entity gone before click", StringComparison.OrdinalIgnoreCase))
                 {
                     _failedInteractables.Add(_pendingInteractableId);
                     if (_pendingIsStrongbox)

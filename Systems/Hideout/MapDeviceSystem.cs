@@ -20,7 +20,7 @@ namespace AutoExile.Systems
         private DateTime _lastClosePanelAt;
         private Func<Element, bool>? _mapFilter;
         private string? _inventoryFragmentPath; // fallback: right-click from inventory if stash has none
-        private const float ActionCooldownMs = 180;
+        private const float ActionCooldownMs = 60;
         private const float BasePhaseTimeoutSeconds = 30f;
         private const float BasePortalWaitTimeoutSeconds = 10f;
         /// <summary>Extra seconds added to all server-response timeouts. Synced from settings.</summary>
@@ -102,6 +102,24 @@ namespace AutoExile.Systems
         public int TargetThreadCount { get; set; }
         public Action<string>? Log { get; set; }
 
+        /// <summary>Optional callback fired when a map activates &amp; Atlas closes: (mapName, minTier, threadName, threadCount).</summary>
+        public Action<string, int, string, int>? OnMapOpened { get; set; }
+
+        /// <summary>Last known remaining stock per Thread type (updated from Map Device picker / decremented on map open).</summary>
+        private readonly Dictionary<string, int> _knownThreadStocks = new(StringComparer.OrdinalIgnoreCase);
+
+        public int GetKnownThreadStock(string? threadName)
+        {
+            if (string.IsNullOrWhiteSpace(threadName)) return -1;
+            return _knownThreadStocks.TryGetValue(threadName.Trim(), out var v) ? v : -1;
+        }
+
+        public void SetKnownThreadStock(string threadName, int count)
+        {
+            if (string.IsNullOrWhiteSpace(threadName) || count < 0) return;
+            _knownThreadStocks[threadName.Trim()] = count;
+        }
+
         // Thread slot configuration state
         private int _threadConfigActions;
         private int _threadLastSeenCount = -1;
@@ -113,6 +131,10 @@ namespace AutoExile.Systems
         private int _threadHoverSlotIndex = -1;
         private int _threadHoverTicks;
         private int _threadVerifiedSlotIndex = -1;
+        private int _threadStraySlotIndex = -1;
+        private int _consecutiveThreadVerifyFailures;
+        private bool _threadVerifyFallbackBypass;
+        private const int MaxConsecutiveThreadVerifyFailures = 2;
         private readonly HashSet<int> _threadOccupiedBeforePicker = new();
         private const int MaxThreadConfigActions = 14;
         private const int ThreadActionSettleMs = 260;
@@ -152,7 +174,7 @@ namespace AutoExile.Systems
         private const int MaxInsertAttempts = 6;
         private const int MaxActivateBounces = 3;
         private const int MaxActivateClicks = 5;
-        private const int ActivateRetryCooldownMs = 350;
+        private const int ActivateRetryCooldownMs = 150;
 
         /// <summary>
         /// After a Ctrl+click or right-click on a map/fragment, wait at least this
@@ -161,7 +183,7 @@ namespace AutoExile.Systems
         /// re-enter the select phase before slot 0 / the activate button updates,
         /// causing the bot to click again and double-load (or close the panel).
         /// </summary>
-        private const int InsertSettleMs = 360;
+        private const int InsertSettleMs = 140;
 
         // Portal spawn settle & post-click loading grace
         private DateTime? _portalFirstSeenAt;
@@ -224,6 +246,7 @@ namespace AutoExile.Systems
             _threadLastSeenCount = -1;
             _threadNoChangeClicks = 0;
             _threadPickerOpened = false;
+            _threadVerifyFallbackBypass = false;
             _threadPickerMissTicks = 0;
             _threadPickerClicked = false;
             _threadPickerPostClickTicks = 0;
@@ -478,6 +501,7 @@ namespace AutoExile.Systems
 
             // Close any lingering blocking panel (Stash, Faustus, NPC dialog, Market/Trade, Escape menu)
             // before clicking the Map Device so clicks don't land on an open overlay.
+            // Never press Escape blindly when no panel is open (that opens PoE's ESC Pause Menu!).
             bool blockingUiOpen =
                 ui.StashElement?.IsVisible == true ||
                 ui.NpcDialog?.IsVisible == true ||
@@ -485,9 +509,7 @@ namespace AutoExile.Systems
                 ui.OpenLeftPanel?.IsVisible == true ||
                 ui.OpenRightPanel?.IsVisible == true ||
                 gc.Game.IsEscapeState;
-            bool periodicDismiss = (DateTime.Now - _phaseStartTime).TotalSeconds >= 5.0 &&
-                                   (DateTime.Now - _lastClosePanelAt).TotalSeconds >= 5.0;
-            if ((blockingUiOpen && (DateTime.Now - _lastClosePanelAt).TotalMilliseconds >= 900) || periodicDismiss)
+            if (blockingUiOpen && (DateTime.Now - _lastClosePanelAt).TotalMilliseconds >= 900)
             {
                 if (BotInput.PressKey(System.Windows.Forms.Keys.Escape))
                 {
@@ -501,20 +523,172 @@ namespace AutoExile.Systems
             var device = FindMapDevice(gc);
             if (device == null)
             {
+                // During zone/hideout load transitions, entities can be temporarily null — grant 3s grace.
+                if ((DateTime.Now - _phaseStartTime).TotalSeconds < 3.0)
+                {
+                    Status = "[Open] Waiting for map device entity...";
+                    return MapDeviceResult.InProgress;
+                }
                 Status = "Map device disappeared";
                 _phase = MapDevicePhase.Idle;
                 return MapDeviceResult.Failed;
             }
 
-            // Click the device — bounds-based randomization to avoid overlapping entities
-            if (!BotInput.ClickEntity(gc, device))
+            // Click the device safely — avoid accidentally clicking an open hideout portal
+            // overlapping the Map Device (which re-enters the already completed map!).
+            if (!TryClickMapDeviceAvoidingPortals(gc, device))
             {
-                Status = "[Open] Device off screen or gate blocked";
+                Status = "[Open] Device off screen, obscured by portal, or gate blocked";
                 return MapDeviceResult.InProgress;
             }
             _lastActionTime = DateTime.Now;
             Status = "[Open] Clicking device";
             return MapDeviceResult.InProgress;
+        }
+
+        private bool TryClickMapDeviceAvoidingPortals(GameController gc, Entity device)
+        {
+            var windowRect = gc.Window.GetWindowRectangle();
+            if (!BotInput.GetEntityScreenBounds(gc, device, out var devScreen, out var halfW, out var halfH))
+                return false;
+
+            // Gather screen positions AND label rects of nearby targetable portals (TownPortal / Portal)
+            var portalScreens = new List<Vector2>();
+            var portalLabelRects = new List<SharpDX.RectangleF>();
+            try
+            {
+                foreach (var e in gc.EntityListWrapper.OnlyValidEntities)
+                {
+                    if (e == null || !e.IsValid || !e.IsTargetable || e.Id == device.Id) continue;
+                    bool isPortal = e.Type == EntityType.TownPortal ||
+                                    (e.Path != null && e.Path.Contains("Portal", StringComparison.OrdinalIgnoreCase) &&
+                                     !e.Path.Contains("MappingDevice", StringComparison.OrdinalIgnoreCase));
+                    if (!isPortal) continue;
+                    if (BotInput.GetEntityScreenBounds(gc, e, out var pScreen, out _, out _))
+                    {
+                        if (Vector2.Distance(pScreen, devScreen) < 220f)
+                            portalScreens.Add(pScreen);
+                    }
+                }
+                var allLabels = gc.IngameState.IngameUi.ItemsOnGroundLabelsVisible;
+                if (allLabels != null)
+                {
+                    foreach (var lbl in allLabels)
+                    {
+                        var item = lbl?.ItemOnGround;
+                        var el = lbl?.Label;
+                        if (item == null || el == null || !el.IsVisible || item.Id == device.Id) continue;
+                        bool isPortalLbl = item.Type == EntityType.TownPortal ||
+                                           (item.Path != null && item.Path.Contains("Portal", StringComparison.OrdinalIgnoreCase) &&
+                                            !item.Path.Contains("MappingDevice", StringComparison.OrdinalIgnoreCase));
+                        if (!isPortalLbl) continue;
+                        var pr = el.GetClientRect();
+                        if (pr.Width >= 8f && pr.Height >= 6f)
+                            portalLabelRects.Add(pr);
+                    }
+                }
+            }
+            catch (IndexOutOfRangeException) { }
+
+            bool HitsPortalLabel(Vector2 pt, float pad)
+            {
+                foreach (var pr in portalLabelRects)
+                {
+                    if (pt.X >= pr.Left - pad && pt.X <= pr.Right + pad &&
+                        pt.Y >= pr.Top - pad && pt.Y <= pr.Bottom + pad)
+                        return true;
+                }
+                return false;
+            }
+
+            // Scale portal clearance proportionally to window height (e.g. 600p vs 1080p)
+            // Keep a sensible low-res floor so 800x600 windows don't stall on 20-29px gaps.
+            float uiScale = Math.Clamp(windowRect.Height / 1080f, 0.55f, 1.5f);
+            float centerClearDist = 115f * uiScale;
+            float offsetClearDist = MathF.Max(40f * uiScale, 18f);
+
+            // Fast path: no portal near the Map Device center
+            bool centerClear = portalScreens.Count == 0 ||
+                               (portalScreens.All(p => Vector2.Distance(p, devScreen) >= centerClearDist) &&
+                                !HitsPortalLabel(devScreen, 8f));
+            if (centerClear)
+                return BotInput.ClickEntity(gc, device);
+
+            // 1) Prefer clicking the clearest point on the "Map Device" 2D world label (sampling left..right).
+            //    In PoE, a 2D ground label always wins click priority over 3D portals behind it as long as
+            //    no 2D portal label overlaps the clicked pixel.
+            try
+            {
+                var labels = gc.IngameState.IngameUi.ItemsOnGroundLabelsVisible;
+                if (labels != null)
+                {
+                    foreach (var lbl in labels)
+                    {
+                        var item = lbl?.ItemOnGround;
+                        var el = lbl?.Label;
+                        if (item == null || el == null || !el.IsVisible) continue;
+                        bool isDeviceLabel = item.Id == device.Id ||
+                                             string.Equals(item.RenderName, "Map Device", StringComparison.OrdinalIgnoreCase) ||
+                                             string.Equals(el.Text?.Trim(), "Map Device", StringComparison.OrdinalIgnoreCase) ||
+                                             (el.ChildCount > 0 && string.Equals(el.GetChildAtIndex(0)?.Text?.Trim(), "Map Device", StringComparison.OrdinalIgnoreCase));
+                        if (!isDeviceLabel) continue;
+                        var r = el.GetClientRect();
+                        if (r.Width < 12f || r.Height < 6f) continue;
+
+                        Vector2 bestLblPt = Vector2.Zero;
+                        float bestLblClear = -1f;
+                        float[] fracs = { 0.15f, 0.32f, 0.50f, 0.68f, 0.85f };
+                        foreach (var f in fracs)
+                        {
+                            var cand = new Vector2(r.Left + r.Width * f, r.Center.Y);
+                            if (HitsPortalLabel(cand, 5f)) continue;
+                            float minD = portalScreens.Count > 0 ? portalScreens.Min(p => Vector2.Distance(p, cand)) : 999f;
+                            if (minD > bestLblClear)
+                            {
+                                bestLblClear = minD;
+                                bestLblPt = cand;
+                            }
+                        }
+                        if (bestLblClear >= 0f)
+                        {
+                            BotInput.StopMovement();
+                            var absLabel = new Vector2(windowRect.X + bestLblPt.X, windowRect.Y + bestLblPt.Y);
+                            return BotInput.Click(absLabel);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 2) Otherwise choose a point on the Map Device hitbox farthest from all nearby portals
+            //    and strictly outside every portal label rect (never click within <36px of a portal!)
+            float rx = Math.Clamp(halfW * 0.72f, 18f, 56f);
+            float ry = Math.Clamp(halfH * 0.72f, 18f, 56f);
+            Vector2 bestPt = devScreen;
+            float bestMinDist = -1f;
+            float[] offsetsX = { 0f, -rx, rx, -rx * 0.6f, rx * 0.6f, -rx, rx, 0f };
+            float[] offsetsY = { -ry, -ry * 0.6f, -ry * 0.6f, ry * 0.8f, ry * 0.8f, 0f, 0f, -ry * 1.15f };
+            for (int i = 0; i < offsetsX.Length; i++)
+            {
+                var cand = new Vector2(devScreen.X + offsetsX[i], devScreen.Y + offsetsY[i]);
+                if (HitsPortalLabel(cand, 8f)) continue;
+                float minDist = portalScreens.Min(p => Vector2.Distance(p, cand));
+                if (minDist > bestMinDist)
+                {
+                    bestMinDist = minDist;
+                    bestPt = cand;
+                }
+            }
+
+            if (bestMinDist >= offsetClearDist)
+            {
+                var abs = new Vector2(windowRect.X + bestPt.X, windowRect.Y + bestPt.Y);
+                return BotInput.Click(abs);
+            }
+
+            // All offsets covered by portals — skip this tick to avoid re-entering completed map
+            Log?.Invoke($"[MapDevice] Skipping click — all offsets covered by portals (bestClear={bestMinDist:F0}px < {offsetClearDist:F0}px, winH={windowRect.Height:F0})");
+            return false;
         }
 
         // --- Phase: Select map node + insert map from stash ---
@@ -631,8 +805,8 @@ namespace AutoExile.Systems
                     }
                     else
                     {
-                        // Device panel may still be loading after a right-click — wait before retrying
-                        if ((DateTime.Now - _lastActionTime).TotalSeconds < 2.0)
+                        // Device panel may still be loading after a click — brief wait before retrying
+                        if ((DateTime.Now - _lastActionTime).TotalSeconds < 0.9)
                         {
                             Status = $"[Select] Device panel open, waiting for name to update (got: {nameEl?.Text ?? "null"})";
                             return MapDeviceResult.InProgress;
@@ -834,8 +1008,8 @@ namespace AutoExile.Systems
                     else
                     {
                         inserted = namedMapFlow
-                            ? BotInput.CtrlClick(absPos2)
-                            : BotInput.RightClick(absPos2);
+                            ? BotInput.CtrlClickUiFast(absPos2, rightClick: false)
+                            : BotInput.ClickUiFast(absPos2, rightClick: true);
                     }
                     if (inserted)
                     {
@@ -882,8 +1056,8 @@ namespace AutoExile.Systems
             else
             {
                 clicked = useCtrlClick
-                    ? BotInput.CtrlClick(absPos)
-                    : BotInput.RightClick(absPos);
+                    ? BotInput.CtrlClickUiFast(absPos, rightClick: false)
+                    : BotInput.ClickUiFast(absPos, rightClick: true);
             }
             if (!clicked)
                 return MapDeviceResult.InProgress; // gate blocked, retry next tick
@@ -1082,7 +1256,7 @@ namespace AutoExile.Systems
                 }
 
                 var absPos = new Vector2(windowRect.X + nodeCenter.X, windowRect.Y + nodeCenter.Y);
-                if (!BotInput.Click(absPos))
+                if (!BotInput.ClickUiFast(absPos))
                     return MapDeviceResult.InProgress;
 
                 _panAttempts = 0;
@@ -1131,7 +1305,7 @@ namespace AutoExile.Systems
                 var windowRect2 = gc.Window.GetWindowRectangle();
                 var clickPos = BotInput.RandomizeWithinRect(rect);
                 var absPos2 = new Vector2(windowRect2.X + clickPos.X, windowRect2.Y + clickPos.Y);
-                if (BotInput.RightClick(absPos2))
+                if (BotInput.ClickUiFast(absPos2, rightClick: true))
                 {
                     _lastActionTime = DateTime.Now;
                     _nodeClickAttempts++;
@@ -1268,7 +1442,16 @@ namespace AutoExile.Systems
             var atlas = gc.IngameState.IngameUi.Atlas;
             if (atlas?.IsVisible != true)
             {
-                // Atlas closed — portals may have spawned
+                // Atlas closed — ONLY bill consumed Threads when the target Thread slot was ACTUALLY verified!
+                bool threadVerified = WantsThreads && _threadVerifiedSlotIndex >= 0;
+                int usedThreads = threadVerified
+                    ? (_threadLastSeenCount > 0 ? Math.Min(_threadLastSeenCount, TargetThreadCount) : TargetThreadCount)
+                    : 0;
+                if (threadVerified && usedThreads > 0 && _knownThreadStocks.TryGetValue(TargetThreadName.Trim(), out int known))
+                    _knownThreadStocks[TargetThreadName.Trim()] = Math.Max(0, known - usedThreads);
+                if (_activateClicks > 0)
+                    OnMapOpened?.Invoke(TargetMapName ?? "", MinMapTier, threadVerified ? (TargetThreadName ?? "") : "", usedThreads);
+
                 _phase = MapDevicePhase.WaitForPortals;
                 _phaseStartTime = DateTime.Now;
                 _activateClicks = 0;
@@ -1281,6 +1464,19 @@ namespace AutoExile.Systems
             {
                 Status = $"Waiting for atlas to close after activate ({_activateClicks}/{MaxActivateClicks})";
                 return MapDeviceResult.InProgress;
+            }
+
+            // Hard verification gate: NEVER launch a map with 0 Threads when Threads are configured and in stock,
+            // unless we explicitly hit the consecutive fallback cap to prevent permanent hideout deadlock.
+            if (WantsThreads && TargetThreadCount > 0 && !_threadVerifyFallbackBypass)
+            {
+                int desiredThread = Math.Clamp(TargetThreadCount, 1, 8);
+                int knownStock = GetKnownThreadStock(TargetThreadName);
+                int minRequired = knownStock > 0 ? Math.Min(desiredThread, knownStock) : desiredThread;
+                if (knownStock != 0 && (_threadVerifiedSlotIndex < 0 || _threadLastSeenCount < minRequired))
+                {
+                    return FailDevice($"[Threads][VERIFY FAILED] Refusing to Activate without verified '{TargetThreadName}' x{minRequired} (verifiedSlot={_threadVerifiedSlotIndex}, count={_threadLastSeenCount}, stock={knownStock})");
+                }
             }
 
             if (_activateClicks >= MaxActivateClicks)
@@ -1359,9 +1555,9 @@ namespace AutoExile.Systems
 
                         var sRect = slot0.GetClientRect();
                         var sAbs = new Vector2(windowRect.X + sRect.Center.X, windowRect.Y + sRect.Center.Y);
-                        if (BotInput.CtrlClick(sAbs))
+                        if (BotInput.CtrlClickUiFast(sAbs, rightClick: false))
                         {
-                            _lastActionTime = DateTime.Now.AddMilliseconds(400);
+                            _lastActionTime = DateTime.Now.AddMilliseconds(220);
                             _phase = MapDevicePhase.SelectMap;
                             _phaseStartTime = DateTime.Now;
                             Status = $"Ejected incompatible map from slot 0 (requiring T{_minRequiredSlotTier}+) — re-selecting";
@@ -1379,7 +1575,8 @@ namespace AutoExile.Systems
                 return MapDeviceResult.InProgress;
             }
 
-            if (!BotInput.ClickLabel(gc, activateRect))
+            var activateAbs = new Vector2(windowRect.X + activateRect.Center.X, windowRect.Y + activateRect.Center.Y);
+            if (!BotInput.ClickUiFast(activateAbs))
             {
                 Status = "[Activate] Waiting for input gate";
                 return MapDeviceResult.InProgress;
@@ -1452,7 +1649,7 @@ namespace AutoExile.Systems
                     Status = "Portals appearing — waiting for all to spawn...";
                     return MapDeviceResult.InProgress;
                 }
-                if ((DateTime.Now - _portalFirstSeenAt.Value).TotalMilliseconds < 1000)
+                if ((DateTime.Now - _portalFirstSeenAt.Value).TotalMilliseconds < 350)
                 {
                     Status = "Portals appearing — waiting for all to spawn...";
                     return MapDeviceResult.InProgress;
@@ -1613,6 +1810,12 @@ namespace AutoExile.Systems
                     var bn = baseComp.Name;
                     if (bn.Contains("Vaal Temple", StringComparison.OrdinalIgnoreCase) ||
                         bn.Contains("Nightmare", StringComparison.OrdinalIgnoreCase) ||
+                        bn.Contains("Кошмар", StringComparison.OrdinalIgnoreCase) ||
+                        bn.Contains("Sanctuary", StringComparison.OrdinalIgnoreCase) ||
+                        bn.Contains("Citadel", StringComparison.OrdinalIgnoreCase) ||
+                        bn.Contains("Fortress", StringComparison.OrdinalIgnoreCase) ||
+                        bn.Contains("Abomination", StringComparison.OrdinalIgnoreCase) ||
+                        bn.Contains("Ziggurat", StringComparison.OrdinalIgnoreCase) ||
                         bn.Contains("Blighted", StringComparison.OrdinalIgnoreCase) ||
                         bn.Contains("Blight-ravaged", StringComparison.OrdinalIgnoreCase) ||
                         bn.Contains("Synthesised", StringComparison.OrdinalIgnoreCase) ||
@@ -1621,17 +1824,52 @@ namespace AutoExile.Systems
                         return true;
                 }
 
-                if (entity.TryGetComponent<ExileCore.PoEMemory.Components.Mods>(out var mods) && mods?.ImplicitMods != null)
+                // Also reject by RenderName or T17+ tier (reworked T17 Nightmare maps)
+                var rn = entity.RenderName;
+                if (!string.IsNullOrEmpty(rn) &&
+                    (rn.Contains("Nightmare", StringComparison.OrdinalIgnoreCase) ||
+                     rn.Contains("Кошмар", StringComparison.OrdinalIgnoreCase) ||
+                     rn.Contains("Sanctuary", StringComparison.OrdinalIgnoreCase) ||
+                     rn.Contains("Citadel", StringComparison.OrdinalIgnoreCase) ||
+                     rn.Contains("Fortress", StringComparison.OrdinalIgnoreCase) ||
+                     rn.Contains("Abomination", StringComparison.OrdinalIgnoreCase) ||
+                     rn.Contains("Ziggurat", StringComparison.OrdinalIgnoreCase)))
+                    return true;
+
+                if (StashSystem.GetMapTier(entity) >= 17)
+                    return true;
+
+                if (entity.TryGetComponent<ExileCore.PoEMemory.Components.Mods>(out var mods))
                 {
-                    foreach (var imp in mods.ImplicitMods)
+                    if (mods?.ImplicitMods != null)
                     {
-                        var text = (imp?.Translation ?? imp?.RawName ?? imp?.Name ?? "");
-                        if (text.Contains("Vaal Vessel", StringComparison.OrdinalIgnoreCase) ||
-                            text.Contains("VaalTemple", StringComparison.OrdinalIgnoreCase) ||
-                            text.Contains("Occupied by", StringComparison.OrdinalIgnoreCase) ||
-                            text.Contains("Elder's Guardian", StringComparison.OrdinalIgnoreCase) ||
-                            text.Contains("Shaper's Guardian", StringComparison.OrdinalIgnoreCase))
-                            return true;
+                        foreach (var imp in mods.ImplicitMods)
+                        {
+                            var text = $"{imp?.Translation} {imp?.RawName} {imp?.Name}";
+                            if (text.Contains("Vaal Vessel", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("VaalTemple", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("Nightmare", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("Кошмар", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("Uber", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("Tier17", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("Occupied by", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("Elder's Guardian", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("Shaper's Guardian", StringComparison.OrdinalIgnoreCase))
+                                return true;
+                        }
+                    }
+
+                    if (mods?.ExplicitMods != null)
+                    {
+                        foreach (var exp in mods.ExplicitMods)
+                        {
+                            var text = $"{exp?.RawName} {exp?.Name} {exp?.Translation}";
+                            if (text.Contains("Nightmare", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("MapUber", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("UberMap", StringComparison.OrdinalIgnoreCase) ||
+                                text.Contains("Tier17", StringComparison.OrdinalIgnoreCase))
+                                return true;
+                        }
                     }
                 }
             }
@@ -1848,12 +2086,26 @@ namespace AutoExile.Systems
                 return MapDeviceResult.InProgress;
             }
 
-            if ((DateTime.Now - _phaseStartTime).TotalSeconds > 8.5 || _threadConfigActions >= MaxThreadConfigActions)
+            if ((DateTime.Now - _phaseStartTime).TotalSeconds > 10.5 || _threadConfigActions >= MaxThreadConfigActions)
             {
-                Status = $"[Threads] Finished/capped after {_threadConfigActions} actions — activating";
-                _phase = MapDevicePhase.Activate;
-                _phaseStartTime = DateTime.Now;
-                return MapDeviceResult.InProgress;
+                int stockCheck = GetKnownThreadStock(TargetThreadName);
+                int reqCheck = stockCheck > 0 ? Math.Min(Math.Clamp(TargetThreadCount, 1, 8), stockCheck) : Math.Clamp(TargetThreadCount, 1, 8);
+                if (stockCheck == 0)
+                {
+                    Status = $"[Threads] 0x {TargetThreadName} in storage — activating without threads";
+                    Log?.Invoke(Status);
+                    _phase = MapDevicePhase.Activate;
+                    _phaseStartTime = DateTime.Now;
+                    return MapDeviceResult.InProgress;
+                }
+                if (_threadVerifiedSlotIndex >= 0 && _threadLastSeenCount >= reqCheck)
+                {
+                    Status = $"[Threads] Verified {TargetThreadName} x{_threadLastSeenCount} — activating";
+                    _phase = MapDevicePhase.Activate;
+                    _phaseStartTime = DateTime.Now;
+                    return MapDeviceResult.InProgress;
+                }
+                return FailDevice($"[Threads][VERIFY FAILED] Timed out configuring '{TargetThreadName}' x{reqCheck} (verifiedSlot={_threadVerifiedSlotIndex}, count={_threadLastSeenCount}, stock={stockCheck}) — blocking Activate");
             }
 
             if ((DateTime.Now - _lastActionTime).TotalMilliseconds < ThreadActionSettleMs)
@@ -1871,16 +2123,26 @@ namespace AutoExile.Systems
                 return MapDeviceResult.InProgress;
             }
 
+            // Sync live Thread stocks directly from Map Device Storage (a.3.0.1) — 0 clicks needed!
+            SyncThreadStocksFromStorage(atlas);
+
             var windowRect = gc.Window.GetWindowRectangle();
             int desiredCount = Math.Clamp(TargetThreadCount, 1, 8);
             string targetNeedle = TargetThreadName.Trim();
             string shortNeedle = targetNeedle.Replace(" Thread", "", StringComparison.OrdinalIgnoreCase).Trim();
 
-            // 1. Inspect the 3 circular slots (indices 0, 1, 2)
+            // 1. Inspect ALL circular slots (indices 0..5) so we can BOTH verify TargetThreadName
+            //    AND clear any stray non-target/duplicate Thread sitting in another circular slot!
             Element? matchedWidget = null;
             int matchedCount = 0;
+            int matchedSlotIdx = -1;
+            Element? strayFilledWidget = null;
+            int straySlotIdx = -1;
+            int straySlotCount = 0;
             Element? firstEmptyCircle = null;
+            float bestEmptyCircleX = -1f;
             Element? firstUnlockedCircle = null;
+            float bestUnlockedCircleX = -1f;
             Element? unverifiedFilledWidget = null;
             Element? unverifiedFilledCircle = null;
             int unverifiedFilledIdx = -1;
@@ -1888,7 +2150,8 @@ namespace AutoExile.Systems
 
             string globalHoverTip = SafeElementAllText(gc.IngameState.UIHoverTooltip);
 
-            int slotLimit = Math.Min(3, (int)slotsRoot.ChildCount);
+            // Inspect ALL children of slotsRoot (PoE 3.30 uses indices 0, 2, 3 with index 1 as spacer/lock!)
+            int slotLimit = Math.Min(6, (int)slotsRoot.ChildCount);
             for (int i = 0; i < slotLimit; i++)
             {
                 var slotRoot = slotsRoot.GetChildAtIndex(i);
@@ -1907,7 +2170,12 @@ namespace AutoExile.Systems
 
                 var circle = widget.GetChildAtIndex(2);
                 if (circle == null || !circle.IsVisible) continue;
-                firstUnlockedCircle ??= circle;
+                float circleX = circle.GetClientRect().Center.X;
+                if (firstUnlockedCircle == null || circleX > bestUnlockedCircleX)
+                {
+                    firstUnlockedCircle = circle;
+                    bestUnlockedCircleX = circleX;
+                }
 
                 var (isMatch, isEmpty, count) = InspectThreadSlot(widget, targetNeedle, shortNeedle);
 
@@ -1928,16 +2196,34 @@ namespace AutoExile.Systems
                     isMatch = true;
                 }
 
-                if (isMatch)
+                if (isMatch && matchedWidget == null)
                 {
                     _threadVerifiedSlotIndex = i;
+                    matchedSlotIdx = i;
                     matchedWidget = widget;
                     matchedCount = count > 0 ? count : 1;
-                    break;
+                    continue;
                 }
-                if (isEmpty && firstEmptyCircle == null)
+                if (matchedWidget != null && _threadStraySlotIndex == i)
+                    continue;
+                if (!isEmpty && !isMatch && strayFilledWidget == null &&
+                    (_threadStraySlotIndex == i ||
+                     (matchedWidget != null) ||
+                     (!string.IsNullOrEmpty(SafeTooltipText(circle)) && SafeTooltipText(circle).Contains("Thread", StringComparison.OrdinalIgnoreCase) &&
+                      !SafeTooltipText(circle).Contains("Select a", StringComparison.OrdinalIgnoreCase))))
+                {
+                    // Another circular slot holds a non-target Thread (e.g. Expedition Thread) — mark to clear!
+                    strayFilledWidget = widget;
+                    straySlotIdx = i;
+                    straySlotCount = count > 0 ? count : 1;
+                    _threadStraySlotIndex = i;
+                    continue;
+                }
+                // Prefer the RIGHTMOST empty circle so it stays completely clear of Map Device Storage (a.3) at 800x600!
+                if (isEmpty && (firstEmptyCircle == null || circleX > bestEmptyCircleX))
                 {
                     firstEmptyCircle = circle;
+                    bestEmptyCircleX = circleX;
                 }
                 else if (!isEmpty && unverifiedFilledWidget == null &&
                          (i > _threadHoverSlotIndex || (i == _threadHoverSlotIndex && _threadHoverTicks < 2)))
@@ -1946,6 +2232,26 @@ namespace AutoExile.Systems
                     unverifiedFilledCircle = circle;
                     unverifiedFilledIdx = i;
                     unverifiedFilledCount = count > 0 ? count : 1;
+                }
+            }
+
+            // 1c. Clear ANY stray/non-target Thread (e.g. Expedition Thread) so ONLY TargetThreadName x DesiredCount runs!
+            if (strayFilledWidget != null)
+            {
+                var minusBtn = strayFilledWidget.GetChildAtIndex(3);
+                if (minusBtn != null && minusBtn.IsVisible && minusBtn.IsActive && CanAct())
+                {
+                    var br = minusBtn.GetClientRect();
+                    if (br.Width >= 6f && br.Height >= 6f)
+                    {
+                        BotInput.ClickUiFast(new Vector2(windowRect.X + br.Center.X + 1f, windowRect.Y + br.Center.Y + 1f),
+                            instantRestoreCursor: true);
+                        _lastActionTime = DateTime.Now;
+                        _threadConfigActions++;
+                        Status = $"[Threads] Clearing stray Thread slot #{straySlotIdx + 1} (count={straySlotCount}) so only {targetNeedle} x{desiredCount} runs";
+                        Log?.Invoke(Status);
+                        return MapDeviceResult.InProgress;
+                    }
                 }
             }
 
@@ -1980,6 +2286,10 @@ namespace AutoExile.Systems
             {
                 if (matchedCount == desiredCount)
                 {
+                    _threadLastSeenCount = matchedCount;
+                    _threadNoChangeClicks = 0;
+                    _consecutiveThreadVerifyFailures = 0;
+                    _threadVerifyFallbackBypass = false;
                     Status = $"[Threads] {targetNeedle} x{matchedCount} ready — activating";
                     Log?.Invoke(Status);
                     _phase = MapDevicePhase.Activate;
@@ -1989,11 +2299,11 @@ namespace AutoExile.Systems
 
                 if (!CanAct()) return MapDeviceResult.InProgress;
 
-                // Detect stash exhaustion (clicking '+' didn't increase count 4 times after full settle)
-                if (matchedCount == _threadLastSeenCount)
+                // Detect stash exhaustion (clicking '+' didn't increase count 5 times after full settle)
+                if (_threadLastSeenCount > 0 && matchedCount == _threadLastSeenCount)
                 {
                     _threadNoChangeClicks++;
-                    if (_threadNoChangeClicks >= 4)
+                    if (_threadNoChangeClicks >= 5)
                     {
                         Status = $"[Threads] {targetNeedle} capped at x{matchedCount}/{desiredCount} (stash stock limit) — activating";
                         Log?.Invoke(Status);
@@ -2024,7 +2334,8 @@ namespace AutoExile.Systems
                             2 => (2f, 1f),
                             _ => (1f, 2f),
                         };
-                        BotInput.Click(new Vector2(windowRect.X + br.Center.X + ox, windowRect.Y + br.Center.Y + oy));
+                        BotInput.ClickUiFast(new Vector2(windowRect.X + br.Center.X + ox, windowRect.Y + br.Center.Y + oy),
+                            instantRestoreCursor: true);
                         _lastActionTime = DateTime.Now;
                         _threadConfigActions++;
                         Status = $"[Threads] Clicking {(needMore ? "+" : "-")} on {targetNeedle} ({matchedCount} -> {desiredCount}, act#{_threadConfigActions})";
@@ -2042,17 +2353,20 @@ namespace AutoExile.Systems
             }
 
             // 3. TargetThreadName is NOT in any circular slot yet — check if the Thread Picker popup is open
-            var pickerOption = FindThreadPickerOption(atlas, gc.IngameState.IngameUi, slotsRoot, targetNeedle, shortNeedle, windowRect, out int availableStack);
+            var pickerOption = FindThreadPickerOption(atlas, gc.IngameState.IngameUi, slotsRoot, targetNeedle, shortNeedle, windowRect, out int availableStack, gc.IngameState.UIHoverTooltip);
             if (pickerOption != null)
             {
                 if (availableStack == 0)
                 {
+                    SetKnownThreadStock(targetNeedle, 0);
                     Status = $"[Threads] 0x {targetNeedle} in stash — activating without threads";
                     Log?.Invoke(Status);
                     _phase = MapDevicePhase.Activate;
                     _phaseStartTime = DateTime.Now;
                     return MapDeviceResult.InProgress;
                 }
+                if (availableStack > 0)
+                    SetKnownThreadStock(targetNeedle, availableStack);
 
                 if (!CanAct()) return MapDeviceResult.InProgress;
                 _threadOccupiedBeforePicker.Clear();
@@ -2065,7 +2379,8 @@ namespace AutoExile.Systems
                         _threadOccupiedBeforePicker.Add(si);
                 }
                 var pr = pickerOption.GetClientRect();
-                BotInput.Click(new Vector2(windowRect.X + pr.Center.X, windowRect.Y + pr.Center.Y));
+                BotInput.ClickRealHold(new Vector2(windowRect.X + pr.Center.X, windowRect.Y + pr.Center.Y),
+                    hoverMs: 90, holdMs: 65);
                 _lastActionTime = DateTime.Now;
                 _threadConfigActions++;
                 _threadPickerClicked = true;
@@ -2078,31 +2393,32 @@ namespace AutoExile.Systems
             if (_threadPickerOpened && !_threadPickerClicked)
             {
                 _threadPickerMissTicks++;
-                if (_threadPickerMissTicks < 3)
+                if (_threadPickerMissTicks < 4)
                 {
                     _lastActionTime = DateTime.Now;
                     Status = $"[Threads] Waiting for Thread picker popup ({_threadPickerMissTicks}/3)";
                     return MapDeviceResult.InProgress;
                 }
-                // Retry clicking openCircle once in case the first click landed during map-slot animation
+                // Retry clicking openCircle once with a real extended hover+hold click (no instant cursor restore)
                 var retryCircle = firstEmptyCircle ?? firstUnlockedCircle;
-                if (_threadPickerMissTicks == 3 && retryCircle != null && CanAct())
+                if (_threadPickerMissTicks == 4 && retryCircle != null && CanAct())
                 {
                     var rcr = retryCircle.GetClientRect();
                     if (rcr.Width >= 12f && rcr.Height >= 12f)
                     {
-                        BotInput.Click(new Vector2(windowRect.X + rcr.Center.X, windowRect.Y + rcr.Center.Y));
+                        var rAbs = new Vector2(windowRect.X + rcr.Center.X, windowRect.Y + rcr.Center.Y);
+                        BotInput.ClickRealHold(rAbs, hoverMs: 160, holdMs: 90);
                         _lastActionTime = DateTime.Now;
                         _threadConfigActions++;
                         Status = $"[Threads] Retrying Thread picker click for '{targetNeedle}'";
-                        Log?.Invoke($"[Threads] Retrying Thread picker open at ({rcr.Center.X:F0},{rcr.Center.Y:F0} {rcr.Width:F0}x{rcr.Height:F0})");
+                        Log?.Invoke($"[Threads] Retrying Thread picker open (real hold) at ({rcr.Center.X:F0},{rcr.Center.Y:F0} {rcr.Width:F0}x{rcr.Height:F0}, bg={BotInput.BackgroundMode}, fg={BotInput.IsRealForeground})");
                         return MapDeviceResult.InProgress;
                     }
                 }
-                if (_threadPickerMissTicks < 6)
+                if (_threadPickerMissTicks < 7)
                 {
                     _lastActionTime = DateTime.Now;
-                    Status = $"[Threads] Waiting for Thread picker popup after retry ({_threadPickerMissTicks}/6)";
+                    Status = $"[Threads] Waiting for Thread picker popup after retry ({_threadPickerMissTicks}/7)";
                     return MapDeviceResult.InProgress;
                 }
                 // Compact diagnostic summary (skip Atlas canvas [0] so we never stall walking 150+ nodes)
@@ -2132,10 +2448,110 @@ namespace AutoExile.Systems
                         DiagWalk(kids[k], $"{p}.{k}", d + 1);
                 }
                 DiagWalk(atlas, "a", 0);
-                Log?.Invoke($"[Threads] Picker opened but '{targetNeedle}' not found (slots={slotLimit}, empty={firstEmptyCircle != null}). Visible icons: {diag}");
-                _phase = MapDevicePhase.Activate;
-                _phaseStartTime = DateTime.Now;
-                return MapDeviceResult.InProgress;
+                // Also summarize visible top-level IngameUi panels + MapDeviceStorage (a.3) in case picker lives outside Atlas
+                var uiDiag = new System.Text.StringBuilder();
+                var uiKidsDiag = gc.IngameState.IngameUi?.Children;
+                if (uiKidsDiag != null)
+                {
+                    for (int k = 0; k < uiKidsDiag.Count && uiDiag.Length < 450; k++)
+                    {
+                        var uk = uiKidsDiag[k];
+                        if (uk == null || !uk.IsVisible || uk.Address == atlas.Address) continue;
+                        var ur = uk.GetClientRect();
+                        if (ur.Width < 20f || ur.Height < 20f) continue;
+                        uiDiag.Append($"[ui.{k} {ur.X:F0},{ur.Y:F0} {ur.Width:F0}x{ur.Height:F0} cc={uk.ChildCount}] ");
+                    }
+                }
+                Log?.Invoke($"[Threads] Picker opened but '{targetNeedle}' not found (slots={slotLimit}, empty={firstEmptyCircle != null}, bg={BotInput.BackgroundMode}, fg={BotInput.IsRealForeground}). Visible icons: {diag} | UI: {uiDiag}");
+                // Dump full visible subtree of key Atlas/MapDevice/IngameUi nodes ONCE per 60s to pinpoint picker/storage path
+                try
+                {
+                    var dumpPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Plugins", "Temp", "AutoExile", "thread_picker_diag.txt");
+                    if (!System.IO.File.Exists(dumpPath) || (DateTime.Now - System.IO.File.GetLastWriteTime(dumpPath)).TotalSeconds > 60)
+                    {
+                        var sb = new System.Text.StringBuilder();
+                        sb.AppendLine($"TIME={DateTime.Now:HH:mm:ss.fff} win=({windowRect.X:F0},{windowRect.Y:F0} {windowRect.Width:F0}x{windowRect.Height:F0}) bg={BotInput.BackgroundMode} fg={BotInput.IsRealForeground} noPhysMouse={BotInput.NoPhysicalMouseNavigation} target='{targetNeedle}' x{desiredCount}");
+                        void DumpTree(Element? el, string p, int d, int maxD)
+                        {
+                            if (el == null || !el.IsVisible || d > maxD || sb.Length > 32000) return;
+                            var rr = el.GetClientRect();
+                            var entPath = "";
+                            try { entPath = el.Entity?.Path ?? ""; } catch { }
+                            var txt = (el.Text?.Trim() ?? "").Replace("\r", "").Replace("\n", " ");
+                            if (txt.Length > 48) txt = txt[..48];
+                            var tip = SafeTooltipText(el).Replace("\r", "").Replace("\n", " ");
+                            if (tip.Length > 64) tip = tip[..64];
+                            sb.AppendLine($"{new string(' ', d)}{p} ({rr.X:F0},{rr.Y:F0} {rr.Width:F0}x{rr.Height:F0}) act={el.IsActive} cc={el.ChildCount} txt='{txt}' ent='{entPath}' tip='{tip}'");
+                            var kids = el.Children;
+                            if (kids == null) return;
+                            for (int k = 0; k < Math.Min(kids.Count, 30); k++)
+                                DumpTree(kids[k], $"{p}.{k}", d + 1, maxD);
+                        }
+                        sb.AppendLine("=== ATLAS a.3 (Storage) ===");
+                        DumpTree(atlas.GetChildAtIndex(3), "a.3", 0, 8);
+                        sb.AppendLine("=== ATLAS a.7.0.9 (ThreadSlots) ===");
+                        DumpTree(atlas.GetChildFromIndices(7, 0, 9), "a.7.0.9", 0, 6);
+                        sb.AppendLine("=== INGAME UI OVERLAPPING/LARGE ===");
+                        if (uiKidsDiag != null)
+                        {
+                            for (int k = 0; k < uiKidsDiag.Count; k++)
+                            {
+                                var uk = uiKidsDiag[k];
+                                if (uk == null || !uk.IsVisible || uk.Address == atlas.Address) continue;
+                                var ur = uk.GetClientRect();
+                                if (ur.Width < 20f || ur.Height < 20f) continue;
+                                if (k == 3 || k == 5 || k == 48 || (ur.X <= 220f && ur.Right >= 120f && ur.Y <= 280f && ur.Bottom >= 180f))
+                                    DumpTree(uk, $"ui.{k}", 0, 5);
+                            }
+                        }
+                        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dumpPath)!);
+                        System.IO.File.WriteAllText(dumpPath, sb.ToString());
+                        // Also capture PoE window screenshot with red crosshair on the clicked Thread circle
+                        var pngPath = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(dumpPath)!, "thread_picker_after_click.png");
+                        try
+                        {
+                            int ww = Math.Max(100, (int)windowRect.Width);
+                            int wh = Math.Max(100, (int)windowRect.Height);
+                            using var bmp = new System.Drawing.Bitmap(ww, wh);
+                            using var g = System.Drawing.Graphics.FromImage(bmp);
+                            g.CopyFromScreen((int)windowRect.X, (int)windowRect.Y, 0, 0, new System.Drawing.Size(ww, wh));
+                            var drawCircle = firstEmptyCircle ?? firstUnlockedCircle;
+                            if (drawCircle != null)
+                            {
+                                var dr = drawCircle.GetClientRect();
+                                using var pen = new System.Drawing.Pen(System.Drawing.Color.Red, 2f);
+                                g.DrawRectangle(pen, dr.X, dr.Y, dr.Width, dr.Height);
+                                g.DrawLine(pen, dr.Center.X - 10, dr.Center.Y, dr.Center.X + 10, dr.Center.Y);
+                                g.DrawLine(pen, dr.Center.X, dr.Center.Y - 10, dr.Center.X, dr.Center.Y + 10);
+                            }
+                            bmp.Save(pngPath, System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                        catch { }
+                        Log?.Invoke($"[Threads] Wrote UI diagnostic dump + screenshot to {dumpPath}");
+                    }
+                }
+                catch { }
+                int stockOnMiss = GetKnownThreadStock(targetNeedle);
+                if (stockOnMiss == 0)
+                {
+                    _consecutiveThreadVerifyFailures = 0;
+                    Status = $"[Threads] 0x '{targetNeedle}' in storage — activating without threads";
+                    Log?.Invoke(Status);
+                    _phase = MapDevicePhase.Activate;
+                    _phaseStartTime = DateTime.Now;
+                    return MapDeviceResult.InProgress;
+                }
+                _consecutiveThreadVerifyFailures++;
+                if (_consecutiveThreadVerifyFailures > MaxConsecutiveThreadVerifyFailures)
+                {
+                    Log?.Invoke($"[Threads][FALLBACK] '{targetNeedle}' picker failed {_consecutiveThreadVerifyFailures}x in a row (stock={stockOnMiss}) — activating without threads to avoid hideout deadlock");
+                    _consecutiveThreadVerifyFailures = 0;
+                    _threadVerifyFallbackBypass = true;
+                    _phase = MapDevicePhase.Activate;
+                    _phaseStartTime = DateTime.Now;
+                    return MapDeviceResult.InProgress;
+                }
+                return FailDevice($"[Threads][VERIFY FAILED] '{targetNeedle}' picker not found (stock={stockOnMiss}, fail {_consecutiveThreadVerifyFailures}/{MaxConsecutiveThreadVerifyFailures}) — blocking Activate!");
             }
 
             // After clicking an option inside the Thread picker, give the game client up to 4 settle ticks
@@ -2150,40 +2566,117 @@ namespace AutoExile.Systems
                     Status = $"[Threads] Waiting for '{targetNeedle}' slot update ({_threadPickerPostClickTicks}/4)";
                     return MapDeviceResult.InProgress;
                 }
-                Status = $"[Threads] '{targetNeedle}' did not populate slot after click — activating";
-                Log?.Invoke(Status);
-                _phase = MapDevicePhase.Activate;
-                _phaseStartTime = DateTime.Now;
-                return MapDeviceResult.InProgress;
+                int stockPostClick = GetKnownThreadStock(targetNeedle);
+                if (stockPostClick == 0)
+                {
+                    _consecutiveThreadVerifyFailures = 0;
+                    Status = $"[Threads] 0x '{targetNeedle}' remaining — activating";
+                    Log?.Invoke(Status);
+                    _phase = MapDevicePhase.Activate;
+                    _phaseStartTime = DateTime.Now;
+                    return MapDeviceResult.InProgress;
+                }
+                _consecutiveThreadVerifyFailures++;
+                if (_consecutiveThreadVerifyFailures > MaxConsecutiveThreadVerifyFailures)
+                {
+                    Log?.Invoke($"[Threads][FALLBACK] '{targetNeedle}' did not populate slot {_consecutiveThreadVerifyFailures}x (stock={stockPostClick}) — activating without threads to avoid deadlock");
+                    _consecutiveThreadVerifyFailures = 0;
+                    _threadVerifyFallbackBypass = true;
+                    _phase = MapDevicePhase.Activate;
+                    _phaseStartTime = DateTime.Now;
+                    return MapDeviceResult.InProgress;
+                }
+                return FailDevice($"[Threads][VERIFY FAILED] '{targetNeedle}' did not populate slot after click (stock={stockPostClick}, fail {_consecutiveThreadVerifyFailures}/{MaxConsecutiveThreadVerifyFailures}) — blocking Activate!");
             }
 
             var openCircle = firstEmptyCircle ?? firstUnlockedCircle;
             if (openCircle == null)
             {
-                // No unlocked slots available
-                Status = $"[Threads] '{targetNeedle}' unavailable — activating";
-                Log?.Invoke(Status);
-                _phase = MapDevicePhase.Activate;
-                _phaseStartTime = DateTime.Now;
-                return MapDeviceResult.InProgress;
+                // No unlocked slots available — block Activate if stock exists so user knows Threads aren't running!
+                int stockNoSlot = GetKnownThreadStock(targetNeedle);
+                if (stockNoSlot == 0)
+                {
+                    Status = $"[Threads] '{targetNeedle}' unavailable (0 stock) — activating";
+                    Log?.Invoke(Status);
+                    _phase = MapDevicePhase.Activate;
+                    _phaseStartTime = DateTime.Now;
+                    return MapDeviceResult.InProgress;
+                }
+                return FailDevice($"[Threads][VERIFY FAILED] No unlocked Thread slot available for '{targetNeedle}' x{desiredCount} (stock={stockNoSlot}) — blocking Activate!");
             }
 
             if (!CanAct()) return MapDeviceResult.InProgress;
             var cr = openCircle.GetClientRect();
             if (cr.Width >= 12f && cr.Height >= 12f)
             {
-                BotInput.Click(new Vector2(windowRect.X + cr.Center.X, windowRect.Y + cr.Center.Y));
+                BotInput.ClickRealHold(new Vector2(windowRect.X + cr.Center.X, windowRect.Y + cr.Center.Y), hoverMs: 130, holdMs: 75);
                 _lastActionTime = DateTime.Now;
                 _threadConfigActions++;
                 _threadPickerOpened = true;
                 Status = $"[Threads] Opening Thread picker for '{targetNeedle}'";
-                Log?.Invoke($"[Threads] Opening Thread picker for '{targetNeedle}' at ({cr.Center.X:F0},{cr.Center.Y:F0} {cr.Width:F0}x{cr.Height:F0}, empty={firstEmptyCircle != null})");
+                Log?.Invoke($"[Threads] Opening Thread picker (real hold) for '{targetNeedle}' at ({cr.Center.X:F0},{cr.Center.Y:F0} {cr.Width:F0}x{cr.Height:F0}, empty={firstEmptyCircle != null}, bg={BotInput.BackgroundMode}, fg={BotInput.IsRealForeground})");
                 return MapDeviceResult.InProgress;
             }
 
             _phase = MapDevicePhase.Activate;
             _phaseStartTime = DateTime.Now;
             return MapDeviceResult.InProgress;
+        }
+
+        /// <summary>
+        /// Reads live Thread stack totals directly from the PoE 3.30 Map Device Storage grid (a.3.0.1).
+        /// </summary>
+        private void SyncThreadStocksFromStorage(Element atlas)
+        {
+            try
+            {
+                var storage = atlas.GetChildFromIndices(MapStashPath);
+                if (storage == null || !storage.IsVisible) return;
+                var kids = storage.Children;
+                if (kids == null) return;
+                var totals = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    var el = kids[i];
+                    if (el == null || !el.IsVisible) continue;
+                    string path = "";
+                    try { path = el.Entity?.Path ?? ""; } catch { }
+                    if (!path.Contains("Metadata/Items/Threads/Thread", StringComparison.OrdinalIgnoreCase)) continue;
+                    string baseName = "";
+                    try
+                    {
+                        if (el.Entity != null && el.Entity.TryGetComponent<Base>(out var b) && !string.IsNullOrWhiteSpace(b?.Name))
+                            baseName = b.Name.Trim();
+                    }
+                    catch { }
+                    if (string.IsNullOrEmpty(baseName))
+                    {
+                        int idx = path.LastIndexOf("Thread", StringComparison.OrdinalIgnoreCase);
+                        var rawType = idx >= 0 ? path[(idx + 6)..] : "";
+                        if (!string.IsNullOrEmpty(rawType))
+                            baseName = $"{rawType} Thread";
+                    }
+                    if (string.IsNullOrEmpty(baseName)) continue;
+                    int qty = 0;
+                    try
+                    {
+                        if (el.Entity != null && el.Entity.TryGetComponent<Stack>(out var st) && st.Size > 0)
+                            qty = st.Size;
+                    }
+                    catch { }
+                    if (qty <= 0 && el.ChildCount > 0)
+                    {
+                        var txt = el.GetChildAtIndex(0)?.Text?.Trim();
+                        if (int.TryParse(txt, out int parsed) && parsed > 0)
+                            qty = parsed;
+                    }
+                    if (qty <= 0) qty = 1;
+                    totals[baseName] = totals.GetValueOrDefault(baseName) + qty;
+                }
+                foreach (var kv in totals)
+                    SetKnownThreadStock(kv.Key, kv.Value);
+            }
+            catch { }
         }
 
         private static (bool IsMatch, bool IsEmpty, int Count) InspectThreadSlot(Element widget, string targetNeedle, string shortNeedle)
@@ -2349,24 +2842,28 @@ namespace AutoExile.Systems
             string targetNeedle,
             string shortNeedle,
             SharpDX.RectangleF windowRect,
-            out int stackSize)
+            out int stackSize,
+            Element? hoverTooltip = null)
         {
             stackSize = -1;
             Element? found = null;
             int foundStack = -1;
             var atlasCanvas = atlas.GetChildAtIndex(0);
+            var mapStorageRoot = atlas.GetChildAtIndex(3);
             var mapStash = atlas.GetChildFromIndices(MapStashPath);
             var mapSlot = ui.Atlas?.MapDeviceWindow?.MapSlot;
             float maxIconSize = MathF.Max(80f, windowRect.Height * 0.12f);
 
-            void Walk(Element? el, int depth)
+            void Walk(Element? el, int depth, bool requireEntityMatch = false)
             {
-                if (el == null || !el.IsVisible || depth > 9 || found != null) return;
+                if (el == null || !el.IsVisible || depth > 16 || found != null) return;
                 if (atlasCanvas != null && el.Address == atlasCanvas.Address) return;
+                if (mapStorageRoot != null && el.Address == mapStorageRoot.Address) return;
                 if (mapStash != null && el.Address == mapStash.Address) return;
                 if (mapSlot != null && el.Address == mapSlot.Address) return;
-                // Skip the 3 circular slots themselves — we want the popup picker icon
-                if (slotsRoot != null && el.Address == slotsRoot.Address) return;
+                // NOTE: Do NOT skip slotsRoot itself — PoE 3.30 may mount the Thread picker popup under slotsRoot!
+                // Empty slots say "Select a [Thread] type" (never match targetNeedle) and filled matching slots
+                // are already handled in step 1 before FindThreadPickerOption is called.
 
                 var r = el.GetClientRect();
                 bool isIconSized = r.Width >= 14f && r.Width <= maxIconSize && r.Height >= 14f && r.Height <= maxIconSize &&
@@ -2378,24 +2875,32 @@ namespace AutoExile.Systems
                     bool matched = false;
                     int localStack = -1;
 
+                    void CheckCandidateEntity(Entity? ent)
+                    {
+                        if (ent == null || !ent.IsValid) return;
+                        var path = ent.Path ?? "";
+                        if (!matched && MatchesThreadName(path, targetNeedle, shortNeedle))
+                            matched = true;
+                        if (!matched && ent.TryGetComponent<ExileCore.PoEMemory.Components.Base>(out var b) &&
+                            MatchesThreadName(b?.Name, targetNeedle, shortNeedle))
+                            matched = true;
+                        if (matched && localStack < 0 && ent.TryGetComponent<ExileCore.PoEMemory.Components.Stack>(out var st))
+                            localStack = st.Size;
+                    }
+
                     try
                     {
-                        var ent = el.Entity;
-                        if (ent != null && ent.IsValid)
+                        CheckCandidateEntity(el.Entity);
+                        if (!matched || localStack < 0)
                         {
-                            var path = ent.Path ?? "";
-                            if (MatchesThreadName(path, targetNeedle, shortNeedle))
-                                matched = true;
-                            if (!matched && ent.TryGetComponent<ExileCore.PoEMemory.Components.Base>(out var b) &&
-                                MatchesThreadName(b?.Name, targetNeedle, shortNeedle))
-                                matched = true;
-                            if (matched && ent.TryGetComponent<ExileCore.PoEMemory.Components.Stack>(out var st))
-                                localStack = st.Size;
+                            var invItem = el.AsObject<ExileCore.PoEMemory.Elements.InventoryElements.NormalInventoryItem>();
+                            if (invItem != null && invItem.Address != 0)
+                                CheckCandidateEntity(invItem.Item ?? invItem.Entity);
                         }
                     }
                     catch { }
 
-                    if (!matched)
+                    if (!matched && !requireEntityMatch)
                     {
                         var tip = SafeTooltipText(el);
                         if (MatchesThreadName(tip, targetNeedle, shortNeedle))
@@ -2429,13 +2934,15 @@ namespace AutoExile.Systems
                 var kids = el.Children;
                 if (kids == null) return;
                 for (int i = 0; i < kids.Count && found == null; i++)
-                    Walk(kids[i], depth + 1);
+                    Walk(kids[i], depth + 1, requireEntityMatch);
             }
 
             Walk(atlas, 0);
             if (found == null)
             {
-                // Fallback: popup might be mounted directly under IngameUi
+                // PoE 3.30 mounts the Thread picker popup directly under IngameUi (e.g. ui.190.0.2.x.0).
+                // Do NOT filter out hoverTooltip here (overlay root can collide with hoverTooltip),
+                // and require an actual Thread Entity/NormalInventoryItem match so plain text tooltips never false-match!
                 var uiKids = ui.Children;
                 if (uiKids != null)
                 {
@@ -2445,7 +2952,7 @@ namespace AutoExile.Systems
                         if (c == null || !c.IsVisible || c.Address == atlas.Address) continue;
                         if (ui.InventoryPanel != null && c.Address == ui.InventoryPanel.Address) continue;
                         if (ui.StashElement != null && c.Address == ui.StashElement.Address) continue;
-                        Walk(c, 1);
+                        Walk(c, 1, requireEntityMatch: true);
                     }
                 }
             }
@@ -2659,12 +3166,12 @@ namespace AutoExile.Systems
                 }
                 else
                 {
-                    scarabInserted = BotInput.CtrlClick(absPos);
+                    scarabInserted = BotInput.CtrlClickUiFast(absPos, rightClick: false);
                 }
             }
             else
             {
-                scarabInserted = BotInput.CtrlClick(absPos);
+                scarabInserted = BotInput.CtrlClickUiFast(absPos, rightClick: false);
             }
 
             if (scarabInserted)

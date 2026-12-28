@@ -95,20 +95,27 @@ namespace AutoExile.Systems
         public string MissingCraftingOrbName { get; private set; } = "";
 
         /// <summary>
-        /// Persistent request set by in-map mechanics (e.g. Harvest running out of Alchemy/Scouring).
-        /// Survives StashSystem.Start() resets and is cleared only when Faustus liquidation runs.
+        /// Persistent set of crafting/Harvest orbs requested by in-map mechanics or stash withdrawal
+        /// when stock ran dry or fell short of target. Survives StashSystem.Start() resets and is
+        /// cleared only when Faustus liquidation runs.
         /// </summary>
-        public string ExternalMissingCraftingOrbName { get; private set; } = "";
+        private readonly HashSet<string> _externalMissingCraftingOrbs = new(StringComparer.OrdinalIgnoreCase);
+
+        public string ExternalMissingCraftingOrbName =>
+            _externalMissingCraftingOrbs.Count > 0 ? _externalMissingCraftingOrbs.First() : "";
+
+        public IReadOnlyCollection<string> GetExternalMissingCraftingOrbsSnapshot() =>
+            _externalMissingCraftingOrbs.ToList();
 
         public void MarkExternalCraftingOrbNeeded(string orbName)
         {
             if (!string.IsNullOrWhiteSpace(orbName))
-                ExternalMissingCraftingOrbName = orbName;
+                _externalMissingCraftingOrbs.Add(orbName.Trim());
         }
 
         public void ClearExternalCraftingOrbNeeded()
         {
-            ExternalMissingCraftingOrbName = "";
+            _externalMissingCraftingOrbs.Clear();
         }
 
         /// <summary>When true, upgrade Normal/Magic maps to Rare and Chaos-reroll dangerous mods while stash is open.</summary>
@@ -129,6 +136,23 @@ namespace AutoExile.Systems
         /// <summary>When true, apply Exalted Orb to safe Rare maps with &lt; 6 explicit mods before Vaal Orb.</summary>
         public bool UseExaltedOrbs { get; set; } = true;
 
+        /// <summary>Skip Exalt slamming if live Exalted Orb price exceeds this chaos threshold (0 = no cap).</summary>
+        public int MaxExaltPriceChaos { get; set; } = 10;
+
+        /// <summary>Current live poe.ninja Exalted Orb price in Chaos (set by HideoutFlow before Stash.Start).</summary>
+        public double CurrentExaltPriceChaos { get; set; } = 0;
+
+        private bool _loggedExaltPriceSkip;
+
+        public static bool IsExaltAllowedByPrice(int maxExaltPriceChaos, double currentExaltPriceChaos) =>
+            maxExaltPriceChaos <= 0 || currentExaltPriceChaos <= 0 || currentExaltPriceChaos <= maxExaltPriceChaos;
+
+        /// <summary>When true, only pick Rare non-corrupted maps that already have 'Area contains a Mirror of Delirium' (rejects Delirious/corrupted).</summary>
+        public bool RequireDeliriumMirror { get; set; } = false;
+
+        /// <summary>When true, NEVER apply Scour/Alch/Chaos/Chisel/Vaal — only Exalt 4-5 mod maps to 6 mods, stashing dangerous Exalt rolls for resale.</summary>
+        public bool PreserveExistingMapMods { get; set; } = false;
+
         /// <summary>When true, allow running corrupted unidentified maps produced by Vaal Orb (+30% IIQ).</summary>
         public bool AllowUnidentifiedCorrupted { get; set; } = false;
 
@@ -140,6 +164,12 @@ namespace AutoExile.Systems
 
         /// <summary>Optional log sink for map crafting / tier selection events.</summary>
         public Action<string>? Log { get; set; }
+
+        /// <summary>Optional callback fired when a crafting orb is actually consumed (orbBaseName, qty).</summary>
+        public Action<string, int>? OnCurrencySpent { get; set; }
+
+        private string? _pendingSpentOrbName;
+        private int _pendingSpentOrbBefore;
 
         /// <summary>When set, StashSystem uses PoE 3.30 Atlas Progression map withdrawal &amp; tier-based crafting rules.</summary>
         public AtlasCraftConfig? AtlasCraft { get; set; }
@@ -227,6 +257,9 @@ namespace AutoExile.Systems
         private int _atlasWithdrawClickAttempts;
         private int _atlasCloseAttempts;
         private int _mapWithdrawAttempts;
+        private int _mapReturnToBestCount;
+        private int _mapUpgradeReturnAttempts;
+        private int _lowMapReturnAttempts;
         private DateTime _stashClosedSince = DateTime.MinValue;
         private long _atlasCraftTargetAddr;
         private int _atlasCraftSlotX = -1;
@@ -282,6 +315,9 @@ namespace AutoExile.Systems
             UsedMapTierFallback  = false;
             _mapTierFallbackActive = false;
             AllDumpTabsFull      = false;
+            _mapReturnToBestCount = 0;
+            _mapUpgradeReturnAttempts = 0;
+            _lowMapReturnAttempts = 0;
             OutOfCraftingCurrency = false;
             MissingCraftingOrbName = "";
             CraftMaps            = craftMaps;
@@ -376,6 +412,8 @@ namespace AutoExile.Systems
             MinMapQuantity = 0;
             UseChisels = false;
             UseVaalOrbs = false;
+            RequireDeliriumMirror = false;
+            PreserveExistingMapMods = false;
             LastMapCraftBricked = false;
             AtlasCraft = null;
             LastAtlasCraftOutcome = AtlasCraftOutcome.None;
@@ -393,6 +431,7 @@ namespace AutoExile.Systems
             _craftStepsTaken = 0;
             _chiselUnavailable = false;
             _loggedZeroIiqDiag = false;
+            _loggedExaltPriceSkip = false;
             _craftSearchedTabs.Clear();
             _craftLastSearchCategory = "";
             _portalWithdrawTriedTabs.Clear();
@@ -469,9 +508,19 @@ namespace AutoExile.Systems
             if (_phase == StashPhase.Idle)
                 return StashResult.None;
 
+            if (BotInput.IsBatchRunning || IsAsyncStashStepRunning)
+            {
+                // Actively transferring a large batch (e.g. 50+ Faustus chaos stacks) — don't false-timeout on 30s phase limit
+                _phaseStartTime = DateTime.Now;
+                bool activeTripTimedOut = _tripStartTime != DateTime.MinValue &&
+                    (DateTime.Now - _tripStartTime).TotalSeconds > 120.0 + ExtraLatencySec;
+                if (!activeTripTimedOut)
+                    return StashResult.InProgress;
+            }
+
             bool phaseTimedOut = (DateTime.Now - _phaseStartTime).TotalSeconds > BasePhaseTimeoutSeconds + ExtraLatencySec;
             bool tripTimedOut = _tripStartTime != DateTime.MinValue &&
-                (DateTime.Now - _tripStartTime).TotalSeconds > 75.0 + ExtraLatencySec;
+                (DateTime.Now - _tripStartTime).TotalSeconds > 120.0 + ExtraLatencySec;
             if (phaseTimedOut || tripTimedOut)
             {
                 nav.Stop(gc);
@@ -481,15 +530,12 @@ namespace AutoExile.Systems
                 _craftTask = null;
                 _incubatorTask = null;
                 Status = tripTimedOut
-                    ? $"Stash trip hard timeout (75s) in phase: {_phase}"
+                    ? $"Stash trip hard timeout (120s) in phase: {_phase}"
                     : $"Timed out in phase: {_phase}";
                 Log?.Invoke($"[Stash] {Status}");
                 _phase = StashPhase.Idle;
                 return StashResult.Failed;
             }
-
-            if (BotInput.IsBatchRunning || IsAsyncStashStepRunning)
-                return StashResult.InProgress;
 
             if ((DateTime.Now - _lastActionTime).TotalMilliseconds < ActionCooldownMs)
                 return StashResult.InProgress;
@@ -607,16 +653,19 @@ namespace AutoExile.Systems
             bool hasWithdrawWork = (WithdrawList.Count > 0 && (!string.IsNullOrEmpty(WithdrawTabName) || AtlasCraft != null))
                 || (!string.IsNullOrEmpty(WithdrawTabName) && !string.IsNullOrEmpty(WithdrawFragmentPath) && WithdrawCount > 0);
 
-            // If inventory is full (or nearly full) after a map, dump loot to the store tab FIRST
-            // so WithdrawItems never deadlocks trying to Ctrl-Click a map into 0 free slots.
+            // If inventory is full (or nearly full) after a map, or before withdrawing 200 Chaos (10 slots),
+            // dump loot/bought maps to the store tab FIRST so WithdrawItems never deadlocks on free slots.
             if (hasWithdrawWork && !_storeBeforeWithdrawDone && !string.IsNullOrEmpty(CurrentStoreTabName))
             {
                 int freeCells = CountFreeInventoryCells(gc);
-                if (freeCells < 6)
+                bool withdrawingChaos = WithdrawList.Any(w =>
+                    w.PathSubstring.Contains("CurrencyRerollRare", StringComparison.OrdinalIgnoreCase));
+                int minFreeNeeded = withdrawingChaos ? 18 : 6;
+                if (freeCells < minFreeNeeded)
                 {
                     _storeBeforeWithdrawDone = true;
                     _returnToWithdrawAfterStore = true;
-                    Log?.Invoke($"[Stash] Inventory nearly full ({freeCells} free cells) — storing loot to '{CurrentStoreTabName}' before withdrawing");
+                    Log?.Invoke($"[Stash] Inventory nearly full ({freeCells} free cells < {minFreeNeeded}) — storing loot to '{CurrentStoreTabName}' before withdrawing");
                     EnterStorePhase(gc);
                     return;
                 }
@@ -670,7 +719,10 @@ namespace AutoExile.Systems
             {
                 bool needsCraft = AtlasCraft != null
                     ? NeedsAtlasMapCrafting(gc, AtlasCraft)
-                    : NeedsMapCrafting(gc, DangerousMapModsCsv, MinMapQuantity, UseChisels, UseVaalOrbs, AllowUnidentifiedCorrupted);
+                    : NeedsMapCrafting(gc, DangerousMapModsCsv, MinMapQuantity, UseChisels, UseVaalOrbs, AllowUnidentifiedCorrupted,
+                        useExaltedOrbs: UseExaltedOrbs && IsExaltAllowedByPrice(MaxExaltPriceChaos, CurrentExaltPriceChaos),
+                        preserveExistingMods: PreserveExistingMapMods,
+                        requireDeliriumMirror: RequireDeliriumMirror);
                 if (needsCraft)
                 {
                     _phase = StashPhase.CraftMap;
@@ -782,12 +834,14 @@ namespace AutoExile.Systems
             // block clicks on the Stash entity in Hideout.
             var ui = gc.IngameState.IngameUi;
             if (ui.MarketSearchPanel?.IsVisible == true
-                || ui.PurchaseWindow?.IsVisible == true)
+                || ui.PurchaseWindow?.IsVisible == true
+                || ui.CurrencyExchangePanel?.IsVisible == true
+                || ui.NpcDialog?.IsVisible == true)
             {
                 if (BotInput.PressKey(Keys.Escape))
                 {
                     _lastActionTime = DateTime.Now;
-                    Status = "Closing Market panel before opening stash";
+                    Status = "Closing Market/Faustus panel before opening stash";
                 }
                 return StashResult.InProgress;
             }
@@ -822,7 +876,7 @@ namespace AutoExile.Systems
             return StashResult.InProgress;
         }
 
-        private const float TabSwitchSettleMs = 110f;
+        private const float TabSwitchSettleMs = 280f;
 
         /// <summary>
         /// Tolerate brief 1-5 frame StashElement.IsVisible flickers right after opening stash
@@ -894,9 +948,14 @@ namespace AutoExile.Systems
 
             var currentIdx = stashEl.IndexVisibleStash;
 
-            // Already on the right tab?
+            // Already on the right tab? Wait brief settle after last arrow key so buffered keypresses cannot overshoot!
             if (currentIdx == targetIdx)
             {
+                if ((DateTime.Now - _lastActionTime).TotalMilliseconds < 220)
+                {
+                    Status = $"Settling on tab '{names[targetIdx]}'";
+                    return StashResult.InProgress;
+                }
                 _pendingTabSwitch = null;
                 _phase = _afterTabSwitch;
                 _phaseStartTime = DateTime.Now;
@@ -916,8 +975,9 @@ namespace AutoExile.Systems
             if ((DateTime.Now - _lastActionTime).TotalMilliseconds < TabSwitchSettleMs)
                 return StashResult.InProgress;
 
-            // Press left or right arrow to move toward target tab
+            // Press left or right arrow to move toward target tab — guarantee OS Ctrl is NOT held so we never jump to first/last tab!
             if (!BotInput.CanAct) return StashResult.InProgress;
+            BotInput.ReleaseStuckOsModifiers();
 
             var key = currentIdx < targetIdx ? Keys.Right : Keys.Left;
             BotInput.PressKey(key);
@@ -998,6 +1058,13 @@ namespace AutoExile.Systems
             var items = stashEl.VisibleStash?.VisibleInventoryItems;
             if (items == null)
             {
+                // When already on the target tab, PoE may take a few frames after opening the stash
+                // to populate VisibleInventoryItems — wait up to 1.0s before skipping this withdraw entry.
+                if ((DateTime.Now - _phaseStartTime).TotalMilliseconds < 1000)
+                {
+                    Status = "Waiting for withdraw tab items to load...";
+                    return StashResult.InProgress;
+                }
                 Status = "No items visible in withdraw tab";
                 AdvanceOrFinishWithdraw(gc);
                 return StashResult.InProgress;
@@ -1035,6 +1102,20 @@ namespace AutoExile.Systems
                     var rarity = hasMods ? m!.ItemRarity : ItemRarity.Normal;
                     bool safe = !identified || modChecker.IsSafe(entity);
 
+                    bool hasMirror = MapModChecker.HasDeliriumMirrorMod(entity);
+                    if (RequireDeliriumMirror)
+                    {
+                        if (corrupted || MapModChecker.IsMirroredMap(entity) || MapModChecker.HasMapInfluence(entity) || MapModChecker.IsDeliriousMap(entity))
+                        { skippedUnusable++; continue; }
+
+                        if (PreserveExistingMapMods)
+                        {
+                            if (!identified || rarity != ItemRarity.Rare) { skippedCorrupted++; continue; }
+                            if (!safe) { skippedUnsafe++; continue; }
+                            if (!hasMirror) { skippedUnusable++; continue; }
+                        }
+                    }
+
                     if (corrupted)
                     {
                         if (!identified)
@@ -1056,7 +1137,7 @@ namespace AutoExile.Systems
                     int rarityScore = (corrupted, rarity) switch
                     {
                         (true, _) => 4, // Ready safe corrupted map (no Vaal/Chaos needed!)
-                        (false, ItemRarity.Rare) => safe ? 3 : 1,
+                        (false, ItemRarity.Rare) => (RequireDeliriumMirror && hasMirror && safe) ? 5 : (safe ? 3 : 1),
                         (false, ItemRarity.Magic) => 2,
                         _ => 0,
                     };
@@ -1091,7 +1172,19 @@ namespace AutoExile.Systems
                     if (activeMinTier > 0 && x.Tier < activeMinTier) return false;
                     if (x.Tier > 16) return false;
                     if (IsCorruptedItem(x.Entity))
-                        return IsReadyCorruptedMap(x.Entity, x.Tier, DangerousMapModsCsv, AllowUnidentifiedCorrupted);
+                        return !RequireDeliriumMirror && IsReadyCorruptedMap(x.Entity, x.Tier, DangerousMapModsCsv, AllowUnidentifiedCorrupted);
+                    if (RequireDeliriumMirror)
+                    {
+                        if (MapModChecker.IsMirroredMap(x.Entity) || MapModChecker.HasMapInfluence(x.Entity) || MapModChecker.IsDeliriousMap(x.Entity))
+                            return false;
+                        if (PreserveExistingMapMods)
+                        {
+                            if (!x.Entity.TryGetComponent<Mods>(out var im) || !im.Identified || im.ItemRarity != ItemRarity.Rare)
+                                return false;
+                            if (!modChecker.IsSafe(x.Entity) || !MapModChecker.HasDeliriumMirrorMod(x.Entity))
+                                return false;
+                        }
+                    }
                     return true;
                 }).ToList();
                 int haveQualifiedMaps = usableInvMaps.Count;
@@ -1149,20 +1242,20 @@ namespace AutoExile.Systems
                         return StashResult.InProgress;
                     }
 
-                    // All stash tabs exhausted! If we saw a usable T15/T14 in another tab earlier, switch back to it.
-                    if (candidates.Count == 0 && _bestMapTierSeen >= activeMinTier && !string.IsNullOrEmpty(_bestMapTabSeen))
+                    // All stash tabs exhausted! If we saw a usable T15/T14/T16 in another tab earlier, switch back to it (capped at 3 tries!).
+                    if (candidates.Count == 0 && _bestMapTierSeen >= activeMinTier && !string.IsNullOrEmpty(_bestMapTabSeen) && _mapReturnToBestCount < 3)
                     {
                         if (!string.Equals(curMapTab, _bestMapTabSeen, StringComparison.OrdinalIgnoreCase))
                         {
+                            _mapReturnToBestCount++;
                             _regularTriedMapSubTabs.Clear();
                             _activeMapSubTabKey = "";
                             _mapStashSubTabClickAttempts = 0;
-                            _mapWithdrawAttempts = 0;
                             _pendingTabSwitch = _bestMapTabSeen;
                             _afterTabSwitch = StashPhase.WithdrawItems;
                             _phase = StashPhase.SwitchToWithdrawTab;
                             _phaseStartTime = DateTime.Now;
-                            Log?.Invoke($"[Stash] No T16 found across all tabs — returning to '{_bestMapTabSeen}' for T{_bestMapTierSeen}");
+                            Log?.Invoke($"[Stash] Returning to '{_bestMapTabSeen}' for T{_bestMapTierSeen} ({_mapReturnToBestCount}/3, cur='{curMapTab}')");
                             Status = $"Returning to '{_bestMapTabSeen}' for T{_bestMapTierSeen} map";
                             return StashResult.InProgress;
                         }
@@ -1207,13 +1300,14 @@ namespace AutoExile.Systems
                 }
 
                 // If we already hold a qualifying map in inventory, check if stash has a STRICTLY HIGHER tier map.
-                // If so, return the lower-tier map right back into this tab and take the higher-tier one!
+                // Guard against deadlock when dump/stash tabs are full: never loop returning a T14 into a full tab!
                 if (haveQualifiedMaps >= wantTotal)
                 {
-                    if (wantTotal == 1 && bestStashTier > 0)
+                    if (wantTotal == 1 && bestStashTier > 0 && !AllDumpTabsFull && _mapUpgradeReturnAttempts < 1)
                     {
                         if (bestStashTier > bestInvTier && usableInvMaps.Count > 0)
                         {
+                            _mapUpgradeReturnAttempts++;
                             var returnItems = new List<(Vector2 FromAbs, int SizeX, int SizeY)>();
                             foreach (var invMap in invMapsNow)
                             {
@@ -1230,16 +1324,18 @@ namespace AutoExile.Systems
                     }
 
                     _mapWithdrawAttempts = 0;
+                    _mapUpgradeReturnAttempts = 0;
                     AdvanceOrFinishWithdraw(gc);
                     return StashResult.InProgress;
                 }
 
-                // If inventory holds rejected low-tier maps (< activeMinTier), store them first so they don't clog inventory
-                if (activeMinTier > 0 && invMapsNow.Count > haveQualifiedMaps)
+                // If inventory holds rejected low-tier maps (< activeMinTier), store them once (skip if stash is full)
+                if (activeMinTier > 0 && invMapsNow.Count > haveQualifiedMaps && !AllDumpTabsFull && _lowMapReturnAttempts < 1)
                 {
                     var lowMaps = invMapsNow.Where(m => m.Tier < activeMinTier).ToList();
                     if (lowMaps.Count > 0)
                     {
+                        _lowMapReturnAttempts++;
                         var returnLow = lowMaps.Select(m =>
                         {
                             var r = m.Slot.GetClientRect();
@@ -1348,12 +1444,25 @@ namespace AutoExile.Systems
             int deficit = Math.Max(0, wantTotal - haveInInv);
             var withdrawItems = new List<(Vector2 FromAbs, int SizeX, int SizeY)>();
             int pickedUnits = 0;
+            bool isCurrencyWithdraw = currentPath.Contains("Currency", StringComparison.OrdinalIgnoreCase);
+            bool isCurrencyTab = stashEl.VisibleStash?.InvType == InventoryType.CurrencyStash;
+            int maxStackPerClick = currentPath.Contains("CurrencyIdentification", StringComparison.OrdinalIgnoreCase) ||
+                                   currentPath.Contains("CurrencyPortal", StringComparison.OrdinalIgnoreCase) ? 40
+                                 : currentPath.Contains("CurrencyConvertToNormal", StringComparison.OrdinalIgnoreCase) ? 30
+                                 : currentPath.Contains("CurrencyRerollRare", StringComparison.OrdinalIgnoreCase) ? 20
+                                 : 10;
             foreach (var item in items)
             {
                 if (pickedUnits >= deficit)
                     break;
                 var entity = item.Entity;
-                if (entity?.Path?.Contains(currentPath, StringComparison.OrdinalIgnoreCase) != true)
+                if (entity?.Path == null) continue;
+                // CRITICAL: never match currency Shards (Alchemy Shard, Scroll Fragment) when withdrawing whole orbs!
+                if (isCurrencyWithdraw &&
+                    !currentPath.Contains("Shard", StringComparison.OrdinalIgnoreCase) &&
+                    entity.Path.Contains("Shard", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!entity.Path.Contains(currentPath, StringComparison.OrdinalIgnoreCase))
                     continue;
                 int sx = 1, sy = 1;
                 if (entity.TryGetComponent<Base>(out var b))
@@ -1365,25 +1474,32 @@ namespace AutoExile.Systems
                 if (entity.TryGetComponent<Stack>(out var st) && st.Size > 0)
                     slotUnits = st.Size;
                 var rect = item.GetClientRect();
-                withdrawItems.Add((new Vector2(
-                    windowRect.X + rect.Center.X,
-                    windowRect.Y + rect.Center.Y), sx, sy));
-                pickedUnits += slotUnits;
+                var slotAbs = new Vector2(windowRect.X + rect.Center.X, windowRect.Y + rect.Center.Y);
+                // In a Currency Stash Tab, one slot can hold e.g. 500 Alchemy Orbs, but each Ctrl+Click
+                // only moves one stack (10 Alchemy / 30 Scouring / 40 Scrolls / 20 Chaos). Queue enough
+                // clicks on the slot to cover the full deficit in one batch!
+                int clicksNeeded = (isCurrencyTab && slotUnits > maxStackPerClick)
+                    ? Math.Clamp((int)Math.Ceiling((double)Math.Min(deficit - pickedUnits, slotUnits) / maxStackPerClick), 1, 4)
+                    : 1;
+                for (int c = 0; c < clicksNeeded && pickedUnits < deficit; c++)
+                {
+                    withdrawItems.Add((slotAbs, sx, sy));
+                    pickedUnits += isCurrencyTab ? Math.Min(slotUnits, maxStackPerClick) : slotUnits;
+                }
             }
 
             if (withdrawItems.Count == 0)
             {
-                if (currentPath.Contains("Currency", StringComparison.OrdinalIgnoreCase) &&
-                    _portalWithdrawTriedTabs.Count < 5 &&
-                    gc.IngameState?.ServerData?.PlayerStashTabs != null)
+                if (isCurrencyWithdraw && gc.IngameState?.ServerData?.PlayerStashTabs != null)
                 {
                     string? currentName = GetCurrentStashTabName(gc);
                     if (!string.IsNullOrEmpty(currentName))
                         _portalWithdrawTriedTabs.Add(currentName);
 
                     string? nextTab = null;
-                    // Prefer Currency tab first, then common numbered tabs ("1".."4")
-                    foreach (var t in gc.IngameState.ServerData.PlayerStashTabs)
+                    var allTabs = gc.IngameState.ServerData.PlayerStashTabs;
+                    // 1. Prefer Currency tab first
+                    foreach (var t in allTabs)
                     {
                         var tn = t?.Name;
                         if (string.IsNullOrEmpty(tn) || _portalWithdrawTriedTabs.Contains(tn)) continue;
@@ -1394,17 +1510,21 @@ namespace AutoExile.Systems
                             break;
                         }
                     }
-                    if (nextTab == null)
+                    // 2. Then Dump tab (where Faustus-bought currency gets stashed if no Currency tab)
+                    if (nextTab == null && !string.IsNullOrEmpty(StoreTabName) && !_portalWithdrawTriedTabs.Contains(StoreTabName) &&
+                        allTabs.Any(t => string.Equals(t?.Name, StoreTabName, StringComparison.OrdinalIgnoreCase)))
                     {
-                        foreach (var fallback in new[] { "1", "2", "3", "4" })
+                        nextTab = StoreTabName;
+                    }
+                    // 3. Then any remaining tab (up to 8 tabs so we never miss a renamed tab)
+                    if (nextTab == null && _portalWithdrawTriedTabs.Count < 8)
+                    {
+                        foreach (var t in allTabs)
                         {
-                            if (_portalWithdrawTriedTabs.Contains(fallback)) continue;
-                            if (gc.IngameState.ServerData.PlayerStashTabs.Any(t =>
-                                string.Equals(t?.Name, fallback, StringComparison.OrdinalIgnoreCase)))
-                            {
-                                nextTab = fallback;
-                                break;
-                            }
+                            var tn = t?.Name;
+                            if (string.IsNullOrEmpty(tn) || _portalWithdrawTriedTabs.Contains(tn)) continue;
+                            nextTab = tn;
+                            break;
                         }
                     }
                     if (!string.IsNullOrEmpty(nextTab))
@@ -1418,15 +1538,41 @@ namespace AutoExile.Systems
                         return StashResult.InProgress;
                     }
                 }
-                if (currentPath.Contains("Currency", StringComparison.OrdinalIgnoreCase))
+                if (isCurrencyWithdraw)
+                {
+                    // For Chaos Orb trade carry withdrawals (e.g. pulling 200c for MapTrade),
+                    // don't spam Faustus craft restock when we still pulled usable Chaos into inventory;
+                    // HideoutFlow decides whether to call Faustus Divine->Chaos based on actual invChaos.
+                    bool isTradeChaosCarry = currentPath.Contains("CurrencyRerollRare", StringComparison.OrdinalIgnoreCase) && wantTotal >= 40;
+                    if (!isTradeChaosCarry)
+                    {
+                        string friendlyMissing = MapCurrencyPathToFriendlyName(currentPath);
+                        if (!string.IsNullOrEmpty(friendlyMissing))
+                        {
+                            MarkExternalCraftingOrbNeeded(friendlyMissing);
+                            Log?.Invoke($"[Stash] Short on '{friendlyMissing}' ({haveInInv}/{wantTotal} in inv, 0 left across stash tabs) — queued Faustus restock");
+                        }
+                    }
+                    else
+                    {
+                        Log?.Invoke($"[Stash] Finished Chaos trade withdrawal ({haveInInv}/{wantTotal}c in inventory across stash tabs)");
+                    }
+                }
+                Status = $"'{currentPath}' not found in tab ({haveInInv}/{wantTotal} have) — skipping";
+                AdvanceOrFinishWithdraw(gc);
+                return StashResult.InProgress;
+            }
+
+            // Even if we found partial stock in stash (e.g. 5 Scouring when we wanted 30), queue Faustus restock proactively
+            if (isCurrencyWithdraw && haveInInv + pickedUnits < wantTotal)
+            {
+                bool isTradeChaosCarry = currentPath.Contains("CurrencyRerollRare", StringComparison.OrdinalIgnoreCase) && wantTotal >= 40;
+                if (!isTradeChaosCarry)
                 {
                     string friendlyMissing = MapCurrencyPathToFriendlyName(currentPath);
                     if (!string.IsNullOrEmpty(friendlyMissing))
                         MarkExternalCraftingOrbNeeded(friendlyMissing);
                 }
-                Status = $"'{currentPath}' not found in tab ({haveInInv}/{wantTotal} have) — skipping";
-                AdvanceOrFinishWithdraw(gc);
-                return StashResult.InProgress;
             }
 
             Status = $"Withdrawing '{currentPath}' ({haveInInv}/{wantTotal}, taking {withdrawItems.Count} slot(s))";
@@ -2034,14 +2180,17 @@ namespace AutoExile.Systems
                         return StashResult.InProgress;
 
                     AllDumpTabsFull = true;
-                    Log?.Invoke($"[Stash] Dump tab '{curTab}' full and no backup tabs left ({itemsToStore.Count} items left in inventory) — closing stash");
-                    if (_returnToWithdrawAfterStore)
+                    int freeAfterFull = CountFreeInventoryCells(gc);
+                    if (_returnToWithdrawAfterStore && freeAfterFull >= 6)
                     {
+                        Log?.Invoke($"[Stash] Dump tab '{curTab}' full and no backup tabs left ({itemsToStore.Count} left, {freeAfterFull} free) — returning to withdraw");
                         _returnToWithdrawAfterStore = false;
                         _phaseStartTime = DateTime.Now;
                         EnterFirstStashPhase(gc);
                         return StashResult.InProgress;
                     }
+                    Log?.Invoke($"[Stash] Dump tab '{curTab}' full and no backup tabs left ({itemsToStore.Count} items left, {freeAfterFull} free) — closing stash");
+                    _returnToWithdrawAfterStore = false;
                     Status = $"Dump tab full ({itemsToStore.Count} left) — closing stash";
                     return EnterCloseStash();
                 }
@@ -2060,14 +2209,17 @@ namespace AutoExile.Systems
                         return StashResult.InProgress;
 
                     AllDumpTabsFull = true;
-                    Log?.Invoke($"[Stash] Dump tab '{curTab}' has no free slots and no backup tabs left ({itemsToStore.Count} items left) — closing stash");
-                    if (_returnToWithdrawAfterStore)
+                    int freeAfterNoSlots = CountFreeInventoryCells(gc);
+                    if (_returnToWithdrawAfterStore && freeAfterNoSlots >= 6)
                     {
+                        Log?.Invoke($"[Stash] Dump tab '{curTab}' has no free slots and no backup tabs left ({itemsToStore.Count} left, {freeAfterNoSlots} free) — returning to withdraw");
                         _returnToWithdrawAfterStore = false;
                         _phaseStartTime = DateTime.Now;
                         EnterFirstStashPhase(gc);
                         return StashResult.InProgress;
                     }
+                    Log?.Invoke($"[Stash] Dump tab '{curTab}' has no free slots and no backup tabs left ({itemsToStore.Count} items left, {freeAfterNoSlots} free) — closing stash");
+                    _returnToWithdrawAfterStore = false;
                     Status = $"Dump tab full ({itemsToStore.Count} left) — closing stash";
                     return EnterCloseStash();
                 }
@@ -2105,7 +2257,10 @@ namespace AutoExile.Systems
         {
             if (!BotInput.BackgroundMode)
             {
-                BotInput.CtrlClickBatch(items.Select(x => x.FromAbs).ToList());
+                // When NoPhysicalMouseNavigation is active in foreground mode, use fast save->snap->Ctrl+Click->restore
+                // so PoE's Stash UI always registers item transfers without stealing the user's mouse!
+                BotInput.CtrlClickBatch(items.Select(x => x.FromAbs).ToList(),
+                    instantRestoreCursor: BotInput.NoPhysicalMouseNavigation);
                 return;
             }
 
@@ -2127,7 +2282,8 @@ namespace AutoExile.Systems
         {
             if (!BotInput.BackgroundMode)
             {
-                BotInput.CtrlClickBatch(items.Select(x => x.FromAbs).ToList(), onComplete);
+                BotInput.CtrlClickBatch(items.Select(x => x.FromAbs).ToList(), onComplete,
+                    instantRestoreCursor: BotInput.NoPhysicalMouseNavigation);
                 return;
             }
 
@@ -2140,7 +2296,7 @@ namespace AutoExile.Systems
             BotInput.CtrlClickBatch(items.Select(x => x.FromAbs).ToList(), onComplete);
         }
 
-        private static int CountFreeInventoryCells(GameController gc)
+        internal static int CountFreeInventoryCells(GameController gc)
         {
             const int cols = 12, rows = 5;
             var occupied = new bool[cols, rows];
@@ -2167,7 +2323,7 @@ namespace AutoExile.Systems
             return free;
         }
 
-        private static bool TryBuildInventoryDropMoves(GameController gc, SharpDX.RectangleF windowRect,
+        internal static bool TryBuildInventoryDropMoves(GameController gc, SharpDX.RectangleF windowRect,
             List<(Vector2 FromAbs, int SizeX, int SizeY)> items,
             out List<(Vector2 From, Vector2 To)> moves)
         {
@@ -2434,14 +2590,29 @@ namespace AutoExile.Systems
         private static void SortInventoryMapsForCrafting(
             List<(ServerInventory.InventSlotItem SlotItem, Entity Entity, int Tier)> maps,
             string dangerousModsCsv,
-            bool allowUnidentifiedCorrupted)
+            bool allowUnidentifiedCorrupted,
+            bool requireDeliriumMirror = false)
         {
             // Deterministic ordering:
-            // 1. Prefer an ALREADY READY corrupted safe T16 map (so we never waste Vaal Orbs crafting a 2nd map!).
-            // 2. Highest Tier first.
-            // 3. Stable grid order (PosX, PosY, Address) so the exact same map stays at index [0] across craft steps!
+            // 1. When RequireDeliriumMirror is ON, ALWAYS prefer Mirror-suffix safe Rare maps first!
+            // 2. Prefer an ALREADY READY corrupted safe T16 map (so we never waste Vaal Orbs crafting a 2nd map!).
+            // 3. Highest Tier first.
+            // 4. Stable grid order (PosX, PosY, Address) so the exact same map stays at index [0] across craft steps!
+            var mirrorChecker = requireDeliriumMirror ? new MapModChecker(dangerousModsCsv) : null;
             maps.Sort((a, b) =>
             {
+                if (requireDeliriumMirror && mirrorChecker != null)
+                {
+                    bool aMirror = !IsCorruptedItem(a.Entity) && a.Entity.TryGetComponent<Mods>(out var am) && am.Identified &&
+                                   am.ItemRarity == ItemRarity.Rare && mirrorChecker.IsSafe(a.Entity) &&
+                                   !MapModChecker.IsDeliriousMap(a.Entity) && MapModChecker.HasDeliriumMirrorMod(a.Entity);
+                    bool bMirror = !IsCorruptedItem(b.Entity) && b.Entity.TryGetComponent<Mods>(out var bm) && bm.Identified &&
+                                   bm.ItemRarity == ItemRarity.Rare && mirrorChecker.IsSafe(b.Entity) &&
+                                   !MapModChecker.IsDeliriousMap(b.Entity) && MapModChecker.HasDeliriumMirrorMod(b.Entity);
+                    int mirrorCmp = bMirror.CompareTo(aMirror);
+                    if (mirrorCmp != 0) return mirrorCmp;
+                }
+
                 bool aReady = IsReadyCorruptedMap(a.Entity, a.Tier, dangerousModsCsv, allowUnidentifiedCorrupted);
                 bool bReady = IsReadyCorruptedMap(b.Entity, b.Tier, dangerousModsCsv, allowUnidentifiedCorrupted);
                 int readyCmp = bReady.CompareTo(aReady);
@@ -2461,11 +2632,12 @@ namespace AutoExile.Systems
         }
 
         public static bool NeedsMapCrafting(GameController gc, string dangerousModsCsv,
-            int minMapQuantity = 0, bool useChisels = false, bool useVaalOrbs = false, bool allowUnidentifiedCorrupted = true)
+            int minMapQuantity = 0, bool useChisels = false, bool useVaalOrbs = false, bool allowUnidentifiedCorrupted = true,
+            bool useExaltedOrbs = false, bool preserveExistingMods = false, bool requireDeliriumMirror = false)
         {
             var maps = GetUsableInventoryMaps(gc);
             if (maps.Count == 0) return false;
-            SortInventoryMapsForCrafting(maps, dangerousModsCsv, allowUnidentifiedCorrupted);
+            SortInventoryMapsForCrafting(maps, dangerousModsCsv, allowUnidentifiedCorrupted, requireDeliriumMirror);
             var top = maps[0];
             var entity = top.Entity;
             if (IsCorruptedItem(entity))
@@ -2477,6 +2649,18 @@ namespace AutoExile.Systems
                 if (cMods.ItemRarity != ItemRarity.Rare) return true;
                 var cChecker = new MapModChecker(dangerousModsCsv);
                 return !cChecker.IsSafe(entity);
+            }
+
+            if (preserveExistingMods)
+            {
+                if (!entity.TryGetComponent<Mods>(out var pMods) || !pMods.Identified || pMods.ItemRarity != ItemRarity.Rare)
+                    return true; // will be stashed safely without rerolling
+                var pChecker = new MapModChecker(dangerousModsCsv);
+                if (!pChecker.IsSafe(entity))
+                    return true; // will be stashed for resale
+                if (useExaltedOrbs && (pMods.ExplicitMods?.Count ?? 0) < 6)
+                    return true;
+                return false;
             }
 
             if (useVaalOrbs)
@@ -2492,8 +2676,14 @@ namespace AutoExile.Systems
             if (mods.ItemRarity == ItemRarity.Normal || mods.ItemRarity == ItemRarity.Magic)
                 return true;
 
+            if (requireDeliriumMirror && (MapModChecker.IsDeliriousMap(entity) || !MapModChecker.HasDeliriumMirrorMod(entity)))
+                return true;
+
             var checker = new MapModChecker(dangerousModsCsv);
             if (!checker.IsSafe(entity))
+                return true;
+
+            if (useExaltedOrbs && (mods.ExplicitMods?.Count ?? 0) < 6)
                 return true;
 
             if (minMapQuantity > 0)
@@ -2638,7 +2828,9 @@ namespace AutoExile.Systems
                     if (IsUsableMap(item.Item))
                         count++;
                 }
-                else if (item.Item?.Path?.Contains(pathSubstring, StringComparison.OrdinalIgnoreCase) == true)
+                else if (item.Item?.Path?.Contains(pathSubstring, StringComparison.OrdinalIgnoreCase) == true &&
+                         (pathSubstring.Contains("Shard", StringComparison.OrdinalIgnoreCase) ||
+                          !item.Item.Path.Contains("Shard", StringComparison.OrdinalIgnoreCase)))
                 {
                     int stackSize = 1;
                     if (item.Item.TryGetComponent<Stack>(out var stack) && stack.Size > 0)
@@ -2711,6 +2903,20 @@ namespace AutoExile.Systems
 
         private StashResult TickCloseStash(GameController gc)
         {
+            // Never close stash with a modal "Destroy it instead?" popup or a held item stuck on the cursor!
+            if (TryDismissCannotDropPopup(gc, Log))
+            {
+                _lastActionTime = DateTime.Now.AddMilliseconds(350);
+                Status = "Dismissed 'cannot drop' popup (KEEP)";
+                return StashResult.InProgress;
+            }
+            if (TryReleaseHeldCursorItem(gc, Log, allowUseItemCancel: true))
+            {
+                _lastActionTime = DateTime.Now.AddMilliseconds(350);
+                Status = "Returning held item from cursor before closing stash";
+                return StashResult.InProgress;
+            }
+
             // Already closed?
             if (gc.IngameState.IngameUi.StashElement?.IsVisible != true)
             {
@@ -2724,6 +2930,150 @@ namespace AutoExile.Systems
             _lastActionTime = DateTime.Now;
             Status = "Closing stash";
             return StashResult.InProgress;
+        }
+
+        /// <summary>
+        /// Safely detects PoE's "You cannot drop that item here. Destroy it instead?" modal popup
+        /// and ALWAYS clicks KEEP (never DESTROY!). Returns true if an action was taken.
+        /// </summary>
+        public static bool TryDismissCannotDropPopup(GameController gc, Action<string>? log = null)
+        {
+            try
+            {
+                var ui = gc.IngameState?.IngameUi;
+                if (ui == null) return false;
+                var windowRect = gc.Window.GetWindowRectangle();
+
+                var candidates = new List<Element>();
+                if (ui.PopUpWindow?.IsVisible == true)
+                    candidates.Add(ui.PopUpWindow);
+                if (ui.Children != null)
+                {
+                    foreach (var ch in ui.Children)
+                    {
+                        if (ch == null || !ch.IsVisible) continue;
+                        if (candidates.Any(c => c.Address == ch.Address)) continue;
+                        var r = ch.GetClientRect();
+                        if (r.Width >= 160 && r.Height >= 55 && r.Width <= windowRect.Width * 0.85f && r.Height <= windowRect.Height * 0.6f)
+                            candidates.Add(ch);
+                    }
+                }
+
+                foreach (var root in candidates)
+                {
+                    var texts = new List<string>();
+                    Element? keepBtn = null;
+                    void Walk(Element? el, int depth)
+                    {
+                        if (el == null || !el.IsVisible || depth > 7) return;
+                        string t = "";
+                        try { t = el.Text?.Trim() ?? ""; } catch { }
+                        if (!string.IsNullOrEmpty(t))
+                        {
+                            texts.Add(t);
+                            // SAFETY: match exact "KEEP" only, never anything containing "DESTROY"
+                            if (keepBtn == null &&
+                                string.Equals(t, "KEEP", StringComparison.OrdinalIgnoreCase))
+                            {
+                                keepBtn = el;
+                            }
+                        }
+                        var kids = el.Children;
+                        if (kids == null) return;
+                        for (int i = 0; i < kids.Count; i++)
+                            Walk(kids[i], depth + 1);
+                    }
+                    Walk(root, 0);
+
+                    bool isCannotDropModal = texts.Any(t =>
+                        t.Contains("cannot drop", StringComparison.OrdinalIgnoreCase) ||
+                        t.Contains("destroy it instead", StringComparison.OrdinalIgnoreCase));
+                    if (!isCannotDropModal || keepBtn == null) continue;
+
+                    // Prefer clickable parent rect if text leaf is tiny
+                    var btnRect = keepBtn.GetClientRect();
+                    if ((btnRect.Width < 25 || btnRect.Height < 12) && keepBtn.Parent != null && keepBtn.Parent.IsVisible)
+                    {
+                        var pr = keepBtn.Parent.GetClientRect();
+                        if (pr.Width >= 25 && pr.Height >= 12) btnRect = pr;
+                    }
+                    if (btnRect.Width < 10 || btnRect.Height < 10) continue;
+
+                    // Double-check safety: text of clicked element must NEVER mention DESTROY
+                    string verifyTxt = "";
+                    try { verifyTxt = keepBtn.Text?.Trim() ?? ""; } catch { }
+                    if (verifyTxt.Contains("destroy", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    var clickAbs = new Vector2(windowRect.X + btnRect.Center.X, windowRect.Y + btnRect.Center.Y);
+                    BotInput.ClickRealHold(clickAbs, hoverMs: 60, holdMs: 50);
+                    log?.Invoke($"[SAFETY] Dismissed 'cannot drop / destroy' popup via KEEP at ({btnRect.Center.X:F0},{btnRect.Center.Y:F0})");
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>
+        /// Safely returns an item stuck on the player's cursor back into an empty inventory slot
+        /// (opening inventory with 'I' if needed) or stash center if inventory is full.
+        /// Never drops items onto the ground. Returns true if an action was taken.
+        /// </summary>
+        public static bool TryReleaseHeldCursorItem(GameController gc, Action<string>? log = null, bool allowUseItemCancel = false)
+        {
+            try
+            {
+                var ui = gc.IngameState?.IngameUi;
+                var cur = ui?.Cursor;
+                if (ui == null || cur == null) return false;
+                bool holdingPhysical = cur.ChildCount > 0;
+                bool strayAction = cur.Action != MouseActionType.Free;
+                if (!holdingPhysical && (!allowUseItemCancel || !strayAction)) return false;
+
+                var windowRect = gc.Window.GetWindowRectangle();
+                if (!holdingPhysical)
+                {
+                    log?.Invoke($"[SAFETY] Canceling stray cursor mode ({cur.Action})");
+                    BotInput.RightClick(new Vector2(windowRect.X + windowRect.Width * 0.5f, windowRect.Y + windowRect.Height * 0.35f));
+                    return true;
+                }
+
+                // Physical item held on cursor — make sure Inventory is open so we can place it safely
+                if (ui.InventoryPanel?.IsVisible != true)
+                {
+                    log?.Invoke($"[SAFETY] Opening inventory (I) to safely release held cursor item (cc={cur.ChildCount})");
+                    BotInput.PressKey(Keys.I);
+                    return true;
+                }
+
+                // Try larger footprints first so even 2x4 gear doesn't fail on an edge cell; maps fall through safely
+                foreach (var (sx, sy) in new[] { (2, 4), (2, 3), (2, 2), (1, 1) })
+                {
+                    if (TryBuildInventoryDropMoves(gc, windowRect,
+                        new List<(Vector2, int, int)> { (Vector2.Zero, sx, sy) }, out var freeSlot) && freeSlot.Count > 0)
+                    {
+                        var dest = freeSlot[0].To;
+                        BotInput.ClickRealHold(dest, hoverMs: 60, holdMs: 50);
+                        log?.Invoke($"[SAFETY] Released held cursor item (cc={cur.ChildCount}) into free inventory cell ({dest.X - windowRect.X:F0},{dest.Y - windowRect.Y:F0}, fit={sx}x{sy})");
+                        return true;
+                    }
+                }
+
+                // Inventory completely full — if stash is visible, click stash center to drop item there
+                if (ui.StashElement?.IsVisible == true)
+                {
+                    var stashRect = ui.StashElement.GetClientRect();
+                    if (stashRect.Width > 50 && stashRect.Height > 50)
+                    {
+                        var sAbs = new Vector2(windowRect.X + stashRect.Center.X, windowRect.Y + stashRect.Center.Y);
+                        BotInput.ClickRealHold(sAbs, hoverMs: 60, holdMs: 50);
+                        log?.Invoke($"[SAFETY] Inventory full — released held cursor item (cc={cur.ChildCount}) into stash center");
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         // =================================================================
@@ -2774,6 +3124,16 @@ namespace AutoExile.Systems
             if (IsAsyncStashStepRunning || BotInput.IsBatchRunning)
                 return StashResult.InProgress;
 
+            // Confirm actual currency consumption after the previous craft step finished
+            if (!string.IsNullOrEmpty(_pendingSpentOrbName))
+            {
+                int afterCount = CountInventoryItems(gc, PathExalted);
+                if (_pendingSpentOrbName == "Exalted Orb" && afterCount < _pendingSpentOrbBefore)
+                    OnCurrencySpent?.Invoke("Exalted Orb", Math.Max(1, _pendingSpentOrbBefore - afterCount));
+                _pendingSpentOrbName = null;
+                _pendingSpentOrbBefore = 0;
+            }
+
             if ((DateTime.Now - _lastActionTime).TotalMilliseconds < Math.Max(ActionCooldownMs, 300))
                 return StashResult.InProgress;
 
@@ -2785,7 +3145,7 @@ namespace AutoExile.Systems
                 EnterStorePhase(gc);
                 return StashResult.InProgress;
             }
-            SortInventoryMapsForCrafting(invMaps, DangerousMapModsCsv, AllowUnidentifiedCorrupted);
+            SortInventoryMapsForCrafting(invMaps, DangerousMapModsCsv, AllowUnidentifiedCorrupted, RequireDeliriumMirror);
             var target = invMaps[0];
             if (!AllowMapTierFallback && MinMapTier > 0 && target.Tier < MinMapTier)
             {
@@ -2833,20 +3193,41 @@ namespace AutoExile.Systems
                 return StashResult.InProgress;
             }
 
-            if (_craftStepsTaken >= MaxCraftStepsPerMap)
+            bool selfRollDelirium = RequireDeliriumMirror && !PreserveExistingMapMods;
+            int maxSteps = selfRollDelirium ? 400 : MaxCraftStepsPerMap;
+            if (_craftStepsTaken >= maxSteps)
             {
-                Log?.Invoke($"[CraftMap] Reached max craft steps ({MaxCraftStepsPerMap}) on T{target.Tier} map — proceeding");
+                Log?.Invoke($"[CraftMap] Reached max craft steps ({maxSteps}) on T{target.Tier} map — proceeding");
                 _craftCompleted = true;
                 EnterStorePhase(gc);
                 return StashResult.InProgress;
             }
 
             int mapQuality = GetMapQuality(mapEntity);
-            bool needsChisel = UseChisels && !_chiselUnavailable && identified && mapQuality < 20;
+            bool needsChisel = !PreserveExistingMapMods && UseChisels && !_chiselUnavailable && identified && mapQuality < 20;
+
+            // PreserveExistingMapMods (e.g. Delirium Mirror T16): NEVER Scour/Alch/Chaos/Chisel/Vaal!
+            // Only Exalt 4-5 mod safe Rare maps to 6 mods; if an Exalt hits a dangerous mod, stash for resale.
+            if (PreserveExistingMapMods)
+            {
+                if (!identified || rarity != ItemRarity.Rare || !isSafe ||
+                    (RequireDeliriumMirror && (MapModChecker.IsDeliriousMap(mapEntity) || !MapModChecker.HasDeliriumMirrorMod(mapEntity))))
+                {
+                    string reason = !isSafe
+                        ? $"dangerous mod after Exalt ({string.Join(", ", badMods)})"
+                        : "does not match Delirium Mirror requirements";
+                    Log?.Invoke($"[CraftMap] PreserveMods: stashing T{target.Tier} map for resale ({reason}) — NEVER rerolling!");
+                    _vaaledBrickedMapAddrs.Add(mapEntity.Address);
+                    LastMapCraftBricked = true;
+                    _craftCompleted = true;
+                    EnterStorePhase(gc);
+                    return StashResult.InProgress;
+                }
+            }
 
             int mapIiq = 0;
             bool lowQuantity = false;
-            if (identified && rarity == ItemRarity.Rare && isSafe && MinMapQuantity > 0)
+            if (!PreserveExistingMapMods && identified && rarity == ItemRarity.Rare && isSafe && MinMapQuantity > 0)
             {
                 mapIiq = MapModChecker.GetItemQuantity(mapEntity);
                 if (mapIiq == 0 && (mods?.ExplicitMods?.Count ?? 0) >= 3)
@@ -2863,18 +3244,27 @@ namespace AutoExile.Systems
                 }
             }
 
+            bool missingDeliriumMirror = selfRollDelirium &&
+                (MapModChecker.IsDeliriousMap(mapEntity) || !MapModChecker.HasDeliriumMirrorMod(mapEntity));
             int explicitModCount = mods?.ExplicitMods?.Count ?? 0;
-            bool needsExalted = UseExaltedOrbs && !_exaltedUnavailable && explicitModCount < 6;
-            bool needsVaal = UseVaalOrbs && !_vaalUnavailable;
+            bool exaltAllowedByPrice = IsExaltAllowedByPrice(MaxExaltPriceChaos, CurrentExaltPriceChaos);
+            if (UseExaltedOrbs && explicitModCount < 6 && !exaltAllowedByPrice && !_loggedExaltPriceSkip)
+            {
+                _loggedExaltPriceSkip = true;
+                Log?.Invoke($"[CraftMap] Skipping Exalted Orb slam: live price {CurrentExaltPriceChaos:F1}c > MaxExaltPriceChaos ({MaxExaltPriceChaos}c)");
+            }
+            bool needsExalted = UseExaltedOrbs && exaltAllowedByPrice && !_exaltedUnavailable && !missingDeliriumMirror && explicitModCount < 6;
+            bool needsVaal = !PreserveExistingMapMods && UseVaalOrbs && !_vaalUnavailable;
 
-            // Goal: Rare, Safe, Chiselled (if enabled & available), meets MinMapQuantity, Exalted (to 6 mods), and Vaaled (if enabled & available)!
-            if (identified && rarity == ItemRarity.Rare && isSafe && !needsChisel && !lowQuantity && !needsExalted && !needsVaal)
+            // Goal: Rare, Safe, Delirium Mirror (when required), Chiselled (if enabled & available), meets MinMapQuantity, Exalted (to 6 mods), and Vaaled (if enabled & available)!
+            if (identified && rarity == ItemRarity.Rare && isSafe && !missingDeliriumMirror && !needsChisel && !lowQuantity && !needsExalted && !needsVaal)
             {
                 if (_craftStepsTaken > 0)
                 {
                     var iiqNote = mapIiq > 0 ? $", IIQ={mapIiq}%" : "";
                     var qNote = mapQuality > 0 ? $", Q={mapQuality}%" : "";
-                    Log?.Invoke($"[CraftMap] T{target.Tier} Rare map ready (safe{iiqNote}{qNote} after {_craftStepsTaken} step(s))");
+                    var mirNote = selfRollDelirium ? ", Mirror=OK" : "";
+                    Log?.Invoke($"[CraftMap] T{target.Tier} Rare map ready (safe{mirNote}{iiqNote}{qNote} after {_craftStepsTaken} step(s))");
                 }
                 _craftCompleted = true;
                 EnterStorePhase(gc);
@@ -2936,49 +3326,106 @@ namespace AutoExile.Systems
             }
             else if (rarity == ItemRarity.Magic)
             {
-                // Prefer Regal Orb; fallback Scouring (if Alchemy exists); fallback Alteration if dangerous
-                orbPos = FindCurrencyPos(gc, PathRegal);
-                if (orbPos.HasValue) { orbPath = PathRegal; orbLabel = "Regal Orb"; }
-                else if (FindCurrencyPos(gc, PathScouring).HasValue && FindCurrencyPos(gc, PathAlchemy).HasValue)
+                if (selfRollDelirium)
                 {
-                    orbPos = FindCurrencyPos(gc, PathScouring);
-                    orbPath = PathScouring;
-                    orbLabel = "Orb of Scouring (for Alch)";
-                }
-                else if (TrySwitchToNextCraftTab(gc, "Regal/Alchemy Orb"))
-                {
-                    return StashResult.InProgress;
-                }
-                else if (!isSafe)
-                {
-                    orbPos = FindCurrencyPos(gc, PathAlteration);
-                    if (orbPos.HasValue) { orbPath = PathAlteration; orbLabel = "Orb of Alteration"; }
+                    // Self-rolling Delirium Mirror: Scour -> Alchemy (never waste a Regal Orb)
+                    if (FindCurrencyPos(gc, PathScouring).HasValue && FindCurrencyPos(gc, PathAlchemy).HasValue)
+                    {
+                        orbPos = FindCurrencyPos(gc, PathScouring);
+                        orbPath = PathScouring;
+                        orbLabel = "Orb of Scouring (for Alch -> Mirror)";
+                    }
+                    else if (TrySwitchToNextCraftTab(gc, "Orb of Scouring / Alchemy"))
+                    {
+                        return StashResult.InProgress;
+                    }
+                    else
+                    {
+                        OutOfCraftingCurrency = true;
+                        MissingCraftingOrbName = FindCurrencyPos(gc, PathScouring).HasValue ? "Orb of Alchemy" : "Orb of Scouring";
+                        MarkExternalCraftingOrbNeeded(MissingCraftingOrbName);
+                        Log?.Invoke($"[CraftMap] Missing {MissingCraftingOrbName} for Scour+Alch Delirium roll — deferring to Faustus");
+                        _craftCompleted = true;
+                        EnterStorePhase(gc);
+                        return StashResult.InProgress;
+                    }
                 }
                 else
                 {
-                    Log?.Invoke($"[CraftMap] No Regal/Scour+Alch available for T{target.Tier} Magic map — running Magic as-is");
-                    _craftCompleted = true;
-                    EnterStorePhase(gc);
-                    return StashResult.InProgress;
+                    // Prefer Regal Orb; fallback Scouring (if Alchemy exists); fallback Alteration if dangerous
+                    orbPos = FindCurrencyPos(gc, PathRegal);
+                    if (orbPos.HasValue) { orbPath = PathRegal; orbLabel = "Regal Orb"; }
+                    else if (FindCurrencyPos(gc, PathScouring).HasValue && FindCurrencyPos(gc, PathAlchemy).HasValue)
+                    {
+                        orbPos = FindCurrencyPos(gc, PathScouring);
+                        orbPath = PathScouring;
+                        orbLabel = "Orb of Scouring (for Alch)";
+                    }
+                    else if (TrySwitchToNextCraftTab(gc, "Regal/Alchemy Orb"))
+                    {
+                        return StashResult.InProgress;
+                    }
+                    else if (!isSafe)
+                    {
+                        orbPos = FindCurrencyPos(gc, PathAlteration);
+                        if (orbPos.HasValue) { orbPath = PathAlteration; orbLabel = "Orb of Alteration"; }
+                    }
+                    else
+                    {
+                        Log?.Invoke($"[CraftMap] No Regal/Scour+Alch available for T{target.Tier} Magic map — running Magic as-is");
+                        _craftCompleted = true;
+                        EnterStorePhase(gc);
+                        return StashResult.InProgress;
+                    }
                 }
             }
-            else if (rarity == ItemRarity.Rare && (!isSafe || lowQuantity))
+            else if (rarity == ItemRarity.Rare && (!isSafe || lowQuantity || missingDeliriumMirror))
             {
                 string rerollReason = !isSafe
                     ? string.Join(", ", badMods)
-                    : $"IIQ {mapIiq}% < {MinMapQuantity}%";
-                // Dangerous mods or low IIQ: prefer Chaos Orb, fallback Scouring + Alchemy
-                orbPos = FindCurrencyPos(gc, PathChaos);
-                if (orbPos.HasValue) { orbPath = PathChaos; orbLabel = $"Chaos Orb (reroll: {rerollReason})"; }
-                else if (FindCurrencyPos(gc, PathScouring).HasValue && FindCurrencyPos(gc, PathAlchemy).HasValue)
+                    : missingDeliriumMirror
+                        ? "no Delirium Mirror"
+                        : $"IIQ {mapIiq}% < {MinMapQuantity}%";
+
+                if (selfRollDelirium)
                 {
-                    orbPos = FindCurrencyPos(gc, PathScouring);
-                    orbPath = PathScouring;
-                    orbLabel = $"Orb of Scouring (reroll: {rerollReason})";
+                    // Self-rolling Delirium Mirror: strictly Scour + Alchemy loop (user request)
+                    if (FindCurrencyPos(gc, PathScouring).HasValue && FindCurrencyPos(gc, PathAlchemy).HasValue)
+                    {
+                        orbPos = FindCurrencyPos(gc, PathScouring);
+                        orbPath = PathScouring;
+                        orbLabel = $"Orb of Scouring (reroll: {rerollReason})";
+                    }
+                    else if (TrySwitchToNextCraftTab(gc, "Orb of Scouring / Alchemy"))
+                    {
+                        return StashResult.InProgress;
+                    }
+                    else
+                    {
+                        OutOfCraftingCurrency = true;
+                        MissingCraftingOrbName = FindCurrencyPos(gc, PathScouring).HasValue ? "Orb of Alchemy" : "Orb of Scouring";
+                        MarkExternalCraftingOrbNeeded(MissingCraftingOrbName);
+                        Log?.Invoke($"[CraftMap] Missing {MissingCraftingOrbName} for Scour+Alch Delirium roll — deferring to Faustus");
+                        _craftCompleted = true;
+                        EnterStorePhase(gc);
+                        return StashResult.InProgress;
+                    }
                 }
-                else if (TrySwitchToNextCraftTab(gc, "Chaos Orb"))
+                else
                 {
-                    return StashResult.InProgress;
+                    // Dangerous mods or low IIQ: prefer Chaos Orb, fallback Scouring + Alchemy
+                    orbPos = FindCurrencyPos(gc, PathChaos);
+                    if (orbPos.HasValue) { orbPath = PathChaos; orbLabel = $"Chaos Orb (reroll: {rerollReason})"; }
+                    else if (FindCurrencyPos(gc, PathScouring).HasValue && FindCurrencyPos(gc, PathAlchemy).HasValue)
+                    {
+                        orbPos = FindCurrencyPos(gc, PathScouring);
+                        orbPath = PathScouring;
+                        orbLabel = $"Orb of Scouring (reroll: {rerollReason})";
+                    }
+                    else if (TrySwitchToNextCraftTab(gc, "Chaos Orb"))
+                    {
+                        return StashResult.InProgress;
+                    }
                 }
             }
             else if (rarity == ItemRarity.Rare && isSafe && !needsChisel && !lowQuantity && needsExalted)
@@ -3046,6 +3493,11 @@ namespace AutoExile.Systems
             _craftStepRunning = true;
             _craftStepsTaken++;
             _phaseStartTime = DateTime.Now;
+            if (orbPath == PathExalted)
+            {
+                _pendingSpentOrbName = "Exalted Orb";
+                _pendingSpentOrbBefore = CountInventoryItems(gc, PathExalted);
+            }
             Log?.Invoke($"[CraftMap] Step {_craftStepsTaken}: applying {orbLabel} to T{target.Tier} ({rarity})");
             Status = $"Crafting T{target.Tier} map: {orbLabel}";
             _craftTask = DoCraftStepAsync(gc, orbPos.Value, mapAbsPos);
@@ -3073,6 +3525,16 @@ namespace AutoExile.Systems
 
             if (IsAsyncStashStepRunning || BotInput.IsBatchRunning)
                 return StashResult.InProgress;
+
+            // Confirm actual currency consumption after the previous craft step finished
+            if (!string.IsNullOrEmpty(_pendingSpentOrbName))
+            {
+                int afterCount = CountInventoryItems(gc, PathExalted);
+                if (_pendingSpentOrbName == "Exalted Orb" && afterCount < _pendingSpentOrbBefore)
+                    OnCurrencySpent?.Invoke("Exalted Orb", Math.Max(1, _pendingSpentOrbBefore - afterCount));
+                _pendingSpentOrbName = null;
+                _pendingSpentOrbBefore = 0;
+            }
 
             if ((DateTime.Now - _lastActionTime).TotalMilliseconds < Math.Max(ActionCooldownMs, 320))
                 return StashResult.InProgress;
@@ -3490,6 +3952,16 @@ namespace AutoExile.Systems
             // Wait for batch to finish
             if (IsAsyncStashStepRunning || BotInput.IsBatchRunning)
                 return StashResult.InProgress;
+
+            // Confirm actual currency consumption after the previous craft step finished
+            if (!string.IsNullOrEmpty(_pendingSpentOrbName))
+            {
+                int afterCount = CountInventoryItems(gc, PathExalted);
+                if (_pendingSpentOrbName == "Exalted Orb" && afterCount < _pendingSpentOrbBefore)
+                    OnCurrencySpent?.Invoke("Exalted Orb", Math.Max(1, _pendingSpentOrbBefore - afterCount));
+                _pendingSpentOrbName = null;
+                _pendingSpentOrbBefore = 0;
+            }
 
             // If batch already ran, move to close
             if (_incubatorsApplied > 0)

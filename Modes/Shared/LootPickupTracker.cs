@@ -44,11 +44,18 @@ namespace AutoExile.Modes.Shared
 
             if (result == InteractionResult.Succeeded)
             {
-                ctx.LootTracker.RecordItem(_pendingItemName, _pendingValue, _pendingEntityId);
-                _pickupCount++;
-                // Blacklist the entity to prevent re-pickup from entity flicker
-                // (item may briefly reappear on ground after successful pickup)
-                ctx.Loot.MarkFailed(_pendingEntityId, "picked up");
+                if (ctx.Interaction.LastPickupVerifiedInInventory)
+                {
+                    ctx.LootTracker.RecordItem(_pendingItemName, _pendingValue, _pendingEntityId);
+                    _pickupCount++;
+                    // Blacklist briefly to prevent re-pickup from entity flicker
+                    ctx.Loot.MarkFailed(_pendingEntityId, "picked up");
+                }
+                else
+                {
+                    ctx.Log($"[LootTask] Unverified pickup for '{_pendingItemName}' ({_pendingValue:F0}c) — NOT recording yet, 3s recheck");
+                    ctx.Loot.MarkFailed(_pendingEntityId, "unverified gone");
+                }
             }
             else if (result == InteractionResult.Failed)
             {

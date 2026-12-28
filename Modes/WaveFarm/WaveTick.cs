@@ -58,6 +58,11 @@ namespace AutoExile.Modes.WaveFarm
 
         private IFarmPlan _plan = null!;
         private DateTime _lastMechanicScan = DateTime.MinValue;
+        // Stuck-in-combat pack watchdog (catches unreachable/immortal multi-mob packs where single-target check never fires)
+        private DateTime _packStallStart = DateTime.MinValue;
+        private Vector2 _packStallAnchorPos;
+        private int _packStallBestCount = int.MaxValue;
+        private int _packStallRescues;
         // Compact per-map telemetry (60s periodic + MapEnd summary)
         private readonly Dictionary<string, double> _phaseSeconds = new();
         private DateTime _lastPhaseTickAt = DateTime.MinValue;
@@ -72,6 +77,7 @@ namespace AutoExile.Modes.WaveFarm
         private readonly Dictionary<long, int> _bossTransitionAttempts = new();
         private long _pendingBossTransitionId;
         private Vector2 _pendingBossTransitionPos;
+        private DateTime _bossTransitionTeleportGraceUntil = DateTime.MinValue;
         private bool _inBossArena;
         private DateTime _enteredNewBlobAt = DateTime.MinValue;
         private Vector2 _newBlobLandingPos;
@@ -107,6 +113,7 @@ namespace AutoExile.Modes.WaveFarm
         private Dictionary<uint, Vector2> _leftAreaBossIcons = new();
         private readonly Dictionary<uint, Vector2> _currentAreaBossIcons = new();
         private readonly Dictionary<uint, Vector2> _rememberedBossDoors = new();
+        private bool _retriedFailedBossDoors;
         private readonly Dictionary<uint, Vector2> _rememberedBossBeacons = new();
         private readonly List<(Vector2 Pos, string Label, int Priority)> _tileBossHints = new();
         // Persisted across death re-entries on the SAME map instance hash so we sprint straight back to the boss!
@@ -175,6 +182,16 @@ namespace AutoExile.Modes.WaveFarm
         private DateTime _exploreWatchLastTick = DateTime.MinValue;
         private Vector2 _exploreLastPlayerPos = Vector2.Zero;
         private DateTime _explorePlayerMovedAt = DateTime.MinValue;
+        // Non-resettable global map progress watchdog (never cleared by Combat/Dodge/task-switches)
+        private DateTime _exploreGlobalProgressAt = DateTime.MinValue;
+        private float _exploreGlobalProgressCov = -1f;
+        private Vector2 _exploreGlobalProgressPos = Vector2.Zero;
+        private int _exploreGlobalProgressKills;
+        // Global P6 progress watchdog: catches ANY deadlock in P6:ExploreAndBoss (including WaveAction.None / HpDegen dodging)
+        private DateTime _p6StallProgressAt = DateTime.MinValue;
+        private float _p6StallCov = -1f;
+        private int _p6StallKills;
+        private int _p6StallAttacks;
         // Global non-resettable unreachable-target watchdog (never cleared by Combat/Dodge/Task switches)
         private int _exploreUnreachableStreak;
         private DateTime _exploreGlobalUnreachableSince = DateTime.MinValue;
@@ -247,6 +264,7 @@ namespace AutoExile.Modes.WaveFarm
             _bossTransitionAttempts.Clear();
             _pendingBossTransitionId = 0;
             _pendingBossTransitionPos = Vector2.Zero;
+            _bossTransitionTeleportGraceUntil = DateTime.MinValue;
             _inBossArena = false;
             _enteredNewBlobAt = DateTime.MinValue;
             _newBlobLandingPos = Vector2.Zero;
@@ -271,6 +289,9 @@ namespace AutoExile.Modes.WaveFarm
             if (!preserveBossTracking)
             {
                 _phaseSeconds.Clear();
+            _packStallStart = DateTime.MinValue;
+            _packStallBestCount = int.MaxValue;
+            _packStallRescues = 0;
                 _lastPhaseTickAt = DateTime.MinValue;
                 _lastTelemetryLogAt = DateTime.MinValue;
             }
@@ -280,6 +301,7 @@ namespace AutoExile.Modes.WaveFarm
             }
             _bossRadarRestoredThisRun = false;
             _rememberedBossDoors.Clear();
+            _retriedFailedBossDoors = false;
             _rememberedBossBeacons.Clear();
             _tileBossHints.Clear();
             _visitedBossHints.Clear();
@@ -319,6 +341,14 @@ namespace AutoExile.Modes.WaveFarm
             _exploreWatchLastTick = DateTime.MinValue;
             _exploreLastPlayerPos = Vector2.Zero;
             _explorePlayerMovedAt = DateTime.MinValue;
+            _exploreGlobalProgressAt = DateTime.MinValue;
+            _exploreGlobalProgressCov = -1f;
+            _exploreGlobalProgressPos = Vector2.Zero;
+            _exploreGlobalProgressKills = 0;
+            _p6StallProgressAt = DateTime.MinValue;
+            _p6StallCov = -1f;
+            _p6StallKills = 0;
+            _p6StallAttacks = 0;
             _exploreUnreachableStreak = 0;
             _exploreGlobalUnreachableSince = DateTime.MinValue;
             _exploreUnreachableAnchor = Vector2.Zero;
@@ -354,7 +384,7 @@ namespace AutoExile.Modes.WaveFarm
             bool hasBossReturnDoor = false;
             foreach (var t in ctx.Entities.AreaTransitions)
             {
-                if (t != null && t.IsValid && Vector2.Distance(t.GridPosNum, landingPos) <= 45f)
+                if (t != null && t.IsValid && Vector2.Distance(t.GridPosNum, landingPos) <= 65f)
                 {
                     MarkBossTransitionVisited(t.GridPosNum);
                     var tPath = t.Path ?? "";
@@ -367,6 +397,7 @@ namespace AutoExile.Modes.WaveFarm
 
             _pendingBossTransitionId = 0;
             _pendingBossTransitionPos = Vector2.Zero;
+            _bossTransitionTeleportGraceUntil = DateTime.MinValue;
             bool hasBossNearby = FindNearestAliveUnique(ctx, landingPos) != null;
             _inBossArena = newBlobIndex > 0 && (hadPendingBossDoor || hasBossReturnDoor || hasBossNearby);
             _enteredNewBlobAt = DateTime.Now;
@@ -613,6 +644,37 @@ namespace AutoExile.Modes.WaveFarm
                 LogMapTelemetry(ctx, "60s");
             }
 
+            // Global P6 stall watchdog: catches ANY P6:ExploreAndBoss deadlock (e.g. WaveAction.None,
+            // unreachable Strand boss door after death re-entry, or HpDegen->Q dodging in place)
+            // even when P0 Survival briefly preempts ticks.
+            var lastHandled = _pipeline.LastHandledTask ?? "";
+            if (result == WaveTaskResult.Handled && lastHandled.StartsWith("P6:", StringComparison.OrdinalIgnoreCase))
+            {
+                float curCovP6 = ctx.Exploration.ActiveBlobCoverage;
+                int curAttacksP6 = ctx.Combat.PrimaryAttackCastCount;
+                bool madeP6Progress = _p6StallProgressAt == DateTime.MinValue
+                    || curCovP6 >= _p6StallCov + 0.015f
+                    || _killedBossIds.Count > _p6StallKills
+                    || curAttacksP6 > _p6StallAttacks
+                    || ctx.Mechanics.ActiveMechanic != null;
+                if (madeP6Progress)
+                {
+                    _p6StallProgressAt = telNow;
+                    _p6StallCov = curCovP6;
+                    _p6StallKills = _killedBossIds.Count;
+                    _p6StallAttacks = curAttacksP6;
+                }
+                else if ((telNow - _p6StallProgressAt).TotalSeconds >= 55.0)
+                {
+                    double stalledP6 = (telNow - _p6StallProgressAt).TotalSeconds;
+                    ctx.Navigation.Stop(gc);
+                    _p6StallProgressAt = telNow;
+                    ctx.Log($"[Wave] P6 global stall watchdog ({stalledP6:F0}s no progress: decision={Decision}, status='{Status}', cov={curCovP6:P0}, pos=({playerPos.X:F0},{playerPos.Y:F0}), failed={_failedExploreTargets.Count}, doors={_rememberedBossDoors.Count}, attacks={curAttacksP6}) — exiting map cleanly");
+                    Status = $"P6 stall >55s ({curCovP6:P0}) — exiting map";
+                    return true;
+                }
+            }
+
             // Unkillable boss / heavy single-target watchdog: never spin for 5+ minutes around a
             // tanky/over-buffed/immune boss (e.g. Run #956 Blacksmith 324s / 1080 attacks).
             if (ctx.Combat.InCombat && ctx.Combat.BestTarget != null && ctx.Combat.BestTarget.IsValid && ctx.Combat.BestTarget.IsAlive)
@@ -661,17 +723,72 @@ namespace AutoExile.Modes.WaveFarm
                 _singleTargetId = 0;
             }
 
+            // General stuck-in-combat pack watchdog: never spend 15+ minutes attacking an
+            // unreachable/walled/immortal multi-monster pack (e.g. 5 monsters oscillating target priority).
+            if (ctx.Combat.InCombat && ctx.Combat.NearbyMonsterCount > 0 && ctx.Mechanics.ActiveMechanic == null)
+            {
+                var pNow = DateTime.Now;
+                int curCount = ctx.Combat.NearbyMonsterCount;
+                bool movedFar = _packStallStart != DateTime.MinValue && Vector2.Distance(playerPos, _packStallAnchorPos) > 28f;
+                if (_packStallStart == DateTime.MinValue || movedFar || curCount < _packStallBestCount)
+                {
+                    _packStallStart = pNow;
+                    _packStallAnchorPos = playerPos;
+                    _packStallBestCount = curCount;
+                    if (movedFar) _packStallRescues = 0;
+                }
+                else
+                {
+                    double stalledSec = (pNow - _packStallStart).TotalSeconds;
+                    if (_packStallRescues == 0 && stalledSec >= 35.0)
+                    {
+                        var bt = ctx.Combat.BestTarget;
+                        Vector2 blCenter = bt != null && bt.IsValid ? bt.GridPosNum : playerPos;
+                        float btDist = bt != null && bt.IsValid ? Vector2.Distance(playerPos, bt.GridPosNum) : -1f;
+                        float btHp = bt != null && bt.IsValid ? (bt.GetComponent<ExileCore.PoEMemory.Components.Life>()?.HPPercentage ?? -1f) : -1f;
+                        int blCount = ctx.Combat.BlacklistUnreachableNear(gc, blCenter, 45f, includeUnique: false);
+                        ctx.Log($"[Wave] Combat pack stall ({stalledSec:F0}s at ({playerPos.X:F0},{playerPos.Y:F0}), count={curCount}, " +
+                                $"target='{bt?.RenderName ?? "?"}' id={bt?.Id ?? 0} rarity={bt?.Rarity} dist={btDist:F0}g hp={btHp:P0}) — blacklisted {blCount} unreachable mob(s) & moving on");
+                        _packStallRescues = 1;
+                        _packStallStart = pNow;
+                        ctx.Combat.InvalidateThreatScan();
+                        ctx.Navigation.Stop(gc);
+                        _forceReEval = true;
+                    }
+                    else if (_packStallRescues >= 1 && stalledSec >= 25.0)
+                    {
+                        var bt = ctx.Combat.BestTarget;
+                        ctx.Log($"[Wave] Hard combat pack stall after rescue (count={curCount}, target='{bt?.RenderName ?? "?"}' id={bt?.Id ?? 0} path='{bt?.Path ?? ""}') — exiting map cleanly");
+                        _packStallStart = DateTime.MinValue;
+                        _packStallBestCount = int.MaxValue;
+                        _packStallRescues = 0;
+                        Status = "Stuck in combat pack — exiting map";
+                        return true;
+                    }
+                }
+            }
+            else
+            {
+                _packStallStart = DateTime.MinValue;
+                _packStallBestCount = int.MaxValue;
+                _packStallRescues = 0;
+            }
+
             return result == WaveTaskResult.ExitMap;
         }
 
         public void ResetMapTelemetry(BotContext ctx)
         {
             _phaseSeconds.Clear();
+            _packStallStart = DateTime.MinValue;
+            _packStallBestCount = int.MaxValue;
+            _packStallRescues = 0;
             _lastPhaseTickAt = DateTime.MinValue;
             _lastTelemetryLogAt = DateTime.Now;
             ctx.Navigation.ResetTelemetry();
             ctx.Combat.ResetAttackTelemetry();
             BotInput.ResetUserMouseTelemetry();
+            BotInput.ResetFastLootTelemetry();
             ctx.Perf.Reset();
         }
 
@@ -708,6 +825,10 @@ namespace AutoExile.Modes.WaveFarm
             ctx.Log($"[Telemetry][{tag}] Move: walk={ctx.Navigation.WalkTickCount} wb={ctx.Navigation.WhirlingBladesCastCount} fd={ctx.Navigation.FlameDashCastCount} other={ctx.Navigation.OtherDashCastCount} | " +
                     $"DashRejectTop3=[{ctx.Navigation.FormatTopDashRejects(3)}] | MaxPath={ctx.Navigation.MaxPathfindMs}ms | " +
                     $"Tick={tickStats.AvgMs:F1}ms(p95={tickStats.P95Ms:F1}ms) Frame={frameStats.AvgMs:F1}ms(p95={frameStats.P95Ms:F1}ms,~{estFps:F0}fps) Top=[{topPerf}]");
+            ctx.Log($"[Telemetry][{tag}] FastLoot: engine={BotInput.ActiveFastLootEngine} postMsg={BotInput.FastLootPostMsgClicks} restore={BotInput.FastLootRestoreClicks} fallback={BotInput.FastLootPostMsgAutoFallback} bgNav={BotInput.NoPhysicalMouseNavigation}");
+            var abyssStats = ctx.Mechanics.GetMechanic<Mechanics.AbyssMechanic>();
+            if (abyssStats != null && (abyssStats.MapEncountersDetected > 0 || abyssStats.MapChestsOpened > 0))
+                ctx.Log($"[Abyss][MapStats][{tag}] {abyssStats.FormatMapStats()}");
         }
 
         // ── P0: Survival (TryDodge + urgent Strongbox escape always preempt combat, looting, and mechanics) ──
@@ -870,7 +991,10 @@ namespace AutoExile.Modes.WaveFarm
             // on THIS VERY TICK instead of dying mid-click!
             if (ctx.Interaction.IsBusy)
             {
-                if (_lootPickup.HasPending && safety.ShouldAbortLootOrGold)
+                bool lootAbortNeeded = safety.EffectiveHpPercent < 0.65f ||
+                    (safety.DodgeUrgent &&
+                     (safety.IsGroundUnsafe || safety.EffectiveHpPercent < 0.90f || safety.NearestLiveMobDist <= 60f));
+                if (_lootPickup.HasPending && lootAbortNeeded)
                 {
                     string mobDistStr = safety.NearestLiveMobDist < 10000f ? $"{safety.NearestLiveMobDist:F0}g" : "none";
                     _lootPickup.CancelPending(ctx,
@@ -886,6 +1010,11 @@ namespace AutoExile.Modes.WaveFarm
                         return WaveTaskResult.Handled;
                 }
             }
+
+            // Priority Shrine preemption over normal combat (especially Divine Shrine making packs invulnerable!):
+            // Only yields to P0:Survival dodge or critical HP (< 62%).
+            if (!ctx.Interaction.IsBusy && _worldActivation.TryPreemptCombatForShrine(f) == WaveTaskResult.Handled)
+                return WaveTaskResult.Handled;
 
             // ── 2. Combat fires continuously ──
             // Skipped above when mechanic is active — mechanics call combat.Tick() themselves
@@ -1055,7 +1184,20 @@ namespace AutoExile.Modes.WaveFarm
                     Vector2.Distance(playerPos, ctx.Combat.NearestMonsterPos.Value) <= (isRangedBuild ? 64f : 34f);
             }
 
-            bool denseEnough = closeThreat || (pauseDensity > 0 && ctx.Combat.InCombat &&
+            bool lootGuardEngage = false;
+            if (safety.HasNearbyHostile && ctx.Loot.HasLootNearby)
+            {
+                foreach (var c in ctx.Loot.Candidates)
+                {
+                    if (!c.IsGold && c.Distance <= 75f)
+                    {
+                        lootGuardEngage = true;
+                        break;
+                    }
+                }
+            }
+
+            bool denseEnough = closeThreat || lootGuardEngage || (pauseDensity > 0 && ctx.Combat.InCombat &&
                 ctx.Combat.WeightedDensity >= pauseDensity);
 
             if (denseEnough || rareDetour)
@@ -1617,6 +1759,15 @@ namespace AutoExile.Modes.WaveFarm
                         }
                     }
                     _pendingBossTransitionId = 0;
+                    if (result == InteractionResult.Succeeded)
+                    {
+                        // PoE takes ~400-1200ms after clicking the Arena door before player GridPos jumps into blob #1.
+                        // Hold off ExitMap/Explore until OnEnteredNewBlob fires (or 2.5s grace expires) so we never
+                        // trigger MapEnd mid-teleport into the Boss Arena!
+                        _bossTransitionTeleportGraceUntil = DateTime.Now.AddSeconds(2.5);
+                        Status = "Entering Boss Arena — waiting for teleport...";
+                        return WaveTaskResult.Handled;
+                    }
                 }
 
                 if (ctx.Interaction.IsBusy)
@@ -1628,16 +1779,23 @@ namespace AutoExile.Modes.WaveFarm
                 _forceReEval = true;
             }
 
+            if (DateTime.Now < _bossTransitionTeleportGraceUntil)
+            {
+                Status = "Entering Boss Arena — waiting for teleport...";
+                return WaveTaskResult.Handled;
+            }
+
             // ── 4. Periodic mechanic detection (strict priority: Shrines -> Altars -> Legion -> Augury -> Boss) ──
             if (!AtlasBossRush && (DateTime.Now - _lastMechanicScan).TotalMilliseconds >= MechanicScanIntervalMs)
             {
                 using var _s = ctx.Perf.SectionScope("mechanic.detect");
                 bool hasNearbyAltar = ctx.AltarHandler.HasNearbyAltar(ctx, playerPos, 110f);
                 bool hasRememberedShrineNearby = _worldActivation.TryGetRememberedShrineTarget(ctx, playerPos, out float remShrD) != null && remShrD <= 140f;
-                bool hasImmediatePriorityLoot = _lootPickup.HasImmediatePriorityLoot(ctx);
-
                 bool unsafeToEngageMechanic = f.Safety.HasMeleeAmbush ||
                     (f.IsRanged && f.Safety.LiveHostileCount > 0 && f.Safety.NearestLiveMobDist <= 38f);
+                if (!unsafeToEngageMechanic)
+                    _lootPickup.ScanIfDue(ctx);
+                bool hasImmediatePriorityLoot = _lootPickup.HasImmediatePriorityLoot(ctx);
                 if (!unsafeToEngageMechanic &&
                     !hasImmediatePriorityLoot &&
                     !_worldActivation.HasGuardedShrineNearby &&
@@ -1651,19 +1809,30 @@ namespace AutoExile.Modes.WaveFarm
                     bool deferCauldronForHigherPriority = false;
                     if (detected is AuguryMechanic)
                     {
-                        if (_worldActivation.TryGetRememberedShrineTarget(ctx, playerPos, out _) != null ||
-                            ctx.AltarHandler.GetNextRememberedAltar(ctx, playerPos, 450f).HasValue)
+                        float cauldronDist = detected.AnchorGridPos.HasValue
+                            ? Vector2.Distance(playerPos, detected.AnchorGridPos.Value)
+                            : float.MaxValue;
+                        bool cauldronRightHere = cauldronDist <= 45f;
+                        if (!cauldronRightHere)
                         {
-                            deferCauldronForHigherPriority = true;
-                        }
-                        else if (!string.Equals(ctx.Settings.Mechanics.Legion.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
-                        {
-                            foreach (var m in ctx.Mechanics.AllMechanics)
+                            bool closeShrineWaiting =
+                                _worldActivation.TryGetRememberedShrineTarget(ctx, playerPos, out float shDist) != null &&
+                                shDist <= 140f;
+                            bool closeAltarWaiting =
+                                ctx.AltarHandler.GetNextRememberedAltar(ctx, playerPos, 140f).HasValue;
+                            if (closeShrineWaiting || closeAltarWaiting)
                             {
-                                if (m is LegionMechanic legM && legM.GetNextRememberedMonolith(ctx, playerPos).HasValue)
+                                deferCauldronForHigherPriority = true;
+                            }
+                            else if (!string.Equals(ctx.Settings.Mechanics.Legion.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                            {
+                                foreach (var m in ctx.Mechanics.AllMechanics)
                                 {
-                                    deferCauldronForHigherPriority = true;
-                                    break;
+                                    if (m is LegionMechanic legM && legM.GetNextRememberedMonolith(ctx, playerPos).HasValue)
+                                    {
+                                        deferCauldronForHigherPriority = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1802,8 +1971,8 @@ namespace AutoExile.Modes.WaveFarm
                         }
 
                         // 3) Step right up to burrowed/dormant bosses (e.g. Tunneltrap needs <= 8g to emerge!)
-                        // and wait up to 25s for emergence / invulnerability phase to end.
-                        if (invulnSec < 25.0)
+                        // and wait up to 15s for emergence / invulnerability phase to end.
+                        if (invulnSec < 15.0)
                         {
                             float dBoss = Vector2.Distance(playerPos, rushBoss.GridPosNum);
                             if (dBoss > 20f && !IsFailedExploreTarget(rushBoss.GridPosNum))
@@ -1819,6 +1988,12 @@ namespace AutoExile.Modes.WaveFarm
                             }
                             Status = $"[AtlasRush] Waiting for boss phase: {rushBoss.RenderName} ({invulnSec:F0}s)";
                             return WaveAction.None;
+                        }
+                        if (ctx.Mechanics.ActiveMechanic is not AuguryMechanic)
+                        {
+                            ctx.Log($"[Wave] Boss '{rushBoss.RenderName}' remained invulnerable for {invulnSec:F0}s with no active Augury — exiting map cleanly");
+                            Status = $"Boss invulnerable {invulnSec:F0}s — exiting map";
+                            return WaveAction.ExitMap;
                         }
                     }
                     else
@@ -2346,7 +2521,11 @@ namespace AutoExile.Modes.WaveFarm
             // P3d (STRICT ORDER): Only enter a separate Boss Arena AFTER target map coverage (~80-85%)
             // is reached and ALL spotted Augury Cauldrons & Harvest chests are finished, so we invoke
             // maximum collected Fates on the boss without skipping any mechanics!
-            bool readyForBossArena = !_inBossArena && !_bossKilled && readyForBossEncounter;
+            // Also handle multi-part transition blobs (e.g. Tropical Island Cave -> Island 2): once inside
+            // blob > 0 without seeing a boss yet, take the far forward transition as soon as >= 45% cleared.
+            bool readyForNextPartInSubBlob = _inBossArena && ctx.Exploration.ActiveBlobIndex > 0
+                && !_bossKilled && !_sawUniqueBoss && coverage >= 0.45f;
+            bool readyForBossArena = (!_inBossArena && !_bossKilled && readyForBossEncounter) || readyForNextPartInSubBlob;
 
             if (readyForBossArena)
             {
@@ -2404,7 +2583,7 @@ namespace AutoExile.Modes.WaveFarm
             // boss / Boss Arena / remaining unexplored map up to 95% safety cap.
             bool coverageTargetMet = !_inBossArena &&
                 !ctx.Combat.InCombat &&
-                effectiveMinCoverage > 0f && effectiveMinCoverage < 0.98f &&
+                effectiveMinCoverage > 0f && effectiveMinCoverage <= 1.0f &&
                 coverage >= effectiveMinCoverage &&
                 !hasPendingMapObjectives;
 
@@ -2483,6 +2662,12 @@ namespace AutoExile.Modes.WaveFarm
                 // Even when PrioritizeBossCompletion is false (so Shrines/Altars/Legion/Cauldrons
                 // run BEFORE the boss), ALWAYS finish the Map Boss at the end of the map instead of
                 // portaling out early at 70% coverage without a boss kill!
+                // NEVER leave Island 1 of Tropical Island (or active Delirium map) before finding Cave / killing boss!
+                bool inDeliriumFogForExit = ctx.Mechanics.GetMechanic<Mechanics.DeliriumMechanic>()?.IsFogCurrentlyActive ?? false;
+                // NEVER exit at 96% while the Map Boss is still unkilled — on linear maps like Strand,
+                // the Boss Arena door sits in the final 3-4% at the tip of the map!
+                float exitCovThreshold = 0.995f;
+
                 bool huntBossBeforeExit = !_bossKilled &&
                     (_mapStartTime == DateTime.MinValue ||
                      (DateTime.Now - _mapStartTime).TotalSeconds < MapBossHuntMaxSeconds);
@@ -2493,6 +2678,22 @@ namespace AutoExile.Modes.WaveFarm
                     {
                         Status = $"Coverage {coverage:P0} reached — entering Boss Arena";
                         return bossTransForCompletion.Value;
+                    }
+                    else if (_rememberedBossDoors.Count > 0 && coverage >= 0.94f)
+                    {
+                        if (!_retriedFailedBossDoors)
+                        {
+                            _retriedFailedBossDoors = true;
+                            _failedExploreTargets.Clear();
+                            ctx.Log($"[BossRadar] Retrying {_rememberedBossDoors.Count} remembered Boss Arena door(s) at cov={coverage:P0} after clearing failed targets");
+                            var retryBeforeExit = TryGetBossArenaTransitionAction(ctx, playerPos);
+                            if (retryBeforeExit.HasValue)
+                            {
+                                Status = $"Retrying Boss Arena door ({coverage:P0})";
+                                return retryBeforeExit.Value;
+                            }
+                        }
+                        ctx.Log($"[BossRadar][DIAG] At cov={coverage:P0} with {_rememberedBossDoors.Count} remembered door(s) but TryGetBossArenaTransitionAction=null (blob={ctx.Exploration.ActiveBlobIndex})");
                     }
 
                     // If BossRadar already spotted the Map Boss / AuguryBossObject altar (up to 400g away!),
@@ -2508,9 +2709,9 @@ namespace AutoExile.Modes.WaveFarm
                         }
                     }
 
-                    // Boss/Arena not found yet: keep exploring up to 96% safety cap so we never abandon
-                    // the Map Boss or remaining Legion/Shrines sitting in the last corner of Dunes.
-                    if (coverage < 0.96f)
+                    // Boss/Arena not found yet: keep exploring up to safety cap so we never abandon
+                    // the Map Boss / Cave transition / remaining Shrines in the last corner!
+                    if (coverage < exitCovThreshold)
                     {
                         var bossSearchTarget = _clearPlan.IsInitialized && _clearPlan.CurrentTarget.HasValue
                             ? _clearPlan.CurrentTarget
@@ -2524,11 +2725,11 @@ namespace AutoExile.Modes.WaveFarm
                 }
 
                 // Only exit if boss was killed, OR no live/tracked boss remains (or phase timed out)
-                // and boss hunt time cap or 96%+ safety cap was reached.
+                // and boss hunt time cap or safety cap was reached.
                 bool noLiveTrackedBoss = aliveBoss == null && _trackedBossPositions.Count == 0;
                 bool safeToExitNow = _bossKilled ||
                                      ((noLiveTrackedBoss || bossPhaseTimedOut) &&
-                                      (!huntBossBeforeExit || coverage >= 0.96f));
+                                      (!huntBossBeforeExit || coverage >= exitCovThreshold));
                 if (safeToExitNow)
                 {
                     // Never exit on the exact millisecond a boss dies — PoE spawns boss & Augury Fate
@@ -2568,9 +2769,9 @@ namespace AutoExile.Modes.WaveFarm
                 var chunkTarget = _clearPlan.CurrentTarget.Value;
                 if (!IsFailedExploreTarget(chunkTarget))
                     return WaveAction.Explore(chunkTarget);
-                // Nav refused this chunk — pop it and try again next tick (do NOT fall through to ExitMap!).
+                // Nav refused this chunk — mark blocked and fall through immediately to terrain/boss fallback
+                // instead of spinning on WaveAction.None!
                 _clearPlan.SkipCurrent(ctx);
-                return WaveAction.None;
             }
 
             // Dormant map-boss approach. ThreatMap doesn't track non-hostile-alive entities,
@@ -2589,9 +2790,11 @@ namespace AutoExile.Modes.WaveFarm
                     return WaveAction.Explore(terrainTarget.Value);
             }
 
-            // P4b: Post-observation straggler hunt — ONLY when user explicitly asks for full 95%+ clear.
-            // Never chase leftover white trash mobs across the map when MinCoverage < 0.95!
-            bool allowStragglerHunt = !bossPriority && (effectiveMinCoverage <= 0f || effectiveMinCoverage >= 0.95f);
+            // P4b: Post-observation straggler hunt — ONLY when user explicitly asks for full 95%+ clear
+            // and NOT while racing Delirium fog (forward-only pushing keeps fog deep!).
+            bool inDeliriumFogForward = ctx.Settings.Mechanics.Delirium.DisableBacktrackingInFog.Value &&
+                (ctx.Mechanics.GetMechanic<Mechanics.DeliriumMechanic>()?.IsFogCurrentlyActive ?? false);
+            bool allowStragglerHunt = !bossPriority && !inDeliriumFogForward && (effectiveMinCoverage <= 0f || effectiveMinCoverage >= 0.95f);
             if (allowStragglerHunt && _clearPlan.IsInitialized && _clearPlan.IsComplete && ctx.ThreatMap.IsInitialized)
             {
                 var dense = ctx.ThreatMap.GetDensestAliveChunk(playerPos);
@@ -2618,6 +2821,19 @@ namespace AutoExile.Modes.WaveFarm
                 var bossTransitionAction = TryGetBossArenaTransitionAction(ctx, playerPos);
                 if (bossTransitionAction.HasValue)
                     return bossTransitionAction.Value;
+
+                // Last-chance rescue: if a Boss Arena door was spotted earlier in this map but its approach
+                // point got blacklisted into _failedExploreTargets during combat, clear failed targets once
+                // and re-attempt entering the Boss Arena before ever abandoning the boss!
+                if (!_retriedFailedBossDoors && _rememberedBossDoors.Count > 0)
+                {
+                    _retriedFailedBossDoors = true;
+                    _failedExploreTargets.Clear();
+                    ctx.Log($"[BossRadar] Retrying {_rememberedBossDoors.Count} remembered Boss Arena door(s) after clearing failed targets before ExitMap");
+                    var retryDoorAction = TryGetBossArenaTransitionAction(ctx, playerPos);
+                    if (retryDoorAction.HasValue)
+                        return retryDoorAction.Value;
+                }
             }
 
             // P5c: Post-boss loot & Augury settle — wait briefly in Boss Arena (or after seeing
@@ -2656,6 +2872,21 @@ namespace AutoExile.Modes.WaveFarm
                     {
                         Status = $"Searching for map boss ({ctx.Exploration.ActiveBlobCoverage:P0})";
                         return WaveAction.Explore(leftoverTerrain.Value);
+                    }
+                    // If Strand/linear tip regions got prematurely marked unreachable from far away,
+                    // clear failed targets ONCE before ever abandoning the Map Boss!
+                    if (!_retriedFailedBossDoors && ctx.Exploration.ActiveBlobCoverage < 0.99f && _failedExploreTargets.Count > 0)
+                    {
+                        _retriedFailedBossDoors = true;
+                        int clearedCount = _failedExploreTargets.Count;
+                        _failedExploreTargets.Clear();
+                        var retryTerrain = ctx.Exploration.GetNextExplorationTarget(playerPos);
+                        if (retryTerrain.HasValue)
+                        {
+                            ctx.Log($"[Wave] Retrying boss search at cov={ctx.Exploration.ActiveBlobCoverage:P0} after clearing {clearedCount} failed explore target(s)");
+                            Status = $"Retrying boss search ({ctx.Exploration.ActiveBlobCoverage:P0})";
+                            return WaveAction.Explore(retryTerrain.Value);
+                        }
                     }
                 }
             }
@@ -2737,11 +2968,21 @@ namespace AutoExile.Modes.WaveFarm
                 p.Contains("Afarud", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("MiniBoss", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("Phantasm", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("NullPortal", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("TentaclePortal", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("AfflictionBoss", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("DeliriumBoss", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Kosis", StringComparison.OrdinalIgnoreCase) ||
+                p.Contains("Omniphobia", StringComparison.OrdinalIgnoreCase) ||
                 p.Contains("LeagueWishes", StringComparison.OrdinalIgnoreCase))
                 return false;
             var rn = m.RenderName ?? "";
             if (rn.Equals("Daemon", StringComparison.OrdinalIgnoreCase) ||
                 rn.Contains("Phantasm", StringComparison.OrdinalIgnoreCase) ||
+                rn.Contains("Null Portal", StringComparison.OrdinalIgnoreCase) ||
+                rn.Contains("Tentacle Portal", StringComparison.OrdinalIgnoreCase) ||
+                rn.Contains("Kosis", StringComparison.OrdinalIgnoreCase) ||
+                rn.Contains("Omniphobia", StringComparison.OrdinalIgnoreCase) ||
                 rn.Contains("Afarud", StringComparison.OrdinalIgnoreCase) ||
                 rn.Contains("Ridan", StringComparison.OrdinalIgnoreCase))
                 return false;
@@ -2994,7 +3235,7 @@ namespace AutoExile.Modes.WaveFarm
             return ctx.Navigation.FindNearestWalkable(ctx.Game, arenaTarget, searchRadius: 20) ?? arenaTarget;
         }
 
-        private static bool IsBossArenaTransition(string? name, string? path, string? currentAreaName = null)
+        private static bool IsBossArenaTransition(string? name, string? path, string? currentAreaName = null, bool allowSameAreaForwardTransition = false)
         {
             var rawName = name ?? "";
             // Strip " | path" suffix added by BotCore.ScanAreaTransitions when checking RenderName
@@ -3007,11 +3248,16 @@ namespace AutoExile.Modes.WaveFarm
                 return true;
 
             // An AreaTransition whose RenderName matches the current map name (e.g. "Marshes" inside
-            // Marshes) is the Boss Arena EXIT door back to the main map — NEVER treat as an entrance!
+            // Marshes) is normally the Boss Arena EXIT door back to the main map — EXCEPT in multi-part
+            // maps like Tropical Island (Island 1 -> Cave -> Island 2), where the Cave's FAR exit door
+            // is ALSO named "Tropical Island" (> 85g away from the Cave landing/return door).
             if (!string.IsNullOrEmpty(currentAreaName) &&
                 !string.IsNullOrEmpty(n) &&
                 string.Equals(n, currentAreaName.Trim(), StringComparison.OrdinalIgnoreCase))
-                return false;
+            {
+                if (!allowSameAreaForwardTransition)
+                    return false;
+            }
 
             // Exclude side-mechanics / exits / portals / league sub-areas
             string combined = rawName + " " + p;
@@ -3120,7 +3366,8 @@ namespace AutoExile.Modes.WaveFarm
                             prio = 2;
                         else if (shortLower.Contains("sanctum") || shortLower.Contains("throne") ||
                                  shortLower.Contains("stairs_to_") || shortLower.Contains("stairs_down") ||
-                                 shortLower.Contains("stairs_up"))
+                                 shortLower.Contains("stairs_up") || shortLower.Contains("cave") ||
+                                 shortLower.Contains("tunnel") || shortLower.Contains("passage"))
                             prio = 1;
 
                         if (prio == 0)
@@ -3592,13 +3839,37 @@ namespace AutoExile.Modes.WaveFarm
         {
             var currentAreaName = ctx.Game.Area?.CurrentArea?.Name;
 
-            // 1. Check live targetable AreaTransition entities first
+            // 1. Check live targetable AreaTransition entities first — ALWAYS union EntityCache
+            //    with OnlyValidEntities (and TileEntities fallback below) so multi-part maps like
+            //    Tropical Island 'Cave' are never hidden behind an unrelated transition in EntityCache!
             ExileCore.PoEMemory.MemoryObjects.Entity? bestLive = null;
             float bestLiveDist = float.MaxValue;
-            foreach (var t in ctx.Entities.AreaTransitions)
+            var seenTransIds = new HashSet<uint>();
+            var liveTransitions = new List<ExileCore.PoEMemory.MemoryObjects.Entity>();
+            foreach (var ce in ctx.Entities.AreaTransitions)
+            {
+                if (ce != null && ce.IsValid && seenTransIds.Add(ce.Id))
+                    liveTransitions.Add(ce);
+            }
+            if (ctx.Game?.EntityListWrapper?.OnlyValidEntities != null)
+            {
+                foreach (var oe in ctx.Game.EntityListWrapper.OnlyValidEntities)
+                {
+                    if (oe != null && oe.IsValid && oe.Type == ExileCore.Shared.Enums.EntityType.AreaTransition &&
+                        seenTransIds.Add(oe.Id))
+                    {
+                        liveTransitions.Add(oe);
+                    }
+                }
+            }
+            bool canTakeForwardSameArea = ctx.Exploration.ActiveBlobIndex > 0 && !_bossKilled && !_sawUniqueBoss;
+            foreach (var t in liveTransitions)
             {
                 if (t == null || !t.IsValid || !t.IsTargetable) continue;
-                if (!IsBossArenaTransition(t.RenderName, t.Path, currentAreaName)) continue;
+                bool farFromLanding = _newBlobLandingPos == Vector2.Zero
+                    || Vector2.Distance(t.GridPosNum, _newBlobLandingPos) > 85f;
+                if (!IsBossArenaTransition(t.RenderName, t.Path, currentAreaName,
+                        allowSameAreaForwardTransition: canTakeForwardSameArea && farFromLanding)) continue;
                 if (IsBossTransitionVisited(t.GridPosNum)) continue;
                 if (_bossTransitionAttempts.GetValueOrDefault(t.Id) >= MaxBossTransitionAttempts) continue;
 
@@ -3621,17 +3892,15 @@ namespace AutoExile.Modes.WaveFarm
                     _pendingBossTransitionPos = bestLive.GridPosNum;
                     return WaveAction.Interact(bestLive.Id, bestLive.GridPosNum);
                 }
-                // Snap onto our active walkable blob first (up to 35g) so recessed doorways like
-                // Jungle Valley's 'The Loom Chamber' or Mausoleum's 'Arena' always resolve to a reachable point.
-                var navPos = ctx.Exploration.SnapToActiveBlob(bestLive.GridPosNum, 35f)
-                    ?? ctx.Navigation.FindNearestWalkable(ctx.Game, bestLive.GridPosNum, searchRadius: 35)
+                // Snap onto our active walkable blob first (up to 45g) so recessed doorways like
+                // Jungle Valley's 'The Loom Chamber', Tropical Island 'Cave', or Mausoleum's 'Arena' resolve cleanly.
+                var navPos = ctx.Exploration.SnapToActiveBlob(bestLive.GridPosNum, 45f)
+                    ?? (ctx.Game != null ? ctx.Navigation.FindNearestWalkable(ctx.Game, bestLive.GridPosNum, searchRadius: 45) : null)
                     ?? bestLive.GridPosNum;
                 if (!IsFailedExploreTarget(navPos))
                     return WaveAction.Explore(navPos);
 
-                // Even if navPos failed once, try a wider snap to the active blob — or hand off directly
-                // to Interact if close enough (<= 65g) so we NEVER abandon a live Boss Arena door!
-                var wideSnap = ctx.Exploration.SnapToActiveBlob(bestLive.GridPosNum, 60f);
+                var wideSnap = ctx.Exploration.SnapToActiveBlob(bestLive.GridPosNum, 65f);
                 if (wideSnap.HasValue && !IsFailedExploreTarget(wideSnap.Value))
                     return WaveAction.Explore(wideSnap.Value);
 
@@ -3654,19 +3923,17 @@ namespace AutoExile.Modes.WaveFarm
                     staleDoorIds.Add(kv.Key);
                     continue;
                 }
-                var navPos = ctx.Exploration.SnapToActiveBlob(kv.Value, 45f);
+                var navPos = ctx.Exploration.SnapToActiveBlob(kv.Value, 50f)
+                    ?? ctx.Exploration.SnapToActiveBlob(kv.Value, 85f)
+                    ?? (ctx.Game != null ? ctx.Navigation.FindNearestWalkable(ctx.Game, kv.Value, searchRadius: 45) : null);
                 if (!navPos.HasValue) continue;
                 if (IsFailedExploreTarget(navPos.Value)) continue;
 
                 float d = Vector2.Distance(playerPos, kv.Value);
                 if (d <= 12f)
                 {
-                    // Standing directly on the coordinate with no live targetable transition —
-                    // prune ONLY from remembered radar (NEVER MarkBossTransitionVisited, because
-                    // in indoor maps like Mausoleum/Dungeon a thin wall or delayed targetable state
-                    // must not permanently blacklist the real Boss Arena door!).
-                    staleDoorIds.Add(kv.Key);
-                    _persistedBossDoors.Remove(kv.Key);
+                    // Do NOT delete the remembered Boss Arena door just because we passed within 12g during combat!
+                    // Only IsBossTransitionVisited (entering a new blob / landing there) marks a door visited.
                     continue;
                 }
                 if (d < bestRadarDoorDist)
@@ -3681,6 +3948,34 @@ namespace AutoExile.Modes.WaveFarm
             if (bestRadarDoor.HasValue)
                 return WaveAction.Explore(bestRadarDoor.Value);
 
+            // 2b. Live TileEntities sweep fallback (catches Cave / Arena transitions not yet promoted to _rememberedBossDoors)
+            if (ctx.Game != null)
+            {
+                Vector2? bestTileDoor = null;
+                float bestTileDist = float.MaxValue;
+                foreach (var te in Tasks.PassiveRadarService.GetCachedTileEntities(ctx.Game))
+                {
+                    if (te.Type != ExileCore.Shared.Enums.EntityType.AreaTransition &&
+                        !te.Path.Contains("AreaTransition", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    bool farFromLanding = _newBlobLandingPos == Vector2.Zero
+                        || Vector2.Distance(te.GridPosNum, _newBlobLandingPos) > 85f;
+                    if (!IsBossArenaTransition(te.RenderName, te.Path, currentAreaName,
+                            allowSameAreaForwardTransition: canTakeForwardSameArea && farFromLanding)) continue;
+                    if (IsBossTransitionVisited(te.GridPosNum)) continue;
+
+                    var navPos = ctx.Exploration.SnapToActiveBlob(te.GridPosNum, 50f);
+                    if (!navPos.HasValue || IsFailedExploreTarget(navPos.Value)) continue;
+
+                    float d = Vector2.Distance(playerPos, te.GridPosNum);
+                    if (d <= 12f || d >= bestTileDist) continue;
+                    bestTileDist = d;
+                    bestTileDoor = navPos.Value;
+                }
+                if (bestTileDoor.HasValue)
+                    return WaveAction.Explore(bestTileDoor.Value);
+            }
+
             // 3. Fallback: check ExplorationMap.KnownTransitions recorded earlier in this blob
             int activeBlob = ctx.Exploration.ActiveBlobIndex;
             Vector2? bestKnown = null;
@@ -3688,11 +3983,14 @@ namespace AutoExile.Modes.WaveFarm
             foreach (var kt in ctx.Exploration.KnownTransitions)
             {
                 if (kt.SourceBlobIndex != activeBlob) continue;
-                if (!IsBossArenaTransition(kt.Name, kt.Name, currentAreaName)) continue;
+                bool farFromLanding = _newBlobLandingPos == Vector2.Zero
+                    || Vector2.Distance(kt.GridPos, _newBlobLandingPos) > 85f;
+                if (!IsBossArenaTransition(kt.Name, kt.Name, currentAreaName,
+                        allowSameAreaForwardTransition: canTakeForwardSameArea && farFromLanding)) continue;
                 if (IsBossTransitionVisited(kt.GridPos)) continue;
 
-                var navPos = ctx.Exploration.SnapToActiveBlob(kt.GridPos, 35f)
-                    ?? ctx.Navigation.FindNearestWalkable(ctx.Game, kt.GridPos, searchRadius: 35)
+                var navPos = ctx.Exploration.SnapToActiveBlob(kt.GridPos, 50f)
+                    ?? (ctx.Game != null ? ctx.Navigation.FindNearestWalkable(ctx.Game, kt.GridPos, searchRadius: 50) : null)
                     ?? kt.GridPos;
                 if (IsFailedExploreTarget(navPos)) continue;
 
@@ -3864,8 +4162,26 @@ namespace AutoExile.Modes.WaveFarm
                                 _exploreGlobalUnreachableSince = nowUnreach;
                             }
                             _exploreUnreachableStreak++;
+                            // When trapped next to an Augury cauldron / Abyss rock / water edge, A* fails for
+                            // every target in the map. Try a short direct nudge toward the nearest walkable cell
+                            // before ever abandoning a partially cleared map.
+                            if (_exploreUnreachableStreak == 3 || _exploreUnreachableStreak == 8 || _exploreUnreachableStreak == 14)
+                            {
+                                var nearWalk = ctx.Navigation.FindNearestWalkable(gc, playerPos, searchRadius: 20);
+                                if (nearWalk.HasValue && Vector2.Distance(playerPos, nearWalk.Value) >= 3f && BotInput.CanAct)
+                                {
+                                    var wPos = new Vector2(nearWalk.Value.X * 10.87f, nearWalk.Value.Y * 10.87f);
+                                    var pz = gc.Player.BoundsCenterPosNum.Z;
+                                    var sp = gc.IngameState.Camera.WorldToScreen(new Vector3(wPos.X, wPos.Y, pz));
+                                    var wr = gc.Window.GetWindowRectangle();
+                                    BotInput.StartMovement(new Vector2(wr.X + sp.X, wr.Y + sp.Y), ctx.Navigation.MoveKey);
+                                    ctx.Log($"[Wave] Unsticking player from unwalkable cell ({playerPos.X:F0},{playerPos.Y:F0}) -> ({nearWalk.Value.X:F0},{nearWalk.Value.Y:F0}) (streak={_exploreUnreachableStreak})");
+                                }
+                            }
                             double unreachSec = (nowUnreach - _exploreGlobalUnreachableSince).TotalSeconds;
-                            if (_exploreUnreachableStreak >= 20 || unreachSec >= 90.0)
+                            // Require at least 18s before exiting on streak so post-relog terrain/grid settle
+                            // doesn't immediately abort a valid map in 6s.
+                            if ((_exploreUnreachableStreak >= 20 && unreachSec >= 18.0) || unreachSec >= 90.0)
                             {
                                 ctx.Navigation.Stop(gc);
                                 ctx.Log($"[Wave] Global Explore unreachable stall (streak={_exploreUnreachableStreak}, elapsed={unreachSec:F0}s, cov={ctx.Exploration.ActiveBlobCoverage:P0}) — exiting map cleanly");
@@ -3950,6 +4266,29 @@ namespace AutoExile.Modes.WaveFarm
                                 ctx.Navigation.NavigateTo(gc, fallback.Value);
                             _forceReEval = true;
                         }
+                    }
+
+                    // Non-resettable global map progress watchdog: catches multi-minute/multi-hour stalls
+                    // even when Combat.InCombat or resumedAfterOtherTask flickers (e.g. frozen boss/arena).
+                    float curCov = ctx.Exploration.ActiveBlobCoverage;
+                    bool madeGlobalProgress = _exploreGlobalProgressAt == DateTime.MinValue
+                        || curCov >= _exploreGlobalProgressCov + 0.015f
+                        || _killedBossIds.Count > _exploreGlobalProgressKills
+                        || ctx.Mechanics.ActiveMechanic != null;
+                    if (madeGlobalProgress)
+                    {
+                        _exploreGlobalProgressAt = nowWatch;
+                        _exploreGlobalProgressCov = curCov;
+                        _exploreGlobalProgressPos = playerPos;
+                        _exploreGlobalProgressKills = _killedBossIds.Count;
+                    }
+                    else if ((nowWatch - _exploreGlobalProgressAt).TotalSeconds > 60.0)
+                    {
+                        ctx.Navigation.Stop(gc);
+                        _exploreGlobalProgressAt = nowWatch;
+                        ctx.Log($"[Wave] Global Explore watchdog triggered (>60s no progress at cov={curCov:P0}) — exiting map cleanly");
+                        Status = $"No map progress >60s ({curCov:P0}) — exiting map";
+                        return true;
                     }
 
                     ctx.Navigation.Tick(gc);

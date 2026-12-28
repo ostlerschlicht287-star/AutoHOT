@@ -54,6 +54,8 @@ namespace AutoExile.Modes.WaveFarm
         private float _bestDistToObserver = float.MaxValue;
         private DateTime _planLastProgress = DateTime.MinValue;
         private int _consecutiveStalls;
+        private int _consecutiveSkips;
+        private bool _clearedBlockedOnce;
         private uint _zoneHash;
         private bool _initialized;
         private Vector2 _spawnPos;
@@ -162,6 +164,8 @@ namespace AutoExile.Modes.WaveFarm
             _initialized = true;
             _planLastProgress = DateTime.Now;
             _consecutiveStalls = 0;
+            _consecutiveSkips = 0;
+            _clearedBlockedOnce = false;
 
             // Compute map centroid & max radius for two-phase PerimeterFirst -> InwardSweep routing
             if (_regions.Count > 0)
@@ -220,9 +224,24 @@ namespace AutoExile.Modes.WaveFarm
                 PickNextObserver(playerPos);
                 if (!_currentObserver.HasValue && _blockedObservers.Count > 0)
                 {
-                    _blockedObservers.Clear();
-                    _persistedBlockedObservers.Clear();
-                    PickNextObserver(playerPos);
+                    if (!_clearedBlockedOnce && _consecutiveSkips < Math.Max(6, PendingCount))
+                    {
+                        _clearedBlockedOnce = true;
+                        _blockedObservers.Clear();
+                        _persistedBlockedObservers.Clear();
+                        PickNextObserver(playerPos);
+                    }
+                    else
+                    {
+                        int abandoned = PendingCount;
+                        foreach (var r in _regions.Values) if (!r.Visited) r.Visited = true;
+                        _currentObserver = null;
+                        _currentObserverRegionIndex = -1;
+                        _bestDistToObserver = float.MaxValue;
+                        Status = "unreachable observers exhausted — finishing plan";
+                        ctx.Log($"[ClearPlan] All remaining {abandoned} observer(s) unreachable (skips={_consecutiveSkips}) — finishing plan cleanly");
+                        return;
+                    }
                 }
                 if (_currentObserver.HasValue)
                 {
@@ -303,6 +322,8 @@ namespace AutoExile.Modes.WaveFarm
                 r.Visited = true;
                 _planLastProgress = DateTime.Now;
                 _consecutiveStalls = 0;
+                _consecutiveSkips = 0;
+                _clearedBlockedOnce = false;
             }
 
             // 2. Reselect observer if the current one no longer covers any pending region.
@@ -346,6 +367,25 @@ namespace AutoExile.Modes.WaveFarm
             _currentObserverRegionIndex = -1;
             _bestDistToObserver = float.MaxValue;
             _planLastProgress = DateTime.Now;
+            _consecutiveSkips++;
+
+            // Stop infinite WaveAction.None ping-pong when every remaining observer is failed/unreachable
+            if (PendingCount > 0 && _blockedObservers.Count >= PendingCount && _clearedBlockedOnce)
+            {
+                int abandoned = PendingCount;
+                foreach (var r in _regions.Values) if (!r.Visited) r.Visited = true;
+                Status = "unreachable observers exhausted — finishing plan";
+                ctx.Log($"[ClearPlan] All remaining {abandoned} observer(s) failed/blocked (skips={_consecutiveSkips}) — finishing plan cleanly");
+                return;
+            }
+            if (PendingCount > 0 && _consecutiveSkips >= Math.Max(12, PendingCount * 2))
+            {
+                int abandoned = PendingCount;
+                foreach (var r in _regions.Values) if (!r.Visited) r.Visited = true;
+                Status = "skip limit reached — finishing plan";
+                ctx.Log($"[ClearPlan] Skip limit reached (skips={_consecutiveSkips}, abandoned={abandoned}) — finishing plan cleanly");
+                return;
+            }
             Status = "unreachable observer — reselecting";
         }
 
@@ -360,6 +400,8 @@ namespace AutoExile.Modes.WaveFarm
             _zoneHash = 0;
             _planLastProgress = DateTime.MinValue;
             _consecutiveStalls = 0;
+            _consecutiveSkips = 0;
+            _clearedBlockedOnce = false;
             Status = "";
         }
 

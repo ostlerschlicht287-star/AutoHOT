@@ -66,6 +66,10 @@ namespace AutoExile.Systems
             ["MapMonstersStealChargesOnHit"] = "Monsters Steal Charges",
             ["MapMonstersCritChance"] = "Monsters Crit Chance",
 
+            // PoE 3.30 Rare Monster Thorns (replaces traditional reflect)
+            ["MapElementalThorns"] = "Rare Monsters have Elemental Thorns",
+            ["MapPhysicalThorns"] = "Rare Monsters have Physical Thorns",
+
             // Nightmare / T17 map hazards
             ["MapDrowningOrbs"] = "Drowning Orbs (T17)",
             ["MapExarchRunes"] = "Searing Exarch Runes (T17)",
@@ -125,12 +129,326 @@ namespace AutoExile.Systems
             return (dangerous.Count == 0, dangerous);
         }
 
+        /// <summary>
+        /// Checks human-readable map mod text (e.g. from Market search results or clipboard)
+        /// against the build's configured dangerous mod groups.
+        /// </summary>
+        public bool IsSafeText(string text, out string? badMod)
+        {
+            badMod = null;
+            if (string.IsNullOrWhiteSpace(text) || _dangerousGroups.Count == 0)
+                return true;
+
+            foreach (var danger in _dangerousGroups)
+            {
+                if (string.IsNullOrWhiteSpace(danger)) continue;
+
+                if (danger.Equals("MapElementalReflect", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("reflect", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("elemental", StringComparison.OrdinalIgnoreCase))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapPhysicalReflect", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("reflect", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("physical", StringComparison.OrdinalIgnoreCase))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapNoRegen", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("cannot regenerate", StringComparison.OrdinalIgnoreCase))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapCannotLeech", StringComparison.OrdinalIgnoreCase) &&
+                    (text.Contains("cannot leech", StringComparison.OrdinalIgnoreCase) ||
+                     text.Contains("cannot be leeched", StringComparison.OrdinalIgnoreCase)))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapBurningGround", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("burning ground", StringComparison.OrdinalIgnoreCase))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapDesecratedGround", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("desecrated ground", StringComparison.OrdinalIgnoreCase))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapReducedRecovery", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("less recovery rate", StringComparison.OrdinalIgnoreCase))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapPlayerMaxResists", StringComparison.OrdinalIgnoreCase) &&
+                    (text.Contains("maximum player resistances", StringComparison.OrdinalIgnoreCase) ||
+                     text.Contains("maximum resistances", StringComparison.OrdinalIgnoreCase)))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapAvoidPoison", StringComparison.OrdinalIgnoreCase) &&
+                    (text.Contains("avoid poison", StringComparison.OrdinalIgnoreCase) ||
+                     text.Contains("avoid being poisoned", StringComparison.OrdinalIgnoreCase)))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapLessFlaskCharges", StringComparison.OrdinalIgnoreCase) &&
+                    (text.Contains("reduced flask charges", StringComparison.OrdinalIgnoreCase) ||
+                     text.Contains("less flask charges", StringComparison.OrdinalIgnoreCase)))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapElementalThorns", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("thorns", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("elemental", StringComparison.OrdinalIgnoreCase))
+                { badMod = danger; return false; }
+
+                if (danger.Equals("MapPhysicalThorns", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("thorns", StringComparison.OrdinalIgnoreCase) &&
+                    text.Contains("physical", StringComparison.OrdinalIgnoreCase))
+                { badMod = danger; return false; }
+            }
+            return true;
+        }
+
+        private static string SafeGetTranslation(ExileCore.PoEMemory.MemoryObjects.ItemMod mod)
+        {
+            try { return mod.Translation ?? ""; }
+            catch { return ""; }
+        }
+
+        /// <summary>True if the map is Mirrored (cannot be crafted or modified; blocked for Delirium farming).</summary>
+        public static bool IsMirroredMap(Entity? mapEntity)
+        {
+            if (mapEntity == null) return false;
+            try
+            {
+                if (mapEntity.TryGetComponent<Mods>(out var mods) && mods != null)
+                {
+                    if (mods.IsMirrored) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>True if the map is Unidentified.</summary>
+        public static bool IsUnidentifiedMap(Entity? mapEntity)
+        {
+            if (mapEntity == null) return true;
+            try
+            {
+                var mods = mapEntity.GetComponent<Mods>();
+                return mods == null || !mods.Identified;
+            }
+            catch { return true; }
+        }
+
+        /// <summary>
+        /// True if the map has Elder, Shaper, Conqueror, or Originator influence / guardian occupation.
+        /// </summary>
+        public static bool HasMapInfluence(Entity? mapEntity)
+        {
+            if (mapEntity == null) return false;
+            try
+            {
+                if (mapEntity.TryGetComponent<Base>(out var b) && b != null)
+                {
+                    if (b.isElder || b.isShaper || b.isCrusader || b.InfluenceFlag != 0)
+                        return true;
+                }
+
+                if (mapEntity.TryGetComponent<Mods>(out var mods) && mods != null)
+                {
+                    var allMods = new List<ItemMod>();
+                    if (mods.ImplicitMods != null) allMods.AddRange(mods.ImplicitMods);
+                    if (mods.ExplicitMods != null) allMods.AddRange(mods.ExplicitMods);
+                    if (mods.EnchantedMods != null) allMods.AddRange(mods.EnchantedMods);
+                    foreach (var mod in allMods)
+                    {
+                        if (mod == null) continue;
+                        var raw = mod.RawName ?? "";
+                        var grp = mod.Group ?? "";
+                        if (raw.Contains("MapElder", StringComparison.OrdinalIgnoreCase) ||
+                            raw.Contains("MapShaper", StringComparison.OrdinalIgnoreCase) ||
+                            raw.Contains("MapConqueror", StringComparison.OrdinalIgnoreCase) ||
+                            raw.Contains("MapOriginator", StringComparison.OrdinalIgnoreCase) ||
+                            raw.Contains("MapUber", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Contains("MapElder", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Contains("MapShaper", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Contains("MapConqueror", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Contains("MapOriginator", StringComparison.OrdinalIgnoreCase))
+                            return true;
+
+                        var tr = SafeGetTranslation(mod);
+                        if (tr.Contains("Area is influenced by", StringComparison.OrdinalIgnoreCase) ||
+                            tr.Contains("Map is occupied by", StringComparison.OrdinalIgnoreCase) ||
+                            tr.Contains("Originator", StringComparison.OrdinalIgnoreCase) ||
+                            tr.Contains("Elder's Influence", StringComparison.OrdinalIgnoreCase) ||
+                            tr.Contains("Shaper's Influence", StringComparison.OrdinalIgnoreCase) ||
+                            tr.Contains("Baran, the Crusader", StringComparison.OrdinalIgnoreCase) ||
+                            tr.Contains("Veritania, the Redeemer", StringComparison.OrdinalIgnoreCase) ||
+                            tr.Contains("Al-Hezmin, the Hunter", StringComparison.OrdinalIgnoreCase) ||
+                            tr.Contains("Drox, the Warlord", StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static readonly Regex HumanPackSizeRegex = new(
+            @"(?:Monster Pack Size:\s*\+?(\d+)%|\+?(\d+)%\s+(?:increased\s+)?Monster Pack Size)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>
+        /// Read Monster Pack Size % from a map entity using a 4-tier fallback:
+        ///   1. LocalStats.StatDictionary (MapPackSizePct + MapImplicitPackSizePct)
+        ///   2. Stats.StatDictionary
+        ///   3. Mods.ItemMods StatNames (map_pack_size)
+        ///   4. Mods.HumanStats / HumanImpStats text parse
+        /// Returns 0 if unidentified or unavailable.
+        /// </summary>
+        public static int GetPackSize(Entity? mapEntity)
+        {
+            if (mapEntity == null) return 0;
+            try
+            {
+                var mods = mapEntity.GetComponent<Mods>();
+                if (mods == null || !mods.Identified) return 0;
+
+                if (mapEntity.TryGetComponent<LocalStats>(out var localStats) && localStats?.StatDictionary != null)
+                {
+                    int localPack = ReadPackSizeFromStatDict(localStats.StatDictionary);
+                    if (localPack > 0) return localPack;
+                }
+
+                if (mapEntity.TryGetComponent<Stats>(out var stats) && stats?.StatDictionary != null)
+                {
+                    int statPack = ReadPackSizeFromStatDict(stats.StatDictionary);
+                    if (statPack > 0) return statPack;
+                }
+
+                int modPack = 0;
+                var modList = mods.ItemMods;
+                if (modList == null || modList.Count == 0)
+                {
+                    var combined = new List<ItemMod>();
+                    if (mods.ExplicitMods != null) combined.AddRange(mods.ExplicitMods);
+                    if (mods.ImplicitMods != null) combined.AddRange(mods.ImplicitMods);
+                    modList = combined;
+                }
+
+                foreach (var mod in modList)
+                {
+                    var statNames = mod?.ModRecord?.StatNames;
+                    var values = mod?.Values;
+                    if (statNames == null || values == null) continue;
+                    int count = Math.Min(statNames.Length, values.Count);
+                    for (int i = 0; i < count; i++)
+                    {
+                        var sr = statNames[i];
+                        if (sr == null) continue;
+                        if (sr.MatchingStat == GameStat.MapPackSizePct ||
+                            sr.MatchingStat == GameStat.MapImplicitPackSizePct ||
+                            (sr.Key != null && sr.Key.Contains("map_pack_size", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            modPack += values[i];
+                        }
+                    }
+                }
+                if (modPack > 0) return modPack;
+
+                int humanPack = ParsePackSizeFromHumanStats(mods.HumanStats)
+                              + ParsePackSizeFromHumanStats(mods.HumanImpStats);
+                if (humanPack > 0) return humanPack;
+            }
+            catch { }
+            return 0;
+        }
+
+        private static int ReadPackSizeFromStatDict(Dictionary<GameStat, int> dict)
+        {
+            int total = 0;
+            if (dict.TryGetValue(GameStat.MapPackSizePct, out int mainPack))
+                total += mainPack;
+            if (dict.TryGetValue(GameStat.MapImplicitPackSizePct, out int impPack))
+                total += impPack;
+            return total;
+        }
+
+        internal static int ParsePackSizeFromHumanStats(IEnumerable<string>? lines)
+        {
+            if (lines == null) return 0;
+            int total = 0;
+            foreach (var line in lines)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                var m = HumanPackSizeRegex.Match(line);
+                if (!m.Success) continue;
+                var numStr = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+                if (int.TryParse(numStr, out int val) && val > 0)
+                    total += val;
+            }
+            return total;
+        }
+
+        /// <summary>
+        /// True if the map has the PoE 3.30 explicit/implicit suffix "Area contains a Mirror of Delirium".
+        /// </summary>
+        public static bool HasDeliriumMirrorMod(Entity? mapEntity)
+        {
+            var mods = mapEntity?.GetComponent<Mods>();
+            if (mods == null || !mods.Identified) return false;
+            var allMods = new List<ExileCore.PoEMemory.MemoryObjects.ItemMod>();
+            if (mods.ExplicitMods != null) allMods.AddRange(mods.ExplicitMods);
+            if (mods.ImplicitMods != null) allMods.AddRange(mods.ImplicitMods);
+            foreach (var mod in allMods)
+            {
+                if (mod == null) continue;
+                var raw = mod.RawName ?? "";
+                var grp = mod.Group ?? "";
+                var name = mod.Name ?? "";
+                if (raw.Contains("MirrorOfDelirium", StringComparison.OrdinalIgnoreCase) ||
+                    raw.Contains("DeliriumMirror", StringComparison.OrdinalIgnoreCase) ||
+                    raw.Contains("AfflictionMirror", StringComparison.OrdinalIgnoreCase) ||
+                    grp.Contains("MirrorOfDelirium", StringComparison.OrdinalIgnoreCase) ||
+                    grp.Contains("DeliriumMirror", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("Mirror of Delirium", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                var tr = SafeGetTranslation(mod);
+                if (tr.Contains("Mirror of Delirium", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// True if the map already has a Delirium Orb enchant ("Players in Area are X% Delirious").
+        /// Delirious maps NEVER spawn a Mirror of Delirium and must be skipped for Mirror farming.
+        /// </summary>
+        public static bool IsDeliriousMap(Entity? mapEntity)
+        {
+            var mods = mapEntity?.GetComponent<Mods>();
+            if (mods == null) return false;
+            var allMods = new List<ExileCore.PoEMemory.MemoryObjects.ItemMod>();
+            if (mods.EnchantedMods != null) allMods.AddRange(mods.EnchantedMods);
+            if (mods.ImplicitMods != null) allMods.AddRange(mods.ImplicitMods);
+            if (mods.ExplicitMods != null) allMods.AddRange(mods.ExplicitMods);
+            foreach (var mod in allMods)
+            {
+                if (mod == null) continue;
+                var raw = mod.RawName ?? "";
+                var grp = mod.Group ?? "";
+                if (raw.Contains("AfflictionMapDelirious", StringComparison.OrdinalIgnoreCase) ||
+                    raw.Contains("MapInstilledDelirium", StringComparison.OrdinalIgnoreCase) ||
+                    grp.Contains("MapDelirious", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                var tr = SafeGetTranslation(mod);
+                if (tr.Contains("% Delirious", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         private string? MatchDangerousMod(ExileCore.PoEMemory.MemoryObjects.ItemMod mod)
         {
             var group = mod.Group ?? "";
             var raw = mod.RawName ?? "";
             var name = mod.Name ?? "";
-            var translation = mod.Translation ?? "";
+            var translation = SafeGetTranslation(mod);
 
             if (!string.IsNullOrEmpty(group) && _dangerousGroups.Contains(group))
                 return group;
@@ -159,6 +477,18 @@ namespace AutoExile.Systems
                     (raw.Contains("PhysicalReflect", StringComparison.OrdinalIgnoreCase) ||
                      raw.Contains("ReflectPhysical", StringComparison.OrdinalIgnoreCase) ||
                      (translation.Contains("reflect", StringComparison.OrdinalIgnoreCase) &&
+                      translation.Contains("physical", StringComparison.OrdinalIgnoreCase))))
+                    return danger;
+
+                if (danger.Equals("MapElementalThorns", StringComparison.OrdinalIgnoreCase) &&
+                    ((raw.Contains("Thorn", StringComparison.OrdinalIgnoreCase) && raw.Contains("Elemental", StringComparison.OrdinalIgnoreCase)) ||
+                     (translation.Contains("thorns", StringComparison.OrdinalIgnoreCase) &&
+                      translation.Contains("elemental", StringComparison.OrdinalIgnoreCase))))
+                    return danger;
+
+                if (danger.Equals("MapPhysicalThorns", StringComparison.OrdinalIgnoreCase) &&
+                    ((raw.Contains("Thorn", StringComparison.OrdinalIgnoreCase) && raw.Contains("Physical", StringComparison.OrdinalIgnoreCase)) ||
+                     (translation.Contains("thorns", StringComparison.OrdinalIgnoreCase) &&
                       translation.Contains("physical", StringComparison.OrdinalIgnoreCase))))
                     return danger;
 

@@ -47,6 +47,7 @@ namespace AutoExile.Modes.WaveFarm
         private int _deathsThisMap;
         public int DeathsThisMap => _deathsThisMap;
         private long _activeMapHash;
+        private long _lastCompletedMapHash;
 
         // Exit map
         private bool _portalKeyPressed;
@@ -55,8 +56,11 @@ namespace AutoExile.Modes.WaveFarm
         private int _portalRetryCount;
         private int _portalClickAttempts;
         private DateTime _portalClickStartedAt;
+        private DateTime _exitLootSweepStartedAt = DateTime.MinValue;
+        private DateTime _lastExitLootLogAt = DateTime.MinValue;
         private Vector2? _entranceGridPos;
         private readonly HashSet<int> _portalSearchVisitedRegions = new();
+        private DateTime _portalSearchStartedAt = DateTime.MinValue;
         private Vector2? _portalSearchTarget;
 
         // Zone settle
@@ -67,6 +71,8 @@ namespace AutoExile.Modes.WaveFarm
         private bool _isInSubZone;
         private long _parentZoneHash;
         private Vector2? _exitPortalGridPos; // Cached SekhemaPortal position
+        private DateTime _atCachedExitSince = DateTime.MinValue;
+        private DateTime _noExitSearchSince = DateTime.MinValue;
         private Vector2 _lastInMapPlayerPos;
         private DateTime _lastInMapPosAt = DateTime.MinValue;
         private bool _hasLastInMapPlayerPos;
@@ -75,6 +81,9 @@ namespace AutoExile.Modes.WaveFarm
         private string _hideoutBackupDumpTabs = "";
         private string _hideoutSupplyTab = "";
         private int _hideoutMinMapTier = -1;
+        // Dedicated LootPickupTracker for Delirium reward bursts & late pre-portal sweeps
+        // so EVERY picked Simulacrum Splinter / Delirium Orb / Stacked Deck / Divine is recorded!
+        private readonly LootPickupTracker _specialLootTracker = new();
 
         public string Status { get; private set; } = "";
         public string Decision => _wave.Decision;
@@ -312,7 +321,7 @@ namespace AutoExile.Modes.WaveFarm
                         {
                             foreach (var entity in gc.EntityListWrapper.OnlyValidEntities)
                             {
-                                if (entity.Path != null && entity.Path.Contains("SekhemaPortal"))
+                                if (entity.Path != null && entity.Path.Contains("SekhemaPortal") && entity.IsTargetable)
                                 {
                                     _exitPortalGridPos = entity.GridPosNum;
                                     confirmedSubZone = true;
@@ -332,7 +341,7 @@ namespace AutoExile.Modes.WaveFarm
                             {
                                 foreach (var entity in gc.EntityListWrapper.OnlyValidEntities)
                                 {
-                                    if (entity.Path != null && entity.Path.Contains("SekhemaPortal"))
+                                    if (entity.Path != null && entity.Path.Contains("SekhemaPortal") && entity.IsTargetable)
                                     {
                                         _exitPortalGridPos = entity.GridPosNum;
                                         ctx.Log($"[WaveFarm] Cached exit portal at ({entity.GridPosNum.X:F0},{entity.GridPosNum.Y:F0})");
@@ -447,7 +456,7 @@ namespace AutoExile.Modes.WaveFarm
                 {
                     foreach (var entity in gc.EntityListWrapper.OnlyValidEntities)
                     {
-                        if (entity.Path != null && entity.Path.Contains("SekhemaPortal"))
+                        if (entity.Path != null && entity.Path.Contains("SekhemaPortal") && entity.IsTargetable)
                         {
                             _exitPortalGridPos = entity.GridPosNum;
                             ctx.Log($"[WaveFarm] Cached exit portal (post-settle) at ({entity.GridPosNum.X:F0},{entity.GridPosNum.Y:F0})");
@@ -588,9 +597,10 @@ namespace AutoExile.Modes.WaveFarm
             foreach (var (path, perRun) in perPathPerRun)
                 withdrawals.Add((path, perRun * RunsPerStashTrip));
 
-            // Maps: strictly 1 map per run so inventory stays clean and we never haul
-            // a whole stack of maps out of stash.
-            withdrawals.Add(("Maps/MapKey", 1));
+            // Maps: withdraw 3 ready maps when batch-stashing (StashItemThreshold > 1) so we skip
+            // unnecessary stash visits between maps; otherwise strictly 1 map per run.
+            int mapsToWithdraw = ctx.Settings.Run.StashItemThreshold.Value > 1 ? 3 : 1;
+            withdrawals.Add(("Maps/MapKey", mapsToWithdraw));
 
             // Portal scrolls — single stack covers a session. PoE1 path:
             // Metadata/Items/Currency/CurrencyPortal
@@ -682,18 +692,38 @@ namespace AutoExile.Modes.WaveFarm
 
                     var invMaps = Systems.StashSystem.GetUsableInventoryMaps(ctx.Game);
                     var modChecker = new Systems.MapModChecker(ctx.Settings.MapRolling.DangerousMapMods.Value ?? "");
+                    bool reqMirror = ctx.Settings.MapRolling.RequireDeliriumMirror.Value;
                     long bestUsableAddr = 0;
                     int bestTier = -1;
                     int bestScore = -1;
                     foreach (var m in invMaps)
                     {
                         bool corr = Systems.StashSystem.IsCorruptedItem(m.Entity);
+                        bool hasM = m.Entity.TryGetComponent<ExileCore.PoEMemory.Components.Mods>(out var mm);
+                        bool isId = hasM && mm!.Identified;
+                        bool isRare = hasM && mm!.ItemRarity == ExileCore.Shared.Enums.ItemRarity.Rare;
+                        bool safe = isId && modChecker.IsSafe(m.Entity);
+                        if (reqMirror)
+                        {
+                            if (corr || Systems.MapModChecker.IsMirroredMap(m.Entity) || Systems.MapModChecker.HasMapInfluence(m.Entity) || Systems.MapModChecker.IsDeliriousMap(m.Entity))
+                                continue;
+                            bool hasMirrorMod = isId && isRare && safe && Systems.MapModChecker.HasDeliriumMirrorMod(m.Entity);
+                            bool preserveOnly = ctx.Settings.MapRolling.PreserveExistingMapMods.Value;
+                            if (preserveOnly && !hasMirrorMod) continue;
+                            int mScore = hasMirrorMod ? 10 : (safe && isRare ? 5 : 2);
+                            if (bestUsableAddr == 0 || mScore > bestScore || (mScore == bestScore && m.Tier > bestTier))
+                            {
+                                bestUsableAddr = m.Entity.Address;
+                                bestTier = m.Tier;
+                                bestScore = mScore;
+                            }
+                            continue;
+                        }
                         bool readyCorr = corr && Systems.StashSystem.IsReadyCorruptedMap(
                             m.Entity, m.Tier, ctx.Settings.MapRolling.DangerousMapMods.Value ?? "",
                             ctx.Settings.MapRolling.AllowUnidentifiedCorrupted.Value);
                         if (corr && !readyCorr) continue; // never keep bricked corrupted maps over clean ones
-                        bool hasM = m.Entity.TryGetComponent<ExileCore.PoEMemory.Components.Mods>(out var mm);
-                        bool safeRare = hasM && mm!.Identified && mm.ItemRarity == ExileCore.Shared.Enums.ItemRarity.Rare && modChecker.IsSafe(m.Entity);
+                        bool safeRare = isId && isRare && safe;
                         int score = readyCorr ? 3 : (safeRare ? 2 : 1);
                         if (bestUsableAddr == 0 || m.Tier > bestTier || (m.Tier == bestTier && score > bestScore))
                         {
@@ -702,7 +732,7 @@ namespace AutoExile.Modes.WaveFarm
                             bestScore = score;
                         }
                     }
-                    return bestUsableAddr != 0 && entity!.Address != bestUsableAddr;
+                    return bestUsableAddr == 0 || entity!.Address != bestUsableAddr;
                 }
 
                 // Harvest crafting orbs: keep only enough stacks (largest first) to satisfy the
@@ -771,7 +801,7 @@ namespace AutoExile.Modes.WaveFarm
                 // stash. Required because we just withdrew the maps to inventory
                 // — they're not in the device's view anymore.
                 inventoryFragmentPath: "Maps/MapKey",
-                stashItemThreshold: 0,
+                stashItemThreshold: ctx.Settings.Run.StashItemThreshold.Value,
                 dumpTabName:     string.IsNullOrWhiteSpace(stash.DumpTabName.Value)
                                     ? null : stash.DumpTabName.Value,
                 resourceTabName: string.IsNullOrWhiteSpace(stash.MappingSuppliesTabName.Value)
@@ -870,11 +900,13 @@ namespace AutoExile.Modes.WaveFarm
             _portalRetryCount = 0;
             _portalClickAttempts = 0;
             _portalClickStartedAt = DateTime.MinValue;
+            _exitLootSweepStartedAt = DateTime.MinValue;
             _hasLastInMapPlayerPos = false;
             _entranceGridPos = ModeHelpers.FindNearestPortal(gc)?.GridPosNum
                                ?? FindPortalIconGridPos(gc)
                                ?? gc.Player?.GridPosNum;
             _portalSearchVisitedRegions.Clear();
+            _portalSearchStartedAt = DateTime.MinValue;
             _portalSearchTarget = null;
 
             var curMapHash = gc.IngameState?.Data?.CurrentAreaHash ?? 0;
@@ -928,10 +960,10 @@ namespace AutoExile.Modes.WaveFarm
             }
 
             if (!restoredFromCache)
-            {
                 ctx.Mechanics.Reset();
-                _wave.ResetMapTelemetry(ctx);
-            }
+            // Always reset per-map input/loot telemetry on every fresh map init so cached re-entries
+            // never repeat stale MouseYield=2x(5,0s) numbers from a previous run.
+            _wave.ResetMapTelemetry(ctx);
             ctx.Loot.ClearFailed();
 
             Status = isAtlasRun ? "In map — Atlas Boss Rush" : "In map — wave farming";
@@ -1063,12 +1095,18 @@ namespace AutoExile.Modes.WaveFarm
                         {
                             ctx.Navigation.Stop(ctx.Game);
                             ctx.Interaction.Cancel(ctx.Game);
+                            if (ctx.Mechanics.ActiveMechanic != null && ctx.Mechanics.ActiveMechanic.IsRepeatable)
+                            {
+                                ctx.Log($"[WaveFarm] Yielding active mechanic '{ctx.Mechanics.ActiveMechanic.Name}' on terrain blob change #{prevBlob} -> #{newBlob}");
+                                ctx.Mechanics.YieldActive();
+                            }
                             ctx.Combat.ClearUnreachable();
                             ctx.Entities.Rebuild(ctx.Game.EntityListWrapper.OnlyValidEntities);
                             ctx.ThreatMap.Initialize(pfGrid);
                             ctx.ThreatMap.RebuildFromEntities(ctx.Entities.Monsters);
                             _wave.OnEnteredNewBlob(ctx, playerPos, newBlob);
-                            ctx.Log($"[WaveFarm] Entered new terrain blob #{newBlob} (Boss Arena) from blob #{prevBlob} at ({playerPos.X:F0},{playerPos.Y:F0}), jump={jumpDist:F0}g in {dtMs:F0}ms");
+                            string blobLabel = _wave.InBossArena ? "Boss Arena" : (newBlob == 0 ? "Main Map" : "Sub-blob");
+                            ctx.Log($"[WaveFarm] Entered new terrain blob #{newBlob} ({blobLabel}) from blob #{prevBlob} at ({playerPos.X:F0},{playerPos.Y:F0}), jump={jumpDist:F0}g in {dtMs:F0}ms");
                         }
                     }
                 }
@@ -1082,6 +1120,26 @@ namespace AutoExile.Modes.WaveFarm
 
             // Sync sub-zone state so WaveTick knows whether a safety portal before Boss is legal
             _wave.IsInSubZone = _isInSubZone;
+
+            // Mid-map early Delirium fog termination monitor (Active -> Ended before Map Boss dies):
+            // Hold position for dynamic reward explosion (5-8s + quiet window), Z-reset labels, and sweep drops!
+            if (!_isInSubZone)
+            {
+                var deliriumMech = ctx.Mechanics.GetMechanic<Mechanics.DeliriumMechanic>();
+                if (deliriumMech != null && deliriumMech.TickMidMapFogMonitor(
+                    ctx,
+                    scanAndLootTick: c => TickSpecialTrackedLoot(c),
+                    hasPendingOrNearbyLoot: c =>
+                    {
+                        if (c.Interaction.IsBusy || _specialLootTracker.HasPending) return true;
+                        c.Loot.Scan(c.Game);
+                        return c.Loot.HasLootNearby;
+                    }))
+                {
+                    Status = deliriumMech.Status;
+                    return;
+                }
+            }
 
             // Wave tick — returns true when map is done
             bool done = _wave.Tick(ctx);
@@ -1115,6 +1173,7 @@ namespace AutoExile.Modes.WaveFarm
                     _portalKeyPressed = false;
                     _portalRetryCount = 0;
                     _portalClickStartedAt = DateTime.MinValue;
+                    _exitLootSweepStartedAt = DateTime.MinValue;
                     bool bossKilled = _wave.BossKilled;
                     // Intentional ExitMap after exhausting the map/boss — mark completed so Hideout
                     // never treats our own exit as an accidental portal return and loops back in.
@@ -1177,6 +1236,30 @@ namespace AutoExile.Modes.WaveFarm
                 Status = $"Clearing nearby threat before exit ({ctx.Combat.NearbyMonsterCount})";
                 return;
             }
+
+            // CRITICAL Delirium post-boss trigger: NEVER open exit portal while Delirium fog is active!
+            // Click >> (End Delirium Encounter), wait for the 100-220+ Splinter/Orb reward explosion,
+            // refresh stacked labels (Z), and sweep all valuable drops BEFORE casting Portal.
+            var deliriumMech = ctx.Mechanics.GetMechanic<Mechanics.DeliriumMechanic>();
+            if (!_portalKeyPressed && deliriumMech != null &&
+                deliriumMech.TickPostBossEndAndLoot(
+                    ctx,
+                    scanAndLootTick: c => TickSpecialTrackedLoot(c),
+                    hasPendingOrNearbyLoot: c =>
+                    {
+                        if (c.Interaction.IsBusy || _specialLootTracker.HasPending) return true;
+                        c.Loot.Scan(c.Game);
+                        return c.Loot.HasLootNearby;
+                    }))
+            {
+                Status = "Delirium: ending fog & sweeping reward explosion";
+                return;
+            }
+
+            // Always sweep late drops right BEFORE casting Portal AND while waiting for/before
+            // clicking the portal (capped at 12s so an unreachable label can never stall exit forever).
+            if (TrySweepLateExitLoot(ctx, gc))
+                return;
 
             if (!_portalKeyPressed)
             {
@@ -1291,7 +1374,7 @@ namespace AutoExile.Modes.WaveFarm
 
                 foreach (var entity in gc.EntityListWrapper.OnlyValidEntities)
                 {
-                    if (entity.Path != null && entity.Path.Contains("SekhemaPortal"))
+                    if (entity.Path != null && entity.Path.Contains("SekhemaPortal") && entity.IsTargetable)
                     {
                         _isInSubZone = true;
                         _exitPortalGridPos = entity.GridPosNum;
@@ -1382,6 +1465,23 @@ namespace AutoExile.Modes.WaveFarm
                     else
                     {
                         // Sweep map regions until TownPortal entity or minimap radar spots the entrance portal
+                        if (_portalSearchStartedAt == DateTime.MinValue)
+                            _portalSearchStartedAt = DateTime.Now;
+                        double searchElapsed = (DateTime.Now - _portalSearchStartedAt).TotalSeconds;
+                        if (searchElapsed >= 35.0)
+                        {
+                            ctx.Log($"[WaveFarm] Entrance portal search reached {searchElapsed:F0}s cap — retrying portal key & resetting search");
+                            _portalSearchStartedAt = DateTime.MinValue;
+                            _portalSearchVisitedRegions.Clear();
+            _portalSearchStartedAt = DateTime.MinValue;
+                            _portalSearchTarget = null;
+                            _portalRetryCount = 0;
+                            _portalKeyPressed = false;
+                            if (ctx.Navigation.IsNavigating)
+                                ctx.Navigation.Stop(gc);
+                            Status = "Portal search timeout — retrying F";
+                            return;
+                        }
                         var playerPos = gc.Player.GridPosNum;
                         if (!_portalSearchTarget.HasValue ||
                             Vector2.Distance(playerPos, _portalSearchTarget.Value) <= 35f ||
@@ -1394,10 +1494,14 @@ namespace AutoExile.Modes.WaveFarm
                         if (_portalSearchTarget.HasValue)
                         {
                             ctx.Navigation.Tick(gc);
-                            Status = $"No portal scrolls — searching map for entrance portal ({Vector2.Distance(playerPos, _portalSearchTarget.Value):F0}g)...";
+                            Status = $"No portal scrolls — searching map for entrance portal ({Vector2.Distance(playerPos, _portalSearchTarget.Value):F0}g, {searchElapsed:F0}s)...";
                         }
                         else
                         {
+                            ctx.Log("[WaveFarm] All map regions swept without finding entrance portal — retrying F");
+                            _portalSearchStartedAt = DateTime.MinValue;
+                            _portalSearchVisitedRegions.Clear();
+            _portalSearchStartedAt = DateTime.MinValue;
                             _portalRetryCount = 0;
                             _portalKeyPressed = false;
                             Status = "Portal not found — retrying";
@@ -1453,7 +1557,7 @@ namespace AutoExile.Modes.WaveFarm
             }
 
             if (_portalSearchVisitedRegions.Count >= blob.Regions.Count)
-                _portalSearchVisitedRegions.Clear();
+                return null;
 
             var next = blob.Regions
                 .Where(r => !_portalSearchVisitedRegions.Contains(r.Index) && !ctx.Exploration.FailedRegions.Contains(r.Index))
@@ -1484,6 +1588,82 @@ namespace AutoExile.Modes.WaveFarm
                        ui.OpenRightPanel?.IsVisible == true;
             }
             catch { return false; }
+        }
+
+        /// <summary>
+        /// Drives a single ground-loot pickup step through _specialLootTracker so Delirium reward
+        /// bursts and late pre-portal drops are ALWAYS recorded in LootTracker &amp; loot.jsonl.
+        /// </summary>
+        private void TickSpecialTrackedLoot(BotContext ctx)
+        {
+            if (ctx.Interaction.IsBusy)
+            {
+                var res = ctx.Interaction.Tick(ctx.Game);
+                _specialLootTracker.HandleResult(res, ctx);
+                return;
+            }
+            if (_specialLootTracker.HasPending)
+                _specialLootTracker.HandleResult(InteractionResult.Failed, ctx);
+
+            ctx.Loot.Scan(ctx.Game);
+            if (!ctx.Loot.HasLootNearby) return;
+            var (_, picked) = ctx.Loot.PickupNext(ctx.Interaction, ctx.Navigation);
+            if (picked != null && ctx.Interaction.IsBusy)
+                _specialLootTracker.SetPending(picked.Entity.Id, picked.ItemName, picked.ChaosValue, picked.AlwaysBacktrack);
+        }
+
+        /// <summary>
+        /// Sweep any loot that dropped shortly before opening the exit portal or during portal cast/click.
+        /// Capped at 12s per exit so an unclickable/occluded label can never trap the bot in ExitMap.
+        /// </summary>
+        private bool TrySweepLateExitLoot(BotContext ctx, ExileCore.GameController gc)
+        {
+            if (_exitLootSweepStartedAt != DateTime.MinValue &&
+                (DateTime.Now - _exitLootSweepStartedAt).TotalSeconds >= 12.0)
+            {
+                return false;
+            }
+
+            if (ctx.Interaction.IsBusy)
+            {
+                if (_exitLootSweepStartedAt == DateTime.MinValue)
+                    _exitLootSweepStartedAt = DateTime.Now;
+                var res = ctx.Interaction.Tick(gc);
+                _specialLootTracker.HandleResult(res, ctx);
+                _portalClickStartedAt = DateTime.MinValue;
+                Status = "Sweeping late loot before exit...";
+                return true;
+            }
+            if (_specialLootTracker.HasPending)
+                _specialLootTracker.HandleResult(InteractionResult.Failed, ctx);
+
+            ctx.Loot.Scan(gc);
+            if (!ctx.Loot.HasLootNearby)
+                return false;
+
+            var top = ctx.Loot.Candidates.FirstOrDefault(c => c.Entity != null && c.Entity.IsValid);
+            if (top == null)
+                return false;
+
+            if (_exitLootSweepStartedAt == DateTime.MinValue)
+                _exitLootSweepStartedAt = DateTime.Now;
+            if ((DateTime.Now - _lastExitLootLogAt).TotalSeconds >= 1.5)
+            {
+                _lastExitLootLogAt = DateTime.Now;
+                ctx.Log($"[WaveFarm] Sweeping late drop before portal exit: {top.ItemName} ({top.Distance:F0}g, {ctx.Loot.Candidates.Count} left)");
+            }
+
+            var (wasInRadius, picked) = ctx.Loot.PickupNext(ctx.Interaction, ctx.Navigation);
+            if (picked != null && ctx.Interaction.IsBusy)
+                _specialLootTracker.SetPending(picked.Entity.Id, picked.ItemName, picked.ChaosValue, picked.AlwaysBacktrack);
+            if (picked != null || wasInRadius || ctx.Interaction.IsBusy)
+            {
+                _portalClickStartedAt = DateTime.MinValue;
+                Status = $"Looting before exit: {picked?.ItemName ?? top.ItemName}";
+                return true;
+            }
+
+            return false;
         }
 
         private static SharpDX.RectangleF? FindPortalLabelRect(ExileCore.GameController gc, uint portalId)
@@ -1546,6 +1726,8 @@ namespace AutoExile.Modes.WaveFarm
 
             if (exitPortal != null)
             {
+                _atCachedExitSince = DateTime.MinValue;
+                _noExitSearchSince = DateTime.MinValue;
                 var dist = exitPortal.DistancePlayer;
                 if (dist > 20f)
                 {
@@ -1567,20 +1749,28 @@ namespace AutoExile.Modes.WaveFarm
             }
             else if (_exitPortalGridPos.HasValue)
             {
-                // Cached portal position from an earlier sighting (portal has since
-                // streamed out of the bubble). Use A* pathfinding — not MoveToward —
-                // since the cached spot can be across walls/corridors that raw
-                // cursor-direction movement can't navigate. If pathfinding refuses,
-                // the cache is stale (stale entity id, portal gone) — drop it and
-                // fall through to exploration on the next tick.
+                _noExitSearchSince = DateTime.MinValue;
                 var playerPos = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
                 var cached = _exitPortalGridPos.Value;
                 var cachedDist = Vector2.Distance(playerPos, cached);
                 if (cachedDist <= 20f)
                 {
-                    Status = $"At cached exit ({cachedDist:F0}g) — no live portal entity, re-scanning";
+                    if (_atCachedExitSince == DateTime.MinValue)
+                        _atCachedExitSince = DateTime.Now;
+                    var waitSec = (DateTime.Now - _atCachedExitSince).TotalSeconds;
+                    if (waitSec >= 6.0)
+                    {
+                        ctx.Log($"[WaveFarm] No live targetable SekhemaPortal at cached exit ({cached.X:F0},{cached.Y:F0}) after {waitSec:F1}s — clearing sub-zone latch and opening town portal");
+                        _exitPortalGridPos = null;
+                        _isInSubZone = false;
+                        _portalKeyPressed = false;
+                        _atCachedExitSince = DateTime.MinValue;
+                        return;
+                    }
+                    Status = $"At cached exit ({cachedDist:F0}g, {waitSec:F0}s/6s) — no live portal entity, re-scanning";
                     return;
                 }
+                _atCachedExitSince = DateTime.MinValue;
                 bool pathOk = !ctx.Navigation.IsNavigating ||
                               Vector2.Distance(ctx.Navigation.Destination ?? Vector2.Zero, cached) > 10f
                     ? ctx.Navigation.NavigateTo(gc, cached)
@@ -1596,6 +1786,18 @@ namespace AutoExile.Modes.WaveFarm
             }
             else
             {
+                _atCachedExitSince = DateTime.MinValue;
+                if (_noExitSearchSince == DateTime.MinValue)
+                    _noExitSearchSince = DateTime.Now;
+                var searchSec = (DateTime.Now - _noExitSearchSince).TotalSeconds;
+                if (searchSec >= 20.0)
+                {
+                    ctx.Log($"[WaveFarm] No SekhemaPortal or exit button found after {searchSec:F0}s — clearing sub-zone latch and opening town portal");
+                    _isInSubZone = false;
+                    _portalKeyPressed = false;
+                    _noExitSearchSince = DateTime.MinValue;
+                    return;
+                }
                 // No exit button, no entity, no cached position.
                 // Explore to reveal the portal entity.
                 var playerPos = gc.Player.GridPosNum;
@@ -1610,7 +1812,7 @@ namespace AutoExile.Modes.WaveFarm
                     }
                     ctx.Navigation.Tick(gc);
                 }
-                Status = "No exit found — exploring to reveal portal...";
+                Status = $"No exit found — exploring to reveal portal ({searchSec:F0}s/20s)...";
             }
         }
 
@@ -1635,7 +1837,7 @@ namespace AutoExile.Modes.WaveFarm
                 foreach (var entity in gc.EntityListWrapper.OnlyValidEntities)
                 {
                     if (entity.Path == null) continue;
-                    if (!entity.Path.Contains("SekhemaPortal")) continue;
+                    if (!entity.Path.Contains("SekhemaPortal") || !entity.IsTargetable) continue;
                     portalSeen = true;
                     _exitPortalGridPos = entity.GridPosNum;
                     break;
@@ -1762,12 +1964,20 @@ namespace AutoExile.Modes.WaveFarm
                 {
                     _wave.Reset(preserveBossTracking: false);
                     _mapCompleted = false;
-                    _runsCompleted++;
                     int mapDeaths = _deathsThisMap;
                     _deathsThisMap = 0;
-                    ctx.LootTracker.RecordMapComplete(mapDeaths);
+                    if (_activeMapHash != 0 && _activeMapHash == _lastCompletedMapHash)
+                    {
+                        ctx.Log($"[WaveFarm] Re-exited already completed map (hash={_activeMapHash}) — skipping duplicate Run #");
+                    }
+                    else
+                    {
+                        if (_activeMapHash != 0) _lastCompletedMapHash = _activeMapHash;
+                        _runsCompleted++;
+                        ctx.LootTracker.RecordMapComplete(mapDeaths);
+                        ctx.Log($"[WaveFarm] Run #{_runsCompleted} complete (deaths={mapDeaths})");
+                    }
                     StartHideoutFlow(ctx);
-                    ctx.Log($"[WaveFarm] Run #{_runsCompleted} complete (deaths={mapDeaths})");
                 }
                 else
                 {
@@ -1805,6 +2015,7 @@ namespace AutoExile.Modes.WaveFarm
             {
                 // Entered a map zone
                 ctx.Log($"[WaveFarm] Entered: {newArea}");
+                ctx.LootTracker.NotifyMapStarted();
                 _zoneEnteredAt = DateTime.Now;
                 _zoneSettleUntil = DateTime.Now.AddSeconds(ZoneSettleSeconds);
                 InitMapState(ctx, gc);

@@ -88,6 +88,9 @@ namespace AutoExile.Systems
 
         [JsonPropertyName("itemClass")]
         public int? ItemClass { get; set; }
+
+        [JsonPropertyName("icon")]
+        public string? Icon { get; set; }
     }
 
     // ═══════════════════════════════════════════════════
@@ -137,5 +140,8 @@ namespace AutoExile.Systems
 
         [JsonPropertyName("detailsId")]
         public string DetailsId { get; set; } = "";
+
+        [JsonPropertyName("image")]
+        public string? Image { get; set; }
     }
 }

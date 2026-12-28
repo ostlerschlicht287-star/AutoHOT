@@ -16,17 +16,15 @@ namespace AutoExile.Modes.WaveFarm
         public int PickupsFailed { get; private set; }
         public float SuccessRate => PickupAttempts > 0 ? (float)PickupSuccesses / PickupAttempts : 0;
 
-        private float _grabRadius = 55f;
+        private float _grabRadius = 95f;
 
         /// <summary>
-        /// Find the best forward loot candidate (ahead of player or within grab radius).
-        /// Skips Gold piles completely — Gold auto-vacuums in PoE when running past,
-        /// so detouring for Gold only slows mapping and causes back-and-forth oscillation.
+        /// Find the nearest forward/nearby loot candidate (sorted nearest-first in LootSystem).
+        /// Skips Gold piles completely — Gold auto-vacuums in PoE when running past.
         /// </summary>
         public LootCandidate? GetForwardLoot(LootSystem loot, Vector2 playerPos,
             DirectionTracker dir, float forwardAngle, ThreatSystem? threat = null)
         {
-            LootCandidate? firstRegular = null;
             foreach (var c in loot.Candidates)
             {
                 if (c.IsGold) continue;
@@ -38,27 +36,29 @@ namespace AutoExile.Modes.WaveFarm
                 if (threat != null && threat.IsPointInHazard(itemPos, 2f))
                     continue;
 
-                // Always prioritize Maps/Waystones/Currency/DivCards/Threads ahead of filler items
-                if (c.AlwaysBacktrack && dist <= 120f)
+                // Sweep nearest-first inside grab radius, ahead of player, or any priority drop <= 160g
+                if (dist <= _grabRadius ||
+                    (c.AlwaysBacktrack && dist <= 160f) ||
+                    dir.IsAhead(playerPos, itemPos, forwardAngle))
                     return c;
-
-                if (firstRegular == null && (dist <= _grabRadius || dir.IsAhead(playerPos, itemPos, forwardAngle)))
-                    firstRegular = c;
             }
-            return firstRegular;
+            return null;
         }
 
         /// <summary>
         /// Find high-value loot or priority drops (Currency/DivCards/Threads)
         /// behind the player that justify backtracking. Never backtracks for Gold.
+        /// When inDeliriumFog is true, limits backtrack radius so the fog wave stays alive!
         /// </summary>
         public LootCandidate? GetBacktrackLoot(LootSystem loot, Vector2 playerPos,
-            DirectionTracker dir, float forwardAngle, double valueThreshold, ThreatSystem? threat = null)
+            DirectionTracker dir, float forwardAngle, double valueThreshold, ThreatSystem? threat = null,
+            bool inDeliriumFog = false)
         {
             LootCandidate? best = null;
             double bestValue = valueThreshold;
             LootCandidate? nearestPriority = null;
             float nearestPriorityDist = float.MaxValue;
+            float maxPriorityBacktrack = inDeliriumFog ? 58f : 180f;
 
             foreach (var c in loot.Candidates)
             {
@@ -72,7 +72,8 @@ namespace AutoExile.Modes.WaveFarm
                     continue;
 
                 // Always backtrack for Currency, Divination Cards, Threads, and must-loot items
-                if (c.AlwaysBacktrack && dist <= 140f)
+                // (capped tighter inside Delirium fog unless super valuable >= 15c)
+                if (c.AlwaysBacktrack && (dist <= maxPriorityBacktrack || (inDeliriumFog && c.ChaosValue >= 15.0 && dist <= 130f)))
                 {
                     if (dist < nearestPriorityDist)
                     {
@@ -82,6 +83,7 @@ namespace AutoExile.Modes.WaveFarm
                     continue;
                 }
 
+                if (inDeliriumFog && dist > 65f && c.ChaosValue < 15.0) continue;
                 if (c.ChaosValue < valueThreshold) continue;
 
                 // Only consider items that are behind us

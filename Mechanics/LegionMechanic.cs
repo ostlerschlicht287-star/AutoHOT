@@ -715,7 +715,7 @@ namespace AutoExile.Mechanics
                         return MechanicResult.InProgress;
                     }
 
-                    if ((DateTime.Now - _lastLootScan).TotalMilliseconds >= 350)
+                    if ((DateTime.Now - _lastLootScan).TotalMilliseconds >= 70)
                     {
                         ctx.Loot.Scan(gc);
                         _lastLootScan = DateTime.Now;
@@ -741,7 +741,8 @@ namespace AutoExile.Mechanics
                     }
 
                     double noLootSec = (DateTime.Now - _lootStartTime).TotalSeconds;
-                    if (noLootSec >= sweepSec || (_lastSuccessfulLootAt != DateTime.MinValue && (DateTime.Now - _lastSuccessfulLootAt).TotalSeconds >= 8.0 && !ctx.Loot.HasLootNearby))
+                    if (!ctx.Loot.HasLootNearby &&
+                        (noLootSec >= sweepSec || (_lastSuccessfulLootAt != DateTime.MinValue && (DateTime.Now - _lastSuccessfulLootAt).TotalSeconds >= 8.0)))
                     {
                         ctx.Navigation.Stop(gc);
                         _pendingLootEntityId = 0;

@@ -3203,9 +3203,10 @@ namespace AutoExile.Systems
                 return;
             }
 
-            // HP changed — attacks are connecting, reset connectivity AND focus timeout
+            // HP dropped — attacks are connecting, reset connectivity AND focus timeout
             // so tanky Map Bosses actively taking damage are never deprioritized after 10s!
-            if (Math.Abs(targetHp - _lastAttackTargetHp) > 1f)
+            // Ignore upward HP regen/leech fluctuations so immortal/regenerating mobs don't reset forever.
+            if (targetHp < _lastAttackTargetHp - 1f)
             {
                 _lastAttackTargetHp = targetHp;
                 _attackConnectivityStart = DateTime.Now;
@@ -3216,6 +3217,8 @@ namespace AutoExile.Systems
                 }
                 return;
             }
+            if (targetHp > _lastAttackTargetHp)
+                _lastAttackTargetHp = targetHp;
 
             // HP hasn't changed — check timeout
             if ((DateTime.Now - _attackConnectivityStart).TotalSeconds < BaseAttackConnectTimeoutSec + ExtraLatencySec)
@@ -3237,6 +3240,37 @@ namespace AutoExile.Systems
             // Reset tracking so we pick a new target
             _lastAttackTargetId = 0;
             _lastAttackTargetHp = -1f;
+        }
+
+        /// <summary>
+        /// Blacklist all valid alive monsters near a stuck/unreachable anchor position (excluding map uniques).
+        /// Returns how many entities were blacklisted.
+        /// </summary>
+        public int BlacklistUnreachableNear(GameController gc, Vector2 center, float radius = 45f, bool includeUnique = false)
+        {
+            int added = 0;
+            try
+            {
+                var monsters = gc.EntityListWrapper.ValidEntitiesByType[EntityType.Monster];
+                if (monsters == null) return 0;
+                foreach (var m in monsters)
+                {
+                    if (m == null || !m.IsValid || !m.IsAlive || !m.IsHostile) continue;
+                    if (!includeUnique && m.Rarity == MonsterRarity.Unique) continue;
+                    if (Vector2.Distance(center, m.GridPosNum) <= radius)
+                    {
+                        if (_unreachableMonsters.Add(m.Id))
+                        {
+                            added++;
+                            UnreachableClusterCount++;
+                        }
+                    }
+                }
+                _lastAttackTargetId = 0;
+                _lastAttackTargetHp = -1f;
+            }
+            catch { }
+            return added;
         }
 
         /// <summary>

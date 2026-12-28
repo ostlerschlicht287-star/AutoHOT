@@ -34,7 +34,7 @@ namespace AutoExile
         public ListNode ActiveMode { get; set; } = new ListNode() { Value = "Idle" };
 
         [Menu("Action Cooldown (ms)", "Minimum time between mouse actions. Prevents server kicks from input spam.")]
-        public RangeNode<int> ActionCooldownMs { get; set; } = new RangeNode<int>(100, 50, 300);
+        public RangeNode<int> ActionCooldownMs { get; set; } = new RangeNode<int>(100, 25, 300);
 
         [Menu("Extra Latency (ms)", "Extra time added to server-response timeouts (portal spawns, click verification, damage confirmation, phase timeouts). 0 = auto-detect from game's ServerData.Latency. Set manually to override.")]
         public RangeNode<int> ExtraLatencyMs { get; set; } = new RangeNode<int>(0, 0, 5000);
@@ -45,11 +45,20 @@ namespace AutoExile
         [Menu("Background Mode", "Experimental: send keyboard/mouse via Win32 PostMessage when unfocused. PoE 3.30 reads OS GetCursorPos/GetAsyncKeyState for 3D aiming and channeling (Cyclone), so keep OFF (focused PoE or VM) for reliable map farming.")]
         public ToggleNode BackgroundMode { get; set; } = new ToggleNode(false);
 
+        [Menu("No Physical Mouse Navigation", "Send navigation, steering, dashes, and entity aiming via Win32 PostMessage(WM_MOUSEMOVE) without moving the physical OS cursor. Keep cursor off the PoE window while browsing, or toggle OFF if PoE ignores virtual aiming.")]
+        public ToggleNode NoPhysicalMouseNavigation { get; set; } = new ToggleNode(true);
+
         [Menu("Yield Mouse To User", "Pause bot cursor and movement for a short moment whenever you physically move the mouse, so the bot never fights your hand.")]
         public ToggleNode YieldMouseToUser { get; set; } = new ToggleNode(true);
 
         [Menu("Mouse Yield Seconds", "Seconds to wait after your hand stops moving the mouse before the bot resumes.")]
         public RangeNode<float> UserMouseYieldSeconds { get; set; } = new RangeNode<float>(2.5f, 0.5f, 10f);
+
+        [Menu("Smooth Mouse Movement", "Visibly glide the mouse cursor along curved human-like paths for stash tabs, item transfers, loot pickup, map upgrades, mechanics, and walking.")]
+        public ToggleNode SmoothMouseMovement { get; set; } = new ToggleNode(true);
+
+        [Menu("Mouse Move Speed", "Cursor glide speed multiplier (1.0 = natural smooth 65-240ms, lower = slower, higher = faster).")]
+        public RangeNode<float> MouseMoveSpeed { get; set; } = new RangeNode<float>(1.0f, 0.4f, 2.5f);
 
         [Menu("Web UI Enabled", "Enable embedded web dashboard.")]
         public ToggleNode WebUiEnabled { get; set; } = new ToggleNode(true);
@@ -79,7 +88,7 @@ namespace AutoExile
         public RangeNode<int> InteractRadius { get; set; } = new RangeNode<int>(20, 10, 80);
 
         [Menu("Area Settle Time (s)", "Seconds to wait after zone transitions (entering maps, returning to hideout) before acting. Allows entities and game state to stabilize.")]
-        public RangeNode<float> AreaSettleSeconds { get; set; } = new RangeNode<float>(3f, 1f, 10f);
+        public RangeNode<float> AreaSettleSeconds { get; set; } = new RangeNode<float>(3f, 0.3f, 10f);
 
         // --- Build (player setup: movement, skills, combat, flasks) ---
 
@@ -88,26 +97,6 @@ namespace AutoExile
         // --- Loot ---
 
         public LootSettings Loot { get; set; } = new LootSettings();
-
-        // --- Follower (mode-specific) ---
-
-        public FollowerSettings Follower { get; set; } = new FollowerSettings();
-
-        // --- Blight (mode-specific) ---
-
-        public BlightSettings Blight { get; set; } = new BlightSettings();
-
-        // --- Simulacrum (mode-specific) ---
-
-        public SimulacrumSettings Simulacrum { get; set; } = new SimulacrumSettings();
-
-        // --- Heist (mode-specific) ---
-
-        public HeistSettings Heist { get; set; } = new HeistSettings();
-
-        // --- Labyrinth (mode-specific) ---
-
-        public LabyrinthSettings Labyrinth { get; set; } = new LabyrinthSettings();
 
         // --- Threat / Dodge ---
 
@@ -353,33 +342,23 @@ namespace AutoExile
         }
 
         [Submenu(CollapsedByDefault = true)]
-        public class FollowerSettings
-        {
-            [Menu("Leader Name", "Character name to follow.")]
-            public TextNode LeaderName { get; set; } = new TextNode("");
-
-            [Menu("Follow Distance", "Start following when leader is farther than this (grid units).")]
-            public RangeNode<int> FollowDistance { get; set; } = new RangeNode<int>(28, 5, 100);
-
-            [Menu("Stop Distance", "Stop moving when within this distance of leader (grid units).")]
-            public RangeNode<int> StopDistance { get; set; } = new RangeNode<int>(14, 3, 50);
-
-            [Menu("Follow Through Transitions", "Follow leader through area transitions.")]
-            public ToggleNode FollowThroughTransitions { get; set; } = new ToggleNode(true);
-
-            [Menu("Enable Combat", "Fight monsters while following. Uses build skill/flask settings.")]
-            public ToggleNode EnableCombat { get; set; } = new ToggleNode(false);
-
-            [Menu("Enable Standard Loot", "Pick up all filtered loot while following. When off, only quest items are grabbed.")]
-            public ToggleNode EnableLoot { get; set; } = new ToggleNode(false);
-
-            [Menu("Loot While Near Leader Only", "Only loot when within follow distance of leader (don't wander off to loot).")]
-            public ToggleNode LootNearLeaderOnly { get; set; } = new ToggleNode(true);
-        }
-
-        [Submenu(CollapsedByDefault = true)]
         public class LootSettings
         {
+            public LootSettings()
+            {
+                LootClickMode.SetListValues(new List<string>
+                {
+                    "Auto (No Mouse Steal)",
+                    "PostMessage Only",
+                    "Instant Restore",
+                    "Smooth Cursor",
+                });
+                LootClickMode.Value = "Auto (No Mouse Steal)";
+            }
+
+            [Menu("Loot Click Mode", "How ground loot labels are clicked. Auto tries zero-cursor PostMessage first and falls back to 25ms Instant Save/Restore without stealing your mouse.")]
+            public ListNode LootClickMode { get; set; } = new ListNode() { Value = "Auto (No Mouse Steal)" };
+
             [Menu("Skip Low-Value Uniques", "Skip unique items below the minimum value threshold.")]
             public ToggleNode SkipLowValueUniques { get; set; } = new ToggleNode(true);
 
@@ -400,11 +379,17 @@ namespace AutoExile
 
             // --- Cluster Jewel Filtering ---
 
-            [Menu("Filter Cluster Jewels", "Enable value-based filtering for non-unique cluster jewels.")]
+            [Menu("Filter Cluster Jewels", "Enable ilvl / base / value filtering for non-unique cluster jewels.")]
             public ToggleNode FilterClusterJewels { get; set; } = new ToggleNode(false);
 
-            [Menu("Min Cluster Jewel Chaos Value", "Skip non-unique cluster jewels below this chaos value. 0 = pick up all.")]
+            [Menu("Min Cluster Jewel Chaos Value", "Skip non-unique cluster jewels below this chaos value (when not matched by whitelist). 0 = rely on ilvl + whitelist.")]
             public RangeNode<int> MinClusterJewelChaosValue { get; set; } = new RangeNode<int>(0, 0, 500);
+
+            [Menu("Min Cluster Jewel Item Level", "Minimum ilvl for non-unique cluster jewels (default 84 skips ilvl 83 trash in T16 maps unless high poe.ninja value). 0 = disabled.")]
+            public RangeNode<int> MinClusterJewelItemLevel { get; set; } = new RangeNode<int>(84, 0, 86);
+
+            [Menu("Cluster Jewel Whitelist", "Comma-separated valuable bases/passives for ilvl >= MinClusterJewelItemLevel (e.g. 'Large:8,Large:12,Medium:4,Medium:5,Small:3:Reservation,Chaos Damage,Damage over Time,Aura'). Empty = allow any ilvl 84+ above chaos floor.")]
+            public TextNode ClusterJewelWhitelist { get; set; } = new TextNode("Large:8,Large:12,Medium:4,Medium:5,Small:2:Reservation,Small:3:Reservation,Chaos Damage,Damage over Time,Non-Curse Auras,Minion Damage,Flask,Curse,Projectile,Bow,Claw,Spell Damage,Attack Damage");
 
             // --- Skill Gem Filtering ---
 
@@ -441,7 +426,7 @@ namespace AutoExile
             // --- Misc ---
 
             [Menu("Stash Cooldown (ms)", "Delay between each Ctrl+click when stashing items.")]
-            public RangeNode<int> StashItemCooldownMs { get; set; } = new RangeNode<int>(450, 200, 1000);
+            public RangeNode<int> StashItemCooldownMs { get; set; } = new RangeNode<int>(450, 60, 1000);
         }
 
         [Submenu(CollapsedByDefault = true)]
@@ -540,233 +525,6 @@ namespace AutoExile
         }
 
         [Submenu(CollapsedByDefault = true)]
-        public class SimulacrumSettings
-        {
-            [Menu("Min Wave Delay (s)", "Minimum seconds to wait between wave end and next wave start.")]
-            public RangeNode<float> MinWaveDelaySeconds { get; set; } = new RangeNode<float>(5f, 1f, 30f);
-
-            [Menu("Wave Timeout (min)", "Max minutes per wave before abandoning the run.")]
-            public RangeNode<float> WaveTimeoutMinutes { get; set; } = new RangeNode<float>(3f, 1f, 10f);
-
-            [Menu("Simulacrum Stock", "Keep this many full Simulacrums in inventory. Withdraws from the central Fragment tab (Stash settings) to maintain stock between runs.")]
-            public RangeNode<int> SimulacrumStock { get; set; } = new RangeNode<int>(5, 1, 20);
-        }
-
-        [Submenu(CollapsedByDefault = true)]
-        public class HeistSettings
-        {
-            [Menu("Companion Interact Key", "Key to press near doors/chests for companion interaction (default V).")]
-            [Newtonsoft.Json.JsonConverter(typeof(FlexibleHotkeyNodeConverter))]
-            public HotkeyNodeV2 CompanionInteractKey { get; set; } = new HotkeyNodeV2(Keys.V);
-
-            [Menu("Alert Threshold %", "Stop opening side chests above this alert level.")]
-            public RangeNode<float> AlertThreshold { get; set; } = new RangeNode<float>(70f, 20f, 95f);
-
-            [Menu("Max Chest Detour (grid)", "Maximum grid distance to detour for a reward chest.")]
-            public RangeNode<float> MaxChestDetour { get; set; } = new RangeNode<float>(30f, 10f, 80f);
-
-            [Menu("Open Reward Chests", "Open valuable reward chests during infiltration.")]
-            public ToggleNode OpenRewardChests { get; set; } = new ToggleNode(true);
-
-            [Menu("Companion Wait Timeout (s)", "Max seconds to wait for companion to open a lock.")]
-            public RangeNode<float> CompanionWaitTimeout { get; set; } = new RangeNode<float>(30f, 10f, 60f);
-
-            [Menu("Companion Retry Delay (s)", "Re-click if companion hasn't started channeling after this.")]
-            public RangeNode<float> CompanionRetryDelay { get; set; } = new RangeNode<float>(10f, 5f, 20f);
-
-            // --- Per Reward Type Toggles ---
-
-            [Menu("Reward: Currency", "Open currency reward chests.")]
-            public ToggleNode RewardCurrency { get; set; } = new ToggleNode(true);
-
-            [Menu("Reward: Armour", "Open armour reward chests.")]
-            public ToggleNode RewardArmour { get; set; } = new ToggleNode(true);
-
-            [Menu("Reward: Weapons", "Open weapon reward chests.")]
-            public ToggleNode RewardWeapons { get; set; } = new ToggleNode(true);
-
-            [Menu("Reward: Gems", "Open gem reward chests.")]
-            public ToggleNode RewardGems { get; set; } = new ToggleNode(true);
-
-            [Menu("Reward: Divination Cards", "Open divination card reward chests.")]
-            public ToggleNode RewardDivinationCards { get; set; } = new ToggleNode(true);
-
-            [Menu("Reward: Uniques", "Open unique item reward chests.")]
-            public ToggleNode RewardUniques { get; set; } = new ToggleNode(true);
-
-            [Menu("Reward: Jewellery", "Open jewellery reward chests.")]
-            public ToggleNode RewardJewellery { get; set; } = new ToggleNode(true);
-
-            [Menu("Reward: Essences", "Open essence reward chests.")]
-            public ToggleNode RewardEssences { get; set; } = new ToggleNode(true);
-
-            [Menu("Reward: Fragments", "Open fragment reward chests.")]
-            public ToggleNode RewardFragments { get; set; } = new ToggleNode(true);
-
-            [Menu("Reward: Maps", "Open map reward chests.")]
-            public ToggleNode RewardMaps { get; set; } = new ToggleNode(false);
-
-            [Menu("Reward: Jewels", "Open jewel reward chests.")]
-            public ToggleNode RewardJewels { get; set; } = new ToggleNode(false);
-
-            [Menu("Reward: Corrupted", "Open corrupted item reward chests.")]
-            public ToggleNode RewardCorrupted { get; set; } = new ToggleNode(false);
-
-            /// <summary>Check if a reward type is enabled in settings.</summary>
-            public bool IsRewardTypeEnabled(HeistRewardType type) => type switch
-            {
-                HeistRewardType.Currency or HeistRewardType.QualityCurrency => RewardCurrency.Value,
-                HeistRewardType.Armour => RewardArmour.Value,
-                HeistRewardType.Weapons => RewardWeapons.Value,
-                HeistRewardType.Gems => RewardGems.Value,
-                HeistRewardType.DivinationCards or HeistRewardType.StackedDecks => RewardDivinationCards.Value,
-                HeistRewardType.Uniques => RewardUniques.Value,
-                HeistRewardType.Jewellery => RewardJewellery.Value,
-                HeistRewardType.Essences => RewardEssences.Value,
-                HeistRewardType.Fragments => RewardFragments.Value,
-                HeistRewardType.Maps => RewardMaps.Value,
-                HeistRewardType.Jewels => RewardJewels.Value,
-                HeistRewardType.Corrupted => RewardCorrupted.Value,
-                HeistRewardType.Smugglers => true,  // always open free chests
-                HeistRewardType.Safe => true,
-                _ => false,
-            };
-        }
-
-        [Submenu(CollapsedByDefault = true)]
-        public class LabyrinthSettings
-        {
-            [Menu("Difficulty", "Lab difficulty to run. Must match the UI text exactly.")]
-            public ListNode Difficulty { get; set; } = new ListNode
-            {
-                Values = new List<string>
-                {
-                    "The Labyrinth",
-                    "The Cruel Labyrinth",
-                    "The Merciless Labyrinth",
-                    "The Eternal Labyrinth",
-                },
-                Value = "The Labyrinth",
-            };
-
-            [Menu("Max Runs", "Stop after this many completed runs. 0 = unlimited.")]
-            public RangeNode<int> MaxRuns { get; set; } = new RangeNode<int>(0, 0, 100);
-
-            [Menu("Min Expected Profit (chaos)", "Minimum expected profit from transformation to start a run.")]
-            public RangeNode<int> MinExpectedProfit { get; set; } = new RangeNode<int>(10, 0, 500);
-
-            [Menu("Open Reward Chests", "Open Izaro treasure chests in the reward room.")]
-            public ToggleNode OpenRewardChests { get; set; } = new ToggleNode(true);
-
-            [Menu("Zone Timeout (s)", "Max seconds per zone before aborting the run.")]
-            public RangeNode<int> ZoneTimeoutSeconds { get; set; } = new RangeNode<int>(120, 30, 300);
-
-            [Menu("Izaro Timeout (s)", "Max seconds fighting Izaro before aborting.")]
-            public RangeNode<int> IzaroTimeoutSeconds { get; set; } = new RangeNode<int>(60, 20, 180);
-
-            [Menu("Prefer Same Type", "Prefer 'same type' transforms over 'same colour' when available.")]
-            public ToggleNode PreferSameType { get; set; } = new ToggleNode(true);
-
-            [Menu("Keep Threshold (chaos)", "Don't transform gems worth more than this. Protects valuable results from being recycled. 0 = disabled.")]
-            public RangeNode<int> KeepThreshold { get; set; } = new RangeNode<int>(10, 0, 500);
-        }
-
-        [Submenu(CollapsedByDefault = true)]
-        public class BlightSettings
-        {
-            [Menu("Ignore Currency", "Skip currency checks when building/upgrading towers (debug: use if currency UI isn't being read).")]
-            public ToggleNode IgnoreCurrency { get; set; } = new ToggleNode(false);
-
-            [Menu("Tower Build Radius", "Max grid distance from pump to consider foundations for building.")]
-            public RangeNode<float> TowerBuildRadius { get; set; } = new RangeNode<float>(90f, 40f, 200f);
-
-            [Menu("Tower Build Cooldown (ms)", "Min time between starting new tower builds (not clicks).")]
-            public RangeNode<int> TowerBuildCooldownMs { get; set; } = new RangeNode<int>(3000, 500, 10000);
-
-            [Menu("Tower Click Cooldown (ms)", "Min time between individual click actions (label, menu button).")]
-            public RangeNode<int> TowerClickCooldownMs { get; set; } = new RangeNode<int>(200, 50, 1000);
-
-            [Menu("Tower Approach Distance", "Navigate this close to towers before clicking — close enough to see full build/upgrade UI (grid units).")]
-            public RangeNode<float> TowerApproachDistance { get; set; } = new RangeNode<float>(25f, 10f, 60f);
-
-            [Menu("Sweep Delay After Timer (s)", "Wait this long after timer ends before starting sweep (mobs still spawning).")]
-            public RangeNode<float> SweepDelayAfterTimerSeconds { get; set; } = new RangeNode<float>(30f, 5f, 60f);
-
-            [Menu("Sweep Timeout (s)", "Max time in sweep phase with no monsters found before giving up. Resets when monsters are found or killed.")]
-            public RangeNode<float> SweepTimeoutSeconds { get; set; } = new RangeNode<float>(180f, 60f, 600f);
-
-            [Menu("Sweep Pump Return (s)", "Max seconds away from pump before forced return — refreshes encounter state and checks for threats from other directions.")]
-            public RangeNode<float> SweepPumpReturnSeconds { get; set; } = new RangeNode<float>(30f, 10f, 60f);
-
-            [Menu("Sweep Pump Radius", "Grid distance from pump considered 'near pump' — resets the return timer when inside this radius.")]
-            public RangeNode<float> SweepPumpRadius { get; set; } = new RangeNode<float>(80f, 30f, 150f);
-
-            public TowerTypeSettings Chilling { get; set; } = new TowerTypeSettings(5, canStack: false, tier3Branch: "None");
-            public TowerTypeSettings Fireball { get; set; } = new TowerTypeSettings(4, canStack: true, tier3Branch: "Left");
-            public TowerTypeSettings Empowering { get; set; } = new TowerTypeSettings(3, requiresNearbyTower: true, tier3Branch: "Left");
-            public TowerTypeSettings Seismic { get; set; } = new TowerTypeSettings(2);
-            public TowerTypeSettings Minion { get; set; } = new TowerTypeSettings(0);
-            public TowerTypeSettings ShockNova { get; set; } = new TowerTypeSettings(0);
-
-            public TowerTypeSettings GetTowerConfig(string type) => type?.ToLowerInvariant() switch
-            {
-                "chilling" => Chilling,
-                "seismic" => Seismic,
-                "empowering" => Empowering,
-                "fireball" => Fireball,
-                "minion" => Minion,
-                "shocknova" => ShockNova,
-                _ => new TowerTypeSettings(0),
-            };
-
-            public List<(string Name, TowerTypeSettings Config)> GetPriorityOrder()
-            {
-                var all = new List<(string Name, TowerTypeSettings Config)>
-                {
-                    ("Chilling", Chilling), ("Seismic", Seismic), ("Empowering", Empowering),
-                    ("Fireball", Fireball), ("Minion", Minion), ("ShockNova", ShockNova),
-                };
-                all.RemoveAll(t => t.Config.Priority.Value <= 0);
-                all.Sort((a, b) => b.Config.Priority.Value.CompareTo(a.Config.Priority.Value));
-                return all;
-            }
-        }
-
-        [Submenu(CollapsedByDefault = true)]
-        public class TowerTypeSettings
-        {
-            public TowerTypeSettings() { InitBranch(); }
-
-            public TowerTypeSettings(int defaultPriority, bool canStack = false, bool requiresNearbyTower = false, string tier3Branch = "Left")
-            {
-                Priority = new RangeNode<int>(defaultPriority, 0, 5);
-                CanStack = new ToggleNode(canStack);
-                RequiresNearbyTower = new ToggleNode(requiresNearbyTower);
-                InitBranch();
-                Tier3Branch.Value = tier3Branch;
-            }
-
-            private void InitBranch()
-            {
-                Tier3Branch.SetListValues(new List<string> { "None", "Left", "Right" });
-                if (string.IsNullOrEmpty(Tier3Branch.Value))
-                    Tier3Branch.Value = "Left";
-            }
-
-            [Menu("Priority", "Build priority (0=never build, 5=highest).")]
-            public RangeNode<int> Priority { get; set; } = new RangeNode<int>(3, 0, 5);
-
-            [Menu("Can Stack", "Allow multiple of this tower type within effect radius.")]
-            public ToggleNode CanStack { get; set; } = new ToggleNode(false);
-
-            [Menu("Requires Nearby Tower", "Only build if other towers exist within effect radius to benefit from.")]
-            public ToggleNode RequiresNearbyTower { get; set; } = new ToggleNode(false);
-
-            [Menu("Tier 3 Branch", "Final upgrade path (None=stop at tier 3, Left, Right).")]
-            public ListNode Tier3Branch { get; set; } = new ListNode() { Value = "Left" };
-        }
-
-        [Submenu(CollapsedByDefault = true)]
         public class MechanicsSettings
         {
             [Menu("Post-Mechanic Settle (s)", "Seconds to wait after a mechanic completes before moving on. Allows loot to drop and be picked up.")]
@@ -775,6 +533,8 @@ namespace AutoExile
             public UltimatumMechanicSettings Ultimatum { get; set; } = new UltimatumMechanicSettings();
             public HarvestMechanicSettings Harvest { get; set; } = new HarvestMechanicSettings();
             public WishesMechanicSettings Wishes { get; set; } = new WishesMechanicSettings();
+            public DeliriumMechanicSettings Delirium { get; set; } = new DeliriumMechanicSettings();
+            public AbyssMechanicSettings Abyss { get; set; } = new AbyssMechanicSettings();
             public EssenceMechanicSettings Essence { get; set; } = new EssenceMechanicSettings();
             public LegionMechanicSettings Legion { get; set; } = new LegionMechanicSettings();
             public RitualMechanicSettings Ritual { get; set; } = new RitualMechanicSettings();
@@ -817,6 +577,56 @@ namespace AutoExile
 
             /// <summary>Check if a setting is Required (actively route toward).</summary>
             public bool IsRequired(ListNode setting) => setting.Value == "Required";
+        }
+
+        [Submenu(CollapsedByDefault = false)]
+        public class DeliriumMechanicSettings
+        {
+            public DeliriumMechanicSettings()
+            {
+                Mode.SetListValues(Enum.GetNames<MechanicMode>().ToList());
+                Mode.Value = MechanicMode.Skip.ToString();
+            }
+
+            [Menu("Mode", "Skip=ignore, Optional=trigger if seen, Required=walk through Mirror & click >> after boss.")]
+            public ListNode Mode { get; set; } = new ListNode();
+
+            [Menu("Pause After Mirror (s)", "Micro-pause after walking through Mirror so the Delirium fog wave expands forward.")]
+            public RangeNode<float> PauseAfterMirrorSeconds { get; set; } = new RangeNode<float>(0.75f, 0.2f, 2.0f);
+
+            [Menu("End Delirium After Boss (>>)", "CRITICAL: click >> (End Delirium Encounter) after killing the map boss and wait for the reward loot explosion before opening portal.")]
+            public ToggleNode EndDeliriumAfterBoss { get; set; } = new ToggleNode(true);
+
+            [Menu("Post-End Loot Min Wait (s)", "Minimum seconds to wait after Delirium fog ends before advancing from explosion wait to Z-reset & sweep (default 5.0s).")]
+            public RangeNode<float> PostEndLootWaitSeconds { get; set; } = new RangeNode<float>(5.0f, 2.0f, 8.0f);
+
+            [Menu("Post-End Loot Max Wait (s)", "Maximum seconds to wait for dynamic Delirium reward drops before moving to Z-reset & final sweep (default 8.0s).")]
+            public RangeNode<float> PostEndLootMaxWaitSeconds { get; set; } = new RangeNode<float>(8.0f, 5.0f, 12.0f);
+
+            [Menu("Post-End Loot Quiet Window (s)", "Seconds of zero newly spawned ground item labels required (after Min Wait) before finishing explosion wait (default 1.75s).")]
+            public RangeNode<float> PostEndLootQuietSeconds { get; set; } = new RangeNode<float>(1.75f, 1.0f, 3.5f);
+
+            [Menu("Forward-Only In Fog", "Disable backtracking for distant stray mobs while Delirium fog is active (linear maps like Tropical Island).")]
+            public ToggleNode DisableBacktrackingInFog { get; set; } = new ToggleNode(true);
+        }
+
+        [Submenu(CollapsedByDefault = false)]
+        public class AbyssMechanicSettings
+        {
+            public AbyssMechanicSettings()
+            {
+                Mode.SetListValues(Enum.GetNames<MechanicMode>().ToList());
+                Mode.Value = MechanicMode.Skip.ToString();
+            }
+
+            [Menu("Mode", "Skip=ignore, Optional=follow Abyss cracks if forward, Required=seek & clear.")]
+            public ListNode Mode { get; set; } = new ListNode();
+
+            [Menu("Max Backtrack Distance", "Abandon Abyss immediately if the crack turns backward further than this grid distance from forward progress (protects Delirium fog).")]
+            public RangeNode<float> MaxBacktrackDistance { get; set; } = new RangeNode<float>(90f, 30f, 250f);
+
+            [Menu("Max Encounter Seconds", "Hard timeout per Abyss crack so Delirium fog never drops.")]
+            public RangeNode<float> MaxEncounterSeconds { get; set; } = new RangeNode<float>(24f, 8f, 60f);
         }
 
         [Submenu(CollapsedByDefault = false)]
@@ -1290,7 +1100,19 @@ namespace AutoExile
             public RangeNode<int> AutoBuyBatchCount { get; set; } = new RangeNode<int>(25, 1, 30);
 
             [Menu("Auto-Buy Max Chaos / Map", "Maximum price per map in Chaos Orbs (cheap sub-chaos orbs like Chromatic/Alchemy/Vaal are also allowed up to 2x). Divine/Exalted are strictly blocked.")]
-            public RangeNode<int> AutoBuyMaxChaosPerMap { get; set; } = new RangeNode<int>(10, 1, 30);
+            public RangeNode<int> AutoBuyMaxChaosPerMap { get; set; } = new RangeNode<int>(10, 1, 80);
+
+            [Menu("Min Pack Size %", "Minimum Monster Pack Size % required when auto-buying/filtering Delirium maps (default 22%). 0 = disabled.")]
+            public RangeNode<int> MinPackSize { get; set; } = new RangeNode<int>(22, 0, 60);
+
+            [Menu("Max Exalt Price (chaos)", "Skip auto-slamming Exalted Orbs onto 4-5 mod maps when live poe.ninja Exalted Orb price exceeds this threshold (default 10c). 0 = no price cap.")]
+            public RangeNode<int> MaxExaltPriceChaos { get; set; } = new RangeNode<int>(10, 0, 100);
+
+            [Menu("Require Delirium Mirror Suffix", "Only withdraw and auto-buy Rare non-corrupted maps that have 'Area contains a Mirror of Delirium' (skips Delirium-orbed / corrupted maps).")]
+            public ToggleNode RequireDeliriumMirror { get; set; } = new ToggleNode(false);
+
+            [Menu("Preserve Existing Map Mods (Exalt Only)", "NEVER Scour/Alch/Chaos/Chisel/Vaal maps. Only Exalt 4-5 mod maps to 6 mods if enabled; if Exalt rolls a dangerous mod, stash map for resale instead of rerolling.")]
+            public ToggleNode PreserveExistingMapMods { get; set; } = new ToggleNode(false);
 
             [Menu("Auto-Buy Min Gold Reserve", "Never spend Gold below this reserve when auto-buying maps from the Market.")]
             public RangeNode<int> AutoBuyMinGoldReserve { get; set; } = new RangeNode<int>(50000, 0, 500000);

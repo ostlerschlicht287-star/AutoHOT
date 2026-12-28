@@ -250,7 +250,15 @@ namespace AutoExile.Mechanics
                 _rememberedCauldrons[_cauldronId] = _cauldronGridPos;
             }
         }
-        public void TouchPhaseTimer() => _phaseStartTime = DateTime.Now;
+        public void TouchPhaseTimer()
+        {
+            // Never let cooperative Combat/Loot/Shrine yields keep NavigateToCauldron alive forever.
+            if (_phase == AuguryPhase.NavigateToCauldron && (DateTime.Now - _encounterStartTime).TotalSeconds >= 20.0)
+                return;
+            if (!_isBossInvocation && (DateTime.Now - _encounterStartTime).TotalSeconds >= 35.0)
+                return;
+            _phaseStartTime = DateTime.Now;
+        }
         public bool IsCrowkeeperActive { get; private set; }
         public int FatesChosenThisMap { get; private set; }
         public int FatesInvokedThisMap { get; private set; }
@@ -491,12 +499,28 @@ namespace AutoExile.Mechanics
                 if (_cauldronId != 0 && (_cauldron == null || !_cauldron.IsValid))
                     RefreshCauldronEntity(gc);
 
-                // Pause phase timeout clock while WaveTick suspends Augury for Combat/Dodge/Shrine/Loot
+                // If the player teleported to another terrain blob (e.g., exited Boss Arena back to main map),
+                // abort cleanly instead of stalling 16s in ClickCauldron/WaitForPanel trying to reach a 1900g-away altar.
+                if (_cauldronGridPos != Vector2.Zero &&
+                    _phase is AuguryPhase.NavigateToCauldron or AuguryPhase.ClearCoven or AuguryPhase.ClickCauldron or AuguryPhase.WaitForPanel)
+                {
+                    var pGridNow = new Vector2(gc.Player.GridPosNum.X, gc.Player.GridPosNum.Y);
+                    float distToAnchor = Vector2.Distance(pGridNow, _cauldronGridPos);
+                    if (distToAnchor > 450f)
+                    {
+                        ctx.Log($"[Augury] Aborting {_phase} — player moved to another terrain blob ({distToAnchor:F0}g from anchor)");
+                        SetPhase(AuguryPhase.Abandoned, "Left cauldron terrain blob");
+                        return MechanicResult.Abandoned;
+                    }
+                }
+
+                // Pause phase timeout clock while WaveTick suspends Augury for Combat/Dodge/Shrine/Loot,
+                // but cap NavigateToCauldron wall-clock duration at 20s so pauses can never extend it indefinitely.
                 var tickNow = DateTime.Now;
                 if (_phase == AuguryPhase.NavigateToCauldron && _lastTickAt != DateTime.MinValue)
                 {
                     var gap = tickNow - _lastTickAt;
-                    if (gap.TotalSeconds > 1.5 && gap.TotalSeconds < 120.0)
+                    if (gap.TotalSeconds > 1.5 && gap.TotalSeconds < 120.0 && (tickNow - _encounterStartTime).TotalSeconds < 20.0)
                         _phaseStartTime = _phaseStartTime.Add(gap);
                 }
                 _lastTickAt = tickNow;
@@ -507,8 +531,8 @@ namespace AutoExile.Mechanics
                 {
                     float phaseLimit = _phase is AuguryPhase.ClickCauldron or AuguryPhase.ChooseFate or AuguryPhase.ConfirmPanel
                         ? 16f
-                        : PhaseTimeoutSeconds;
-                    double overallLimit = _isBossInvocation ? 90.0 : MaxEncounterSeconds;
+                        : _phase == AuguryPhase.NavigateToCauldron ? 20f : PhaseTimeoutSeconds;
+                    double overallLimit = _isBossInvocation ? 90.0 : 35.0;
                     bool phaseTimedOut = (DateTime.Now - _phaseStartTime).TotalSeconds > phaseLimit;
                     bool encounterTimedOut = (DateTime.Now - _encounterStartTime).TotalSeconds > overallLimit;
                     if (phaseTimedOut || encounterTimedOut)
@@ -1287,16 +1311,31 @@ namespace AutoExile.Mechanics
                 return MechanicResult.Failed;
             }
 
-            // Prefer clicking the ground label ("Select a Fate" / "Invoke Fates") if visible, else entity world pos
+            // Prefer clicking the ground label ("Select a Fate" / "Invoke Fates") if visible, else entity world pos.
+            // Escalate to real hover+hold click from attempt #2 so PoE 3.30 registers the altar/cauldron reliably.
             var labelEl = FindCauldronLabel(gc, _cauldronId);
             if (labelEl != null && labelEl.IsVisible)
             {
-                ClickRect(gc, labelEl.GetClientRectCache);
+                if (_clickAttempts >= 1)
+                {
+                    var wrC = gc.Window.GetWindowRectangle();
+                    var cr = labelEl.GetClientRectCache;
+                    BotInput.ClickRealHold(new Vector2(wrC.X + cr.Center.X, wrC.Y + cr.Center.Y), hoverMs: 100, holdMs: 70);
+                }
+                else
+                {
+                    ClickRect(gc, labelEl.GetClientRectCache);
+                }
             }
             else if (!_cauldron.IsTargetable)
             {
                 Status = _isBossInvocation ? "[BossInvoke] Waiting for targetable altar..." : "Waiting for targetable Cauldron...";
                 return MechanicResult.InProgress;
+            }
+            else if (_clickAttempts >= 1 && BotInput.GetEntityScreenBounds(gc, _cauldron, out var cs, out _, out _))
+            {
+                var wrC = gc.Window.GetWindowRectangle();
+                BotInput.ClickRealHold(new Vector2(wrC.X + cs.X, wrC.Y + cs.Y), hoverMs: 100, holdMs: 70);
             }
             else if (!BotInput.ClickEntity(gc, _cauldron))
             {

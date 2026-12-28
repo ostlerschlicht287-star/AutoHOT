@@ -41,6 +41,9 @@ namespace AutoExile.Systems
         // Currency prices need special handling (different API shape)
         private volatile Dictionary<string, double> _currencyPrices = new();
 
+        // Item name → poe.ninja / poecdn icon URL
+        private volatile Dictionary<string, string> _iconUrls = new(StringComparer.OrdinalIgnoreCase);
+
         // Unique art path → list of possible unique names
         private volatile Dictionary<string, List<string>> _uniqueArtMapping = new();
         private bool _artMappingBuilt;
@@ -151,6 +154,53 @@ namespace AutoExile.Systems
         /// </summary>
         public double ChaosPerDivine =>
             _currencyPrices.TryGetValue("Divine Orb", out var val) ? val : 0;
+
+        private static readonly System.Text.RegularExpressions.Regex TierSuffixRegex =
+            new(@"\s*\(Tier\s+\d+\)\s*$", System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        /// <summary>
+        /// Look up a cached poe.ninja / web.poecdn.com icon URL for an item name.
+        /// Returns null when no icon is available.
+        /// </summary>
+        public string? GetIconUrl(string? itemName)
+        {
+            if (string.IsNullOrWhiteSpace(itemName)) return null;
+            var icons = _iconUrls;
+            var name = itemName.Trim();
+            if (icons.TryGetValue(name, out var exact))
+                return exact;
+
+            // Strip "(Tier N)" suffix (e.g. "Sacred Chainmail (Tier 5)")
+            var stripped = TierSuffixRegex.Replace(name, "").Trim();
+            if (!string.Equals(stripped, name, StringComparison.Ordinal) &&
+                icons.TryGetValue(stripped, out var baseIcon))
+                return baseIcon;
+
+            // Friendly fallbacks for aggregated names
+            if (name.Contains("Lifeforce", StringComparison.OrdinalIgnoreCase))
+            {
+                if (name.Contains("Vivid", StringComparison.OrdinalIgnoreCase) && icons.TryGetValue("Vivid Crystallised Lifeforce", out var vivid)) return vivid;
+                if (name.Contains("Primal", StringComparison.OrdinalIgnoreCase) && icons.TryGetValue("Primal Crystallised Lifeforce", out var primal)) return primal;
+                if (name.Contains("Wild", StringComparison.OrdinalIgnoreCase) && icons.TryGetValue("Wild Crystallised Lifeforce", out var wild)) return wild;
+            }
+            if (name.Contains("Nightmare", StringComparison.OrdinalIgnoreCase) && icons.TryGetValue("Nightmare Map", out var nm))
+                return nm;
+            if (name.EndsWith("Map", StringComparison.OrdinalIgnoreCase) && icons.TryGetValue("Map (Tier 16)", out var t16))
+                return t16;
+
+            return null;
+        }
+
+        private static string? NormalizeIconUrl(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            if (raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                return raw;
+            if (raw.StartsWith('/'))
+                return "https://web.poecdn.com" + raw;
+            return null;
+        }
 
         /// <summary>
         /// Get all skill gem price entries for valuation (e.g. transfigured gem EV calculation).
@@ -800,6 +850,7 @@ namespace AutoExile.Systems
 
                     var newPrices = new Dictionary<NinjaPriceCategory, Dictionary<string, List<ItemLine>>>();
                     var newCurrencyPrices = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                    var newIconUrls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     int totalEntries = 0;
                     int successCount = 0;
                     int totalEndpoints = CurrencyEndpoints.Count + ItemEndpoints.Count;
@@ -818,13 +869,23 @@ namespace AutoExile.Systems
                                 new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                             if (response == null) continue;
 
-                            // Join lines + items by id to build name → chaos value map
+                            // Join lines + items by id to build name → chaos value & icon URL maps
                             var itemsById = new Dictionary<string, string>();
                             foreach (var item in response.Items)
+                            {
                                 itemsById[item.Id] = item.Name;
+                                var icon = NormalizeIconUrl(item.Image);
+                                if (!string.IsNullOrEmpty(item.Name) && icon != null)
+                                    newIconUrls.TryAdd(item.Name, icon);
+                            }
                             if (response.Core?.Items != null)
                                 foreach (var item in response.Core.Items)
+                                {
                                     itemsById[item.Id] = item.Name;
+                                    var icon = NormalizeIconUrl(item.Image);
+                                    if (!string.IsNullOrEmpty(item.Name) && icon != null)
+                                        newIconUrls.TryAdd(item.Name, icon);
+                                }
 
                             foreach (var line in response.Lines)
                             {
@@ -879,6 +940,9 @@ namespace AutoExile.Systems
                                     byName[line.Name] = list;
                                 }
                                 list.Add(line);
+                                var icon = NormalizeIconUrl(line.Icon);
+                                if (icon != null)
+                                    newIconUrls.TryAdd(line.Name, icon);
                                 totalEntries++;
                             }
 
@@ -905,9 +969,10 @@ namespace AutoExile.Systems
                     // Atomic swap
                     _prices = newPrices;
                     _currencyPrices = newCurrencyPrices;
+                    _iconUrls = newIconUrls;
                     _priceCount = totalEntries;
                     LastRefreshTime = DateTime.Now;
-                    Status = $"loaded {totalEntries} prices ({successCount}/{totalEndpoints} endpoints)";
+                    Status = $"loaded {totalEntries} prices, {newIconUrls.Count} icons ({successCount}/{totalEndpoints} endpoints)";
                     _log(Status);
                 }
                 catch (Exception ex)

@@ -55,6 +55,8 @@ namespace AutoExile.Systems
         // ── Cluster jewel filtering ──
         public bool FilterClusterJewels { get; set; }
         public int MinClusterJewelChaosValue { get; set; }
+        public int MinClusterJewelItemLevel { get; set; } = 84;
+        public List<string> ClusterJewelWhitelist { get; set; } = new();
 
         // ── Skill gem filtering ──
         public bool FilterSkillGems { get; set; }
@@ -282,10 +284,19 @@ namespace AutoExile.Systems
 
             var itemPath = itemEntity?.Path ?? "";
 
+            // Explicit guaranteed Delirium reward drops (Simulacrum Splinter, Simulacrum, Refracting Fog, Delirium Orbs)
+            // MUST ALWAYS be looted regardless of MinChaosPerSlot or temporary 0c pricing!
+            bool isDeliriumGuaranteedDrop =
+                itemName.Contains("Simulacrum Splinter", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Simulacrum", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Refracting Fog", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Delirium Orb", StringComparison.OrdinalIgnoreCase);
+
             // Explicit tradeable/boss-key league items (e.g. PoE 3.30 "The Black Barya", Foulborn orbs,
             // Invitations, Reliquary Keys, Puzzle Boxes, Memories, Ultimatums) must ALWAYS be looted even
             // if unpriced on poe.ninja (0c) or placed under a Quest/League path!
             bool isTradeableBossOrLeagueKey =
+                isDeliriumGuaranteedDrop ||
                 itemName.Contains("Barya", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Foulborn", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Forbidden Tome", StringComparison.OrdinalIgnoreCase) ||
@@ -305,7 +316,8 @@ namespace AutoExile.Systems
                 itemName.Contains("Gift to the Goddess", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Dedication to the Goddess", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Tribute to the Goddess", StringComparison.OrdinalIgnoreCase) ||
-                itemName.Contains("Simulacrum", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Nightmare Map", StringComparison.OrdinalIgnoreCase) ||
+                itemName.Contains("Originator", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Breachstone", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Scout Report", StringComparison.OrdinalIgnoreCase) ||
                 itemName.Contains("Wombgift", StringComparison.OrdinalIgnoreCase) ||
@@ -354,6 +366,40 @@ namespace AutoExile.Systems
                  (itemPath.Contains("Metadata/Items/Currency/", StringComparison.OrdinalIgnoreCase) ||
                   itemPath.Contains("/Currency/", StringComparison.OrdinalIgnoreCase))) ||
                 (!isNonCurrencyPath && !isUniqueItem && IsCurrencyLabelName(itemName));
+
+            // Allow T16 maps and Nightmare Maps (Tier 17 / "Nightmare Map"); skip low-tier maps (< T16)
+            // when speed-farming (MinChaosPerSlot >= 1).
+            bool isNightmareMap =
+                itemName.Contains("Nightmare Map", StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrEmpty(itemPath) &&
+                 itemPath.Contains("Metadata/Items/Maps/", StringComparison.OrdinalIgnoreCase) &&
+                 itemPath.Contains("Nightmare", StringComparison.OrdinalIgnoreCase));
+
+            bool isMapItem =
+                (!string.IsNullOrEmpty(itemPath) &&
+                 itemPath.Contains("Metadata/Items/Maps/", StringComparison.OrdinalIgnoreCase)) ||
+                (itemEntity != null && itemEntity.HasComponent<MapKey>()) ||
+                itemName.StartsWith("Map (", StringComparison.OrdinalIgnoreCase) ||
+                (itemName.EndsWith(" Map", StringComparison.OrdinalIgnoreCase) &&
+                 !itemName.Contains("Fragment", StringComparison.OrdinalIgnoreCase));
+
+            if (isMapItem && !isNightmareMap && MinChaosPerSlot >= 1)
+            {
+                bool isT16Plus = itemName.Contains("Tier 16", StringComparison.OrdinalIgnoreCase) ||
+                                 itemName.Contains("Tier 17", StringComparison.OrdinalIgnoreCase);
+                if (!isT16Plus && itemEntity != null)
+                    isT16Plus = StashSystem.GetMapTier(itemEntity) >= 16;
+                if (!isT16Plus && !itemName.StartsWith("Map (Tier ", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Named maps without tier in label: only skip if we know tier < 16
+                    if (itemEntity != null && itemEntity.HasComponent<MapKey>())
+                        return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
+                }
+                else if (!isT16Plus)
+                {
+                    return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
+                }
+            }
 
             bool isMapOrFragment =
                 (!string.IsNullOrEmpty(itemPath) &&
@@ -428,7 +474,7 @@ namespace AutoExile.Systems
                 // Jeweller's, Fusings, Chromatics, Alchs, or Scrolls. Big stacks (>= MinChaosPerSlot) and
                 // ALL real currency (Chaos/Divine/Exalt/Vaal/Scour/Chisel/Regret), DivCards, Stacked Decks,
                 // Threads, Scarabs, Fragments, Essences, Lifeforce, and T14+ Maps are ALWAYS looted!
-                if (MinChaosPerSlot >= 1 && mustLootChaos < MinChaosPerSlot)
+                if (!isDeliriumGuaranteedDrop && MinChaosPerSlot >= 1 && mustLootChaos < MinChaosPerSlot)
                 {
                     bool isPennyOrb =
                         itemName.Contains("Whetstone", StringComparison.OrdinalIgnoreCase) ||
@@ -443,50 +489,27 @@ namespace AutoExile.Systems
                         itemName.Contains("Chromatic Orb", StringComparison.OrdinalIgnoreCase) ||
                         itemName.Contains("Jeweller's Orb", StringComparison.OrdinalIgnoreCase) ||
                         itemName.Contains("Orb of Fusing", StringComparison.OrdinalIgnoreCase) ||
-                        itemName.Contains("Orb of Alchemy", StringComparison.OrdinalIgnoreCase) ||
                         itemName.Contains("Alchemy Shard", StringComparison.OrdinalIgnoreCase) ||
                         itemName.Contains("Orb of Binding", StringComparison.OrdinalIgnoreCase) ||
-                        itemName.Contains("Glassblower's Bauble", StringComparison.OrdinalIgnoreCase) ||
                         itemName.Contains("Engineer's Orb", StringComparison.OrdinalIgnoreCase) ||
-                        itemName.Contains("Instilling Orb", StringComparison.OrdinalIgnoreCase) ||
-                        itemName.Contains("Enkindling Orb", StringComparison.OrdinalIgnoreCase) ||
-                        itemName.Contains("Rogue's Marker", StringComparison.OrdinalIgnoreCase) ||
-                        itemName.Contains("Lesser Eldritch Ichor", StringComparison.OrdinalIgnoreCase) ||
-                        itemName.Contains("Lesser Eldritch Ember", StringComparison.OrdinalIgnoreCase);
-
-                    // Skip dirt-cheap non-Legion/non-Abyss threads (< 1.0c, e.g. 0.3c Blight/Ritual/Betrayal/Expedition threads)
-                    bool isCheapJunkThread = isThread && mustLootChaos > 0 && mustLootChaos < 1.0 &&
-                        !itemName.Contains("Legion", StringComparison.OrdinalIgnoreCase) &&
-                        !itemName.Contains("Abyss", StringComparison.OrdinalIgnoreCase) &&
-                        !itemName.Contains("Harvest", StringComparison.OrdinalIgnoreCase) &&
-                        !itemName.Contains("Delirium", StringComparison.OrdinalIgnoreCase);
+                        itemName.Contains("Rogue's Marker", StringComparison.OrdinalIgnoreCase);
 
                     bool isLowTierMap =
                         itemName.StartsWith("Map (Tier ", StringComparison.OrdinalIgnoreCase) &&
                         !itemName.Contains("Tier 16", StringComparison.OrdinalIgnoreCase) &&
                         !itemName.Contains("Tier 17", StringComparison.OrdinalIgnoreCase);
 
-                    if (isPennyOrb || isCheapJunkThread || isLowTierMap)
+                    if (isPennyOrb || isLowTierMap)
                     {
-                        LastSkipReason = $"Skipped low-value orb/thread/map '{itemName}' ({mustLootChaos:F2}c < {MinChaosPerSlot}c)";
+                        LastSkipReason = $"Skipped low-value orb/map '{itemName}' ({mustLootChaos:F2}c < {MinChaosPerSlot}c)";
                         return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
                     }
                 }
 
-                bool highPriorityMustLoot =
-                    mustLootChaos >= 5.0 ||
-                    isDivinationCard ||
-                    (isThread && (mustLootChaos >= 1.5 || itemName.Contains("Legion", StringComparison.OrdinalIgnoreCase) || itemName.Contains("Abyss", StringComparison.OrdinalIgnoreCase))) ||
-                    itemName.Contains("Divine", StringComparison.OrdinalIgnoreCase) ||
-                    itemName.Contains("Tier 16", StringComparison.OrdinalIgnoreCase) ||
-                    itemName.Contains("Tier 17", StringComparison.OrdinalIgnoreCase) ||
-                    itemName.Contains("Emblem", StringComparison.OrdinalIgnoreCase) ||
-                    itemName.Contains("Stacked Deck", StringComparison.OrdinalIgnoreCase);
-
                 return new CachedScanResult
                 {
                     ShouldLoot = true,
-                    AlwaysBacktrack = highPriorityMustLoot,
+                    AlwaysBacktrack = true,
                     ItemName = itemName,
                     ChaosValue = mustLootChaos,
                     InventorySlots = 1,
@@ -564,9 +587,9 @@ namespace AutoExile.Systems
                 return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
             }
 
-            if (FilterClusterJewels && MinClusterJewelChaosValue > 0 &&
+            if (FilterClusterJewels &&
                 IsNonUniqueClusterJewel(priceEntity, itemName) &&
-                ShouldSkipClusterJewel(priceResult, itemName))
+                ShouldSkipClusterJewel(priceEntity, priceResult, itemName))
             {
                 LogSkipEvent(worldItemEntity.Id, itemName, LastSkipReason, chaosValue);
                 return new CachedScanResult { ShouldLoot = false, ItemName = itemName };
@@ -590,7 +613,7 @@ namespace AutoExile.Systems
             return new CachedScanResult
             {
                 ShouldLoot = true,
-                AlwaysBacktrack = isUniqueFinal || chaosValue >= 10.0,
+                AlwaysBacktrack = isUniqueFinal || chaosValue >= 1.0,
                 ItemName = itemName,
                 ChaosValue = chaosValue,
                 InventorySlots = invSlots,
@@ -740,12 +763,15 @@ namespace AutoExile.Systems
         /// Check if a label toggle is needed: no loot candidates but WorldItem entities
         /// exist nearby (labels stacked off-screen after loot explosion).
         /// </summary>
-        public bool ShouldToggleLabels(GameController gc)
+        public bool ShouldToggleLabels(GameController gc, bool allowWhenCandidatesExist = false)
         {
             if (!LabelToggleUnstick) return false;
             if (TogglePhase != LabelTogglePhase.Idle) return false;
             if ((DateTime.Now - _lastToggleAttempt).TotalSeconds < LabelToggleCooldownSeconds) return false;
-            if (_candidates.Count > 0) return false; // still have lootable candidates
+            if (!allowWhenCandidatesExist && _candidates.Count > 0) return false;
+
+            if (allowWhenCandidatesExist)
+                return true;
 
             // Check if WorldItem entities exist nearby but we have no candidates
             int nearbyItems = 0;
@@ -875,20 +901,106 @@ namespace AutoExile.Systems
         }
 
         /// <summary>
-        /// Check if a non-unique cluster jewel should be skipped based on value.
-        /// Never skips unpriced (0c) cluster jewels shown by the in-game PoE filter.
+        /// Filter non-unique Cluster Jewels by item level (default ilvl >= 84), passive count / enchant base whitelist,
+        /// and poe.ninja value so T16 Delirium maps NEVER flood inventory with worthless ilvl 83 clusters.
         /// </summary>
-        private bool ShouldSkipClusterJewel(PriceResult priceResult, string itemName)
+        private bool ShouldSkipClusterJewel(Entity entity, PriceResult priceResult, string itemName)
         {
-            var maxValue = priceResult.MaxChaosValue;
-            if (maxValue <= 0)
+            double maxValue = priceResult.MaxChaosValue;
+            double effectiveMin = Math.Max(MinClusterJewelChaosValue, UniversalMinChaosValue);
+
+            int ilvl = 0;
+            int passiveCount = 0;
+            string enchantText = "";
+
+            if (entity.TryGetComponent<Mods>(out var mods))
+            {
+                ilvl = mods.ItemLevel;
+                if (mods.EnchantedStats != null && mods.EnchantedStats.Count > 0)
+                {
+                    enchantText = string.Join(" | ", mods.EnchantedStats);
+                    foreach (var stat in mods.EnchantedStats)
+                    {
+                        if (stat.StartsWith("Adds ", StringComparison.OrdinalIgnoreCase) &&
+                            stat.Contains("Passive Skill", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var parts = stat.Split(' ');
+                            if (parts.Length >= 2 && int.TryParse(parts[1], out int parsed))
+                                passiveCount = parsed;
+                        }
+                    }
+                }
+            }
+
+            if (passiveCount == 0 && entity.TryGetComponent<LocalStats>(out var ls) && ls?.StatDictionary != null)
+            {
+                try
+                {
+                    ls.StatDictionary.TryGetValue(GameStat.LocalJewelExpansionPassiveNodeCount, out passiveCount);
+                }
+                catch { }
+            }
+
+            // 1. Strict ilvl gate: skip ilvl < MinClusterJewelItemLevel (e.g. ilvl 83 junk in T16)
+            //    unless poe.ninja explicitly values this exact base/passives at >= 15c (or MinClusterJewelChaosValue).
+            if (MinClusterJewelItemLevel > 0 && ilvl > 0 && ilvl < MinClusterJewelItemLevel)
+            {
+                double lowIlvlFloor = Math.Max(effectiveMin, 15.0);
+                if (maxValue >= lowIlvlFloor)
+                    return false;
+                LastSkipReason = $"Skipped cluster '{itemName}' (ilvl {ilvl} < {MinClusterJewelItemLevel}, {maxValue:F1}c < {lowIlvlFloor:F0}c)";
+                return true;
+            }
+
+            // 2. High-value poe.ninja hit always kept
+            if (maxValue >= effectiveMin && MinClusterJewelChaosValue > 0)
                 return false;
 
-            double effectiveMin = Math.Max(MinClusterJewelChaosValue, UniversalMinChaosValue);
-            if (maxValue < effectiveMin)
+            // 3. Whitelist match for ilvl >= MinClusterJewelItemLevel (supports "Large:8", "Small:3:Reservation", or enchant substring)
+            if (ClusterJewelWhitelist.Count > 0)
+            {
+                if (MatchesClusterWhitelist(itemName, passiveCount, enchantText))
+                    return false;
+                LastSkipReason = $"Skipped cluster '{itemName}' (ilvl {ilvl}, {passiveCount}p, not in whitelist, {maxValue:F1}c)";
+                return true;
+            }
+
+            // 4. No whitelist configured: require poe.ninja value >= effectiveMin (or unpriced ilvl >= 84)
+            if (maxValue > 0 && maxValue < effectiveMin)
             {
                 LastSkipReason = $"Skipped cluster '{itemName}' ({maxValue:F2}c < {effectiveMin:F1}c)";
                 return true;
+            }
+            return false;
+        }
+
+        private bool MatchesClusterWhitelist(string itemName, int passiveCount, string enchantText)
+        {
+            foreach (var rawEntry in ClusterJewelWhitelist)
+            {
+                var entry = rawEntry.Trim();
+                if (string.IsNullOrEmpty(entry)) continue;
+
+                if (entry.Contains(':'))
+                {
+                    var parts = entry.Split(':', StringSplitOptions.TrimEntries);
+                    if (parts.Length >= 2)
+                    {
+                        bool sizeOk = string.IsNullOrEmpty(parts[0]) ||
+                            itemName.Contains(parts[0], StringComparison.OrdinalIgnoreCase);
+                        bool passivesOk = !int.TryParse(parts[1], out int wantP) || (passiveCount > 0 && passiveCount == wantP);
+                        bool keywordOk = parts.Length < 3 || string.IsNullOrEmpty(parts[2]) ||
+                            enchantText.Contains(parts[2], StringComparison.OrdinalIgnoreCase);
+                        if (sizeOk && passivesOk && keywordOk)
+                            return true;
+                    }
+                }
+                else
+                {
+                    if (enchantText.Contains(entry, StringComparison.OrdinalIgnoreCase) ||
+                        itemName.Contains(entry, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
             }
             return false;
         }
@@ -1223,6 +1335,12 @@ namespace AutoExile.Systems
             {
                 if (Reason == "picked up")
                     return TimeSpan.FromSeconds(30);
+                if (Reason == "left bubble / transient unload")
+                    return TimeSpan.FromSeconds(1);
+                if (Reason == "unverified gone")
+                    return TimeSpan.FromSeconds(3);
+                if (Reason == "inventory full")
+                    return TimeSpan.FromSeconds(30);
                 if (Reason == "gold unreachable")
                     return TimeSpan.FromSeconds(300);
                 if (Reason == "gold timeout" || Reason == "gold failed")
@@ -1238,6 +1356,16 @@ namespace AutoExile.Systems
                     return FailCount <= 1
                         ? TimeSpan.FromSeconds(0.5)
                         : TimeSpan.FromSeconds(120);
+                }
+
+                if (Reason is "label vanished after click" or "blocked by UI" or "combat abort loop")
+                {
+                    return FailCount switch
+                    {
+                        1 => TimeSpan.FromSeconds(2),
+                        2 => TimeSpan.FromSeconds(8),
+                        _ => TimeSpan.FromSeconds(20),
+                    };
                 }
 
                 return FailCount switch

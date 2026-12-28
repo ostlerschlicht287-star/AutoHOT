@@ -15,6 +15,7 @@ namespace AutoExile.Modes.Shared
         private HideoutPhase _phase = HideoutPhase.Idle;
         private DateTime _phaseStartTime = DateTime.Now;
         private DateTime _lastActionTime = DateTime.MinValue;
+        private DateTime _lastSafetyCursorActionAt = DateTime.MinValue;
         private bool _mapDeviceFailed;
 
         // Configuration set via Start()
@@ -57,13 +58,16 @@ namespace AutoExile.Modes.Shared
         private const float ActionCooldownMs = 200f;
         private const float RestockRetryCooldownSeconds = 45f;
         private const float FaustusLiquidateCooldownSeconds = 180f;
+        private const float FaustusFailBackoffSeconds = 600f;
         private DateTime _noPortalSince = DateTime.MinValue;
         private DateTime _portalInteractStartedAt = DateTime.MinValue;
         private DateTime _lastRestockFailedAt = DateTime.MinValue;
+        private DateTime _lastFaustusFailedAt = DateTime.MinValue;
         private DateTime _lastFaustusLiquidateAt = DateTime.MinValue;
         private int _mapsSinceFaustusLiquidate;
         private int _missingMapRetries;
         private int _stashFailRetries;
+        private int _consecutiveNavTimeouts;
         private int _stashFullFailStreak;
         private DateTime _stashFullPauseUntil = DateTime.MinValue;
         private int _preMapInvRetries;
@@ -71,10 +75,20 @@ namespace AutoExile.Modes.Shared
         private DateTime _lastForeignHideoutCmdAt = DateTime.MinValue;
         private bool _visitedForeignHideoutViaTrade;
 
+        // Multi-round MapTrade restock campaign (for accounts without paid Currency tab:
+        // withdraw ~200 Chaos Orbs from Stash into inventory -> buy maps -> stash maps & refill 200c -> repeat until batch done)
+        private const int TradeCarryChaosTarget = 200;
+        private const int MaxRestockChaosRounds = 8;
+        private int _restockRemainingMaps;
+        private int _restockBuyMinTier = 16;
+        private int _restockChaosRounds;
+        private int _restockTotalBought;
+        private bool _tradeChaosStashRunning;
+
         public string Status { get; private set; } = "";
         public bool IsActive => _phase != HideoutPhase.Idle;
         public bool IsPortalReentry => _phase == HideoutPhase.EnterPortal;
-        public bool IsRestockingMaps => _phase == HideoutPhase.RestockMaps;
+        public bool IsRestockingMaps => _phase == HideoutPhase.RestockMaps || _phase == HideoutPhase.PrepareTradeChaos;
         public bool IsLiquidatingAtFaustus => _phase == HideoutPhase.FaustusLiquidate;
         public AtlasCraftOutcome LastAtlasCraftOutcome { get; private set; } = AtlasCraftOutcome.None;
         public string LastAtlasCraftReason { get; private set; } = "";
@@ -133,6 +147,7 @@ namespace AutoExile.Modes.Shared
             _phaseStartTime = DateTime.Now;
             _mapDeviceFailed = false;
             _stashFailRetries = 0;
+            _consecutiveNavTimeouts = 0;
             Status = "Hideout — settling";
         }
 
@@ -154,6 +169,28 @@ namespace AutoExile.Modes.Shared
         /// </summary>
         public HideoutSignal Tick(BotContext ctx)
         {
+            // Global hideout safety: ALWAYS dismiss "You cannot drop that item here. Destroy it instead?" via KEEP
+            // (never DESTROY) and return any physical item stuck on the cursor back to inventory before acting.
+            if (ctx.Game?.IngameState?.IngameUi != null &&
+                (DateTime.Now - _lastSafetyCursorActionAt).TotalMilliseconds >= 450)
+            {
+                if (StashSystem.TryDismissCannotDropPopup(ctx.Game, ctx.Log))
+                {
+                    _lastSafetyCursorActionAt = DateTime.Now;
+                    Status = "Dismissed 'cannot drop' popup (KEEP)";
+                    return HideoutSignal.InProgress;
+                }
+                // During Stash phase, StashSystem intentionally holds UseItem currency for crafting/incubators;
+                // outside Stash (or before closing stash), any held cursor item or stray cursor mode must be cleared.
+                if (_phase != HideoutPhase.Stash &&
+                    StashSystem.TryReleaseHeldCursorItem(ctx.Game, ctx.Log, allowUseItemCancel: true))
+                {
+                    _lastSafetyCursorActionAt = DateTime.Now;
+                    Status = "Returning held item from cursor to inventory";
+                    return HideoutSignal.InProgress;
+                }
+            }
+
             switch (_phase)
             {
                 case HideoutPhase.Settle:
@@ -162,6 +199,8 @@ namespace AutoExile.Modes.Shared
                     return TickStash(ctx);
                 case HideoutPhase.FaustusLiquidate:
                     return TickFaustusLiquidate(ctx);
+                case HideoutPhase.PrepareTradeChaos:
+                    return TickPrepareTradeChaos(ctx);
                 case HideoutPhase.RestockMaps:
                     return TickRestockMaps(ctx);
                 case HideoutPhase.OpenMap:
@@ -201,6 +240,7 @@ namespace AutoExile.Modes.Shared
             _mapDeviceFailed = false;
             _missingMapRetries = 0;
             _stashFailRetries = 0;
+            _consecutiveNavTimeouts = 0;
             _preMapInvRetries = 0;
             _noPortalSince = DateTime.MinValue;
             _portalInteractStartedAt = DateTime.MinValue;
@@ -208,6 +248,34 @@ namespace AutoExile.Modes.Shared
         }
 
         // ── Phases ──
+
+        private static bool IsInventoryMapQualifying(
+            ExileCore.PoEMemory.MemoryObjects.Entity entity,
+            int tier,
+            int minTier,
+            string dangerousModsCsv,
+            bool allowUnidCorrupted,
+            bool requireDeliriumMirror,
+            bool requireMirrorPreRolled = true)
+        {
+            if (tier < minTier || tier > 16) return false;
+            if (requireDeliriumMirror)
+            {
+                if (StashSystem.IsCorruptedItem(entity)) return false;
+                if (MapModChecker.IsMirroredMap(entity) || MapModChecker.HasMapInfluence(entity) || MapModChecker.IsDeliriousMap(entity)) return false;
+                if (requireMirrorPreRolled)
+                {
+                    if (!entity.TryGetComponent<ExileCore.PoEMemory.Components.Mods>(out var m) ||
+                        !m.Identified || m.ItemRarity != ExileCore.Shared.Enums.ItemRarity.Rare)
+                        return false;
+                    if (!MapModChecker.HasDeliriumMirrorMod(entity)) return false;
+                    return new MapModChecker(dangerousModsCsv).IsSafe(entity);
+                }
+                return true;
+            }
+            return !StashSystem.IsCorruptedItem(entity) ||
+                   StashSystem.IsReadyCorruptedMap(entity, tier, dangerousModsCsv, allowUnidCorrupted);
+        }
 
         private HideoutSignal TickSettle(BotContext ctx)
         {
@@ -252,9 +320,18 @@ namespace AutoExile.Modes.Shared
             bool hasAtlasMapInInv = _atlasCraft != null &&
                 StashSystem.FindBestAtlasInventoryMap(ctx.Game, _atlasCraft, requireNotBricked: true) != null;
 
+            double liveExaltChaos = ctx.NinjaPrice.GetPrice("Exalted Orb", NinjaPriceCategory.Currency).MinChaosValue;
+            int maxExaltPrice = ctx.Settings.MapRolling.MaxExaltPriceChaos.Value;
+            bool effectiveUseExalt = _atlasCraft == null && ctx.Settings.MapRolling.UseExaltedOrbs.Value
+                && StashSystem.IsExaltAllowedByPrice(maxExaltPrice, liveExaltChaos);
+            bool preserveExistingModsCheck = _atlasCraft == null && ctx.Settings.MapRolling.PreserveExistingMapMods.Value;
+
+            bool reqMirrorForCraft = _atlasCraft == null && ctx.Settings.MapRolling.RequireDeliriumMirror.Value;
             bool needCraft = _craftMaps && (_atlasCraft != null
                 ? StashSystem.NeedsAtlasMapCrafting(ctx.Game, _atlasCraft)
-                : StashSystem.NeedsMapCrafting(ctx.Game, _dangerousMapMods ?? "", _minMapQuantity, _useChisels, _useVaalOrbs, _allowUnidentifiedCorrupted));
+                : StashSystem.NeedsMapCrafting(ctx.Game, _dangerousMapMods ?? "", _minMapQuantity, _useChisels, _useVaalOrbs, _allowUnidentifiedCorrupted,
+                    useExaltedOrbs: effectiveUseExalt, preserveExistingMods: preserveExistingModsCheck,
+                    requireDeliriumMirror: reqMirrorForCraft));
 
             bool needStore = false;
             int lootItems = StashSystem.CountNonMatchingItems(ctx.Game, _withdrawFragmentPath);
@@ -292,10 +369,9 @@ namespace AutoExile.Modes.Shared
 
                     var have = isMapEntry && effectiveMinMapTier > 0
                         ? StashSystem.GetUsableInventoryMaps(ctx.Game).Count(m =>
-                            m.Tier >= effectiveMinMapTier &&
-                            m.Tier <= 16 &&
-                            (!StashSystem.IsCorruptedItem(m.Entity) ||
-                             StashSystem.IsReadyCorruptedMap(m.Entity, m.Tier, _dangerousMapMods ?? "", _allowUnidentifiedCorrupted)))
+                            IsInventoryMapQualifying(m.Entity, m.Tier, effectiveMinMapTier, _dangerousMapMods ?? "",
+                                _allowUnidentifiedCorrupted, _atlasCraft == null && ctx.Settings.MapRolling.RequireDeliriumMirror.Value,
+                                ctx.Settings.MapRolling.PreserveExistingMapMods.Value))
                         : StashSystem.CountInventoryItems(ctx.Game, path);
                     var need = target - have;
                     if (need > 0)
@@ -340,11 +416,17 @@ namespace AutoExile.Modes.Shared
                 _phaseStartTime = DateTime.Now;
                 // Always supply dumpTab + stashItemFilter when crafting with Vaal (or Atlas Progression)
                 // so a Vaal-bricked map is immediately stashed out of inventory in Store phase.
-                bool allowStore = needStore || _atlasCraft != null || (_craftMaps && _useVaalOrbs)
+                bool requireDeliriumMirror = _atlasCraft == null && ctx.Settings.MapRolling.RequireDeliriumMirror.Value;
+                bool preserveExistingMods = _atlasCraft == null && ctx.Settings.MapRolling.PreserveExistingMapMods.Value;
+                bool allowStore = needStore || _atlasCraft != null || (_craftMaps && (_useVaalOrbs || preserveExistingMods))
                     || (ctx.Settings.MapRolling.AutoBuyMapsWhenEmpty.Value && effectiveMinMapTier >= 14);
                 bool allowMapTierFallback = !(ctx.Settings.MapRolling.AutoBuyMapsWhenEmpty.Value && effectiveMinMapTier >= 14);
                 ctx.Stash.FallbackMinMapTier = ctx.MapDevice.MinRequiredSlotTier;
                 ctx.Stash.UseExaltedOrbs = _atlasCraft == null && ctx.Settings.MapRolling.UseExaltedOrbs.Value;
+                ctx.Stash.MaxExaltPriceChaos = maxExaltPrice;
+                ctx.Stash.CurrentExaltPriceChaos = liveExaltChaos;
+                ctx.Stash.RequireDeliriumMirror = requireDeliriumMirror;
+                ctx.Stash.PreserveExistingMapMods = preserveExistingMods;
                 ctx.Stash.Start(
                     storeTabName:         allowStore   ? _dumpTabName          : null,
                     withdrawTabName:      needWithdraw ? effectiveWithdrawTab  : null,
@@ -448,7 +530,7 @@ namespace AutoExile.Modes.Shared
                         _vaalBrickRetries++;
                         if (_vaalBrickRetries <= MaxVaalBrickRetriesPerVisit)
                         {
-                            ctx.Log($"[Hideout] Vaal bricked map stashed ({_vaalBrickRetries}/{MaxVaalBrickRetriesPerVisit}) — pulling next T{effectiveMinTier} map");
+                            ctx.Log($"[Hideout] Bricked map stashed ({_vaalBrickRetries}/{MaxVaalBrickRetriesPerVisit}) — pulling next T{effectiveMinTier} map");
                             _phase = HideoutPhase.Settle;
                             _phaseStartTime = DateTime.Now;
                             Status = $"Vaal brick stashed — pulling next map ({_vaalBrickRetries}/{MaxVaalBrickRetriesPerVisit})";
@@ -462,8 +544,11 @@ namespace AutoExile.Modes.Shared
                         && effectiveMinTier > 0
                         && ctx.Settings.MapRolling.AutoBuyMapsWhenEmpty.Value)
                     {
+                        bool reqMirror = ctx.Settings.MapRolling.RequireDeliriumMirror.Value;
                         int qualifiedInvMaps = StashSystem.GetUsableInventoryMaps(ctx.Game, _allowUnidentifiedCorrupted)
-                            .Count(m => m.Tier >= effectiveMinTier && !ctx.Stash.IsBrickedMap(m.Entity.Address));
+                            .Count(m => !ctx.Stash.IsBrickedMap(m.Entity.Address) &&
+                                        IsInventoryMapQualifying(m.Entity, m.Tier, effectiveMinTier, _dangerousMapMods ?? "", _allowUnidentifiedCorrupted, reqMirror,
+                                ctx.Settings.MapRolling.PreserveExistingMapMods.Value));
                         long gold = ctx.Game.IngameState?.ServerData?.Gold ?? 0;
                         int minGold = ctx.Settings.MapRolling.AutoBuyMinGoldReserve.Value;
                         if (qualifiedInvMaps == 0 && (ctx.Stash.UsedMapTierFallback || ctx.Stash.LastMapCraftBricked) && gold >= minGold)
@@ -472,14 +557,8 @@ namespace AutoExile.Modes.Shared
                             if (sinceRestockFail >= RestockRetryCooldownSeconds)
                             {
                                 int batch = ctx.Settings.MapRolling.AutoBuyBatchCount.Value;
-                                int maxChaos = ctx.Settings.MapRolling.AutoBuyMaxChaosPerMap.Value;
                                 int buyMinTier = Math.Max(16, effectiveMinTier);
-                                ctx.Log($"[Hideout] 0 usable T{effectiveMinTier}+ maps in stash — starting Market auto-buy T{buyMinTier} (batch={batch}, max={maxChaos}c, gold={gold})");
-                                ctx.MapTrade.Start(ctx.Game, buyMinTier, 16, batch, maxChaos, minGold, ctx.Log);
-                                _visitedForeignHideoutViaTrade = true;
-                                _phase = HideoutPhase.RestockMaps;
-                                _phaseStartTime = DateTime.Now;
-                                Status = ctx.MapTrade.Status;
+                                BeginMapRestockCampaign(ctx, buyMinTier, batch);
                                 break;
                             }
                             else
@@ -498,10 +577,10 @@ namespace AutoExile.Modes.Shared
 
                     int invReadyCheck = _atlasCraft == null && effectiveMinTier > 0
                         ? StashSystem.GetUsableInventoryMaps(ctx.Game, _allowUnidentifiedCorrupted).Count(m =>
-                            m.Tier >= effectiveMinTier && m.Tier <= 16 &&
                             !ctx.Stash.IsBrickedMap(m.Entity.Address) &&
-                            (!StashSystem.IsCorruptedItem(m.Entity) ||
-                             StashSystem.IsReadyCorruptedMap(m.Entity, m.Tier, _dangerousMapMods ?? "", _allowUnidentifiedCorrupted)))
+                            IsInventoryMapQualifying(m.Entity, m.Tier, effectiveMinTier, _dangerousMapMods ?? "",
+                                _allowUnidentifiedCorrupted, ctx.Settings.MapRolling.RequireDeliriumMirror.Value,
+                                ctx.Settings.MapRolling.PreserveExistingMapMods.Value))
                         : 1;
 
                     if (invReadyCheck == 0 && _stashFailRetries < 2)
@@ -514,10 +593,29 @@ namespace AutoExile.Modes.Shared
                         break;
                     }
                     if (result == StashResult.Failed)
+                    {
                         ctx.Log($"[Hideout] Stash failed: {ctx.Stash.Status}");
+                        if (ctx.Stash.Status.Contains("TIMEOUT after", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _consecutiveNavTimeouts++;
+                            if (_consecutiveNavTimeouts >= 2)
+                            {
+                                var pPos = ctx.Game.Player?.GridPosNum ?? Vector2.Zero;
+                                var nudge = pPos + new Vector2((_consecutiveNavTimeouts % 2 == 0) ? 14f : -14f, 10f);
+                                ctx.Navigation.MoveToward(ctx.Game, nudge);
+                                ctx.Log($"[Hideout] Stash timeout streak ({_consecutiveNavTimeouts}) — issuing unstuck move");
+                                if (_consecutiveNavTimeouts >= 3 && BotInput.SendChatCommand("/hideout"))
+                                {
+                                    ctx.Log("[Hideout] Stash timeout streak >= 3 — resetting instance via /hideout");
+                                    _consecutiveNavTimeouts = 0;
+                                }
+                            }
+                        }
+                    }
                     else if (invReadyCheck > 0)
                     {
                         _stashFailRetries = 0;
+                        _consecutiveNavTimeouts = 0;
                         _stashFullFailStreak = 0;
                     }
 
@@ -571,46 +669,57 @@ namespace AutoExile.Modes.Shared
                 _mapsSinceFaustusLiquidate++;
 
             bool overflowTrigger = ctx.Stash.AllDumpTabsFull;
-            string externalMissingOrb = ctx.Stash.ExternalMissingCraftingOrbName;
-            bool hasExternalCraftNeed = !string.IsNullOrWhiteSpace(externalMissingOrb);
+            var externalMissingOrbs = ctx.Stash.GetExternalMissingCraftingOrbsSnapshot();
+            string externalMissingOrb = externalMissingOrbs.FirstOrDefault() ?? "";
+            bool hasExternalCraftNeed = externalMissingOrbs.Count > 0;
             bool craftTrigger = (ctx.Stash.OutOfCraftingCurrency || hasExternalCraftNeed) && faustusCfg.AutoRestockCraftingCurrency.Value;
             bool periodicTrigger = faustusCfg.LiquidateEveryNMaps.Value > 0 &&
                                    _mapsSinceFaustusLiquidate >= faustusCfg.LiquidateEveryNMaps.Value;
+            string cfgThread = (ctx.Settings.MapDevice.ThreadName.Value ?? "").Trim();
+            int cfgThreadCnt = ctx.Settings.MapDevice.ThreadCount.Value;
+            int knownThreadStock = !string.IsNullOrEmpty(cfgThread) && cfgThreadCnt > 0
+                ? ctx.MapDevice.GetKnownThreadStock(cfgThread) : -1;
+            bool lowThreadTrigger = !string.IsNullOrEmpty(cfgThread) && cfgThreadCnt > 0 &&
+                                    knownThreadStock >= 0 && knownThreadStock < Math.Max(30, cfgThreadCnt * 10);
             string rawMissingOrb = !string.IsNullOrWhiteSpace(ctx.Stash.MissingCraftingOrbName)
                 ? ctx.Stash.MissingCraftingOrbName
                 : externalMissingOrb;
-            string missingOrb = string.IsNullOrWhiteSpace(rawMissingOrb)
-                ? "crafting currency"
-                : rawMissingOrb;
+            string missingOrb = externalMissingOrbs.Count > 1
+                ? string.Join(", ", externalMissingOrbs)
+                : (string.IsNullOrWhiteSpace(rawMissingOrb) ? "crafting currency" : rawMissingOrb);
             bool urgentCraftOrb = craftTrigger &&
-                (string.Equals(rawMissingOrb, "Scroll of Wisdom", StringComparison.OrdinalIgnoreCase) ||
+                (hasExternalCraftNeed ||
+                 string.Equals(rawMissingOrb, "Scroll of Wisdom", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(rawMissingOrb, "Portal Scroll", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(rawMissingOrb, "Orb of Alchemy", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(rawMissingOrb, "Orb of Scouring", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(rawMissingOrb, "Exalted Orb", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(rawMissingOrb, "Vaal Orb", StringComparison.OrdinalIgnoreCase) ||
                  string.IsNullOrWhiteSpace(rawMissingOrb));
-            float effectiveCooldown = needChaos || urgentCraftOrb
-                ? 30f
+            float effectiveCooldown = needChaos || urgentCraftOrb || lowThreadTrigger
+                ? 25f
                 : FaustusLiquidateCooldownSeconds;
+            float effectiveFailBackoff = needChaos || urgentCraftOrb || lowThreadTrigger ? 90f : FaustusFailBackoffSeconds;
             bool faustusCooldownOk = (DateTime.Now - _lastFaustusLiquidateAt).TotalSeconds >= effectiveCooldown;
+            bool faustusFailBackoffOk = (DateTime.Now - _lastFaustusFailedAt).TotalSeconds >= effectiveFailBackoff;
             long curGold = ctx.Game.IngameState?.ServerData?.Gold ?? 0;
 
             if (_atlasCraft == null &&
                 faustusCfg.EnableAutoLiquidate.Value &&
                 faustusCooldownOk &&
+                faustusFailBackoffOk &&
                 curGold >= faustusCfg.MinGoldReserve.Value &&
-                (needChaos || overflowTrigger || craftTrigger || periodicTrigger))
+                (needChaos || overflowTrigger || craftTrigger || lowThreadTrigger || periodicTrigger))
             {
                 string reason = needChaos ? "out of Chaos Orbs for maps"
                               : overflowTrigger ? "stash full"
+                              : lowThreadTrigger ? $"low {cfgThread} ({knownThreadStock} left)"
                               : craftTrigger ? $"out of {missingOrb}"
                               : $"periodic ({_mapsSinceFaustusLiquidate} maps)";
                 ctx.Log($"[Hideout] Starting Faustus auto-liquidation (reason={reason}, gold={curGold})");
                 _lastFaustusLiquidateAt = DateTime.Now;
                 _mapsSinceFaustusLiquidate = 0;
-                ctx.Stash.ClearExternalCraftingOrbNeeded();
-                ctx.Faustus.StartLiquidation(restockCraft: craftTrigger, missingCraftOrb: rawMissingOrb, needChaos: needChaos);
+                ctx.Faustus.StartLiquidation(restockCraft: craftTrigger || lowThreadTrigger, missingCraftOrb: lowThreadTrigger ? cfgThread : rawMissingOrb, needChaos: needChaos);
                 _phase = HideoutPhase.FaustusLiquidate;
                 _phaseStartTime = DateTime.Now;
                 Status = ctx.Faustus.Status;
@@ -627,9 +736,17 @@ namespace AutoExile.Modes.Shared
             switch (res)
             {
                 case FaustusResult.Succeeded:
-                    if (ctx.Faustus.TradesExecutedLastRun > 0 || ctx.Faustus.OrdersClaimedLastRun > 0)
+                    ctx.Stash.ClearExternalCraftingOrbNeeded();
+                    if (_restockRemainingMaps > 0 && _restockChaosRounds < MaxRestockChaosRounds)
                     {
-                        ctx.Log($"[Hideout] Faustus complete (trades={ctx.Faustus.TradesExecutedLastRun}, claimed={ctx.Faustus.OrdersClaimedLastRun}) — stashing received currency");
+                        ctx.Log($"[Hideout] Faustus complete (trades={ctx.Faustus.TradesExecutedLastRun}, claimed={ctx.Faustus.OrdersClaimedLastRun}) — resuming MapTrade restock ({_restockRemainingMaps} maps left)");
+                        _tradeChaosStashRunning = false;
+                        _phase = HideoutPhase.PrepareTradeChaos;
+                        _phaseStartTime = DateTime.Now;
+                    }
+                    else if (ctx.Faustus.TradesExecutedLastRun > 0 || ctx.Faustus.OrdersClaimedLastRun > 0)
+                    {
+                        ctx.Log($"[Hideout] Faustus complete (trades={ctx.Faustus.TradesExecutedLastRun}, claimed={ctx.Faustus.OrdersClaimedLastRun}) — stashing received currency & topping up Harvest orbs");
                         _phase = HideoutPhase.Settle;
                         _phaseStartTime = DateTime.Now;
                     }
@@ -641,13 +758,145 @@ namespace AutoExile.Modes.Shared
                     }
                     break;
                 case FaustusResult.Failed:
-                    ctx.Log($"[Hideout] Faustus liquidation skipped/failed ({ctx.Faustus.Status}) — continuing to OpenMap");
+                    _lastFaustusFailedAt = DateTime.Now;
+                    _restockRemainingMaps = 0;
+                    _tradeChaosStashRunning = false;
+                    bool wasUrgent = ctx.Stash.OutOfCraftingCurrency || ctx.Stash.GetExternalMissingCraftingOrbsSnapshot().Count > 0;
+                    float loggedBackoff = wasUrgent ? 90f : FaustusFailBackoffSeconds;
+                    ctx.Log($"[Hideout] Faustus liquidation skipped/failed ({ctx.Faustus.Status}) — backing off {loggedBackoff:F0}s, continuing to OpenMap");
                     _phase = HideoutPhase.OpenMap;
                     _phaseStartTime = DateTime.Now;
                     StartMapDevice(ctx);
                     break;
             }
             return HideoutSignal.InProgress;
+        }
+
+        private void BeginMapRestockCampaign(BotContext ctx, int buyMinTier, int batchCount)
+        {
+            _restockBuyMinTier = Math.Clamp(buyMinTier, 1, 16);
+            _restockRemainingMaps = Math.Clamp(batchCount, 1, 30);
+            _restockChaosRounds = 0;
+            _restockTotalBought = 0;
+            _tradeChaosStashRunning = false;
+            _phase = HideoutPhase.PrepareTradeChaos;
+            _phaseStartTime = DateTime.Now;
+            Status = $"Preparing Chaos Orbs for Market restock ({_restockRemainingMaps} maps)";
+        }
+
+        private HideoutSignal TickPrepareTradeChaos(BotContext ctx)
+        {
+            int maxChaos = ctx.Settings.MapRolling.AutoBuyMaxChaosPerMap.Value;
+            int minGold = ctx.Settings.MapRolling.AutoBuyMinGoldReserve.Value;
+            long curGold = ctx.Game.IngameState?.ServerData?.Gold ?? 0;
+
+            if (_restockRemainingMaps <= 0 || _restockChaosRounds >= MaxRestockChaosRounds || curGold < minGold + 1500L)
+            {
+                ctx.Log($"[Hideout] Map restock campaign finished (bought={_restockTotalBought}, remaining={_restockRemainingMaps}, rounds={_restockChaosRounds}, gold={curGold}) — returning to settle");
+                _restockRemainingMaps = 0;
+                _tradeChaosStashRunning = false;
+                _phase = HideoutPhase.Settle;
+                _phaseStartTime = DateTime.Now;
+                return HideoutSignal.InProgress;
+            }
+
+            // Target ~200 Chaos Orbs in inventory (10 stacks) so purchases in another player's hideout
+            // work even without paid Currency Stash Tabs (regular tabs are not counted cross-instance!).
+            int targetCarryChaos = Math.Min(TradeCarryChaosTarget, Math.Max(_restockRemainingMaps * maxChaos, maxChaos));
+
+            if (!_tradeChaosStashRunning)
+            {
+                int invChaos = StashSystem.CountInventoryItems(ctx.Game, "CurrencyRerollRare");
+                int invMaps = StashSystem.GetUsableInventoryMaps(ctx.Game, _allowUnidentifiedCorrupted).Count;
+                int freeCells = StashSystem.CountFreeInventoryCells(ctx.Game);
+                bool needStoreMaps = invMaps > 0;
+                // After Faustus sells Divines -> Chaos (e.g. 1120c = 56 stacks), dump excess Chaos back to stash
+                // keeping ONLY columns 0..1 (<= 10 stacks = 200c) so 45+ inventory slots stay free for maps!
+                bool tooMuchChaos = invChaos > TradeCarryChaosTarget + 40 || freeCells < 24;
+                bool needTopUpChaos = !tooMuchChaos && invChaos < Math.Min(targetCarryChaos - 20, targetCarryChaos);
+
+                if (tooMuchChaos || needStoreMaps || needTopUpChaos)
+                {
+                    var effectiveWithdrawTab = !string.IsNullOrWhiteSpace(_resourceTabName)
+                        ? _resourceTabName
+                        : (!string.IsNullOrWhiteSpace(_dumpTabName) ? _dumpTabName : "1");
+                    var withdrawChaosList = needTopUpChaos
+                        ? new List<(string, int)> { ("CurrencyRerollRare", targetCarryChaos) }
+                        : null;
+
+                    ctx.Log($"[Hideout] Trade prep (round {_restockChaosRounds + 1}/{MaxRestockChaosRounds}): invChaos={invChaos}c -> target {targetCarryChaos}c, invMaps={invMaps}, free={freeCells} -> {(tooMuchChaos ? "trimming excess Chaos to ~200c" : "stashing & withdrawing Chaos")}");
+                    ctx.Stash.Start(
+                        storeTabName: _dumpTabName,
+                        withdrawTabName: needTopUpChaos ? effectiveWithdrawTab : null,
+                        withdrawList: withdrawChaosList,
+                        itemFilter: si =>
+                        {
+                            var p = si.Item?.Path;
+                            if (string.IsNullOrEmpty(p)) return true;
+                            if (p.Contains("CurrencyPortal", StringComparison.OrdinalIgnoreCase)) return false;
+                            if (p.Contains("CurrencyRerollRare", StringComparison.OrdinalIgnoreCase))
+                            {
+                                // When trimming excess Faustus Chaos (e.g. 1120c), keep ONLY columns 0..1 (10 stacks = 200c)!
+                                if (tooMuchChaos)
+                                    return si.PosX >= 2;
+                                return false;
+                            }
+                            return true;
+                        },
+                        craftMaps: false,
+                        log: ctx.Log,
+                        backupStoreTabsCsv: _backupDumpTabs);
+                    _tradeChaosStashRunning = true;
+                    Status = tooMuchChaos
+                        ? $"Trade prep: stashing excess Chaos ({invChaos}c -> 200c)"
+                        : $"Trade prep: withdrawing {targetCarryChaos}c ({invChaos}c in inv)";
+                    return HideoutSignal.InProgress;
+                }
+
+                // Already have ~200c & plenty of free space — launch Market immediately!
+                LaunchNextRestockRound(ctx, invChaos, maxChaos, minGold, curGold);
+                return HideoutSignal.InProgress;
+            }
+
+            var stashRes = ctx.Stash.Tick(ctx.Game, ctx.Navigation);
+            Status = $"Trade prep: {ctx.Stash.Status}";
+            if (stashRes == StashResult.InProgress)
+                return HideoutSignal.InProgress;
+
+            _tradeChaosStashRunning = false;
+            int readyChaos = StashSystem.CountInventoryItems(ctx.Game, "CurrencyRerollRare");
+            if (readyChaos < maxChaos)
+            {
+                ctx.Log($"[Hideout] Only {readyChaos}c available across inventory + all stash tabs (< {maxChaos}c/map) — trying Faustus Divine->Chaos!");
+                if (TryStartFaustusLiquidation(ctx, countMap: false, needChaos: true))
+                    return HideoutSignal.InProgress;
+
+                ctx.Log($"[Hideout] Cannot obtain Chaos via Faustus (bought {_restockTotalBought} maps so far) — ending restock campaign");
+                _restockRemainingMaps = 0;
+                _lastRestockFailedAt = DateTime.Now;
+                _phase = _restockTotalBought > 0 ? HideoutPhase.Settle : HideoutPhase.OpenMap;
+                _phaseStartTime = DateTime.Now;
+                if (_phase == HideoutPhase.OpenMap)
+                    StartMapDevice(ctx);
+                return HideoutSignal.InProgress;
+            }
+
+            LaunchNextRestockRound(ctx, readyChaos, maxChaos, minGold, curGold);
+            return HideoutSignal.InProgress;
+        }
+
+        private void LaunchNextRestockRound(BotContext ctx, int invChaos, int maxChaos, int minGold, long curGold)
+        {
+            _restockChaosRounds++;
+            bool reqDeli = ctx.Settings.MapRolling.RequireDeliriumMirror.Value;
+            int minPack = reqDeli ? ctx.Settings.MapRolling.MinPackSize.Value : 0;
+            ctx.Log($"[Hideout] Starting Market auto-buy round #{_restockChaosRounds}: T{_restockBuyMinTier} (remaining={_restockRemainingMaps}, invChaos={invChaos}c, max={maxChaos}c, deliMirror={reqDeli}, minPack={minPack}%, gold={curGold})");
+            ctx.MapTrade.Start(ctx.Game, _restockBuyMinTier, 16, _restockRemainingMaps, maxChaos, minGold, ctx.Log,
+                requireDeliriumMirror: reqDeli, dangerousMapModsCsv: _dangerousMapMods ?? "", minPackSize: minPack);
+            _visitedForeignHideoutViaTrade = true;
+            _phase = HideoutPhase.RestockMaps;
+            _phaseStartTime = DateTime.Now;
+            Status = ctx.MapTrade.Status;
         }
 
         private HideoutSignal TickRestockMaps(BotContext ctx)
@@ -658,13 +907,34 @@ namespace AutoExile.Modes.Shared
             switch (res)
             {
                 case MapTradeResult.Succeeded:
-                    ctx.Log($"[Hideout] Map restock complete ({ctx.MapTrade.MapsBoughtThisSession} maps bought) — returning to settle & craft");
+                    int boughtNow = ctx.MapTrade.MapsBoughtThisSession;
+                    _restockTotalBought += boughtNow;
+                    _restockRemainingMaps = Math.Max(0, _restockRemainingMaps - boughtNow);
+                    if (_restockRemainingMaps > 0 && _restockChaosRounds < MaxRestockChaosRounds && (ctx.MapTrade.NeedsChaosRefill || boughtNow > 0))
+                    {
+                        ctx.Log($"[Hideout] Map restock round #{_restockChaosRounds} bought {boughtNow} maps ({_restockTotalBought} total, {_restockRemainingMaps} left, refill={ctx.MapTrade.NeedsChaosRefill}) — stashing maps & refilling Chaos");
+                        _tradeChaosStashRunning = false;
+                        _phase = HideoutPhase.PrepareTradeChaos;
+                        _phaseStartTime = DateTime.Now;
+                        break;
+                    }
+                    ctx.Log($"[Hideout] Map restock complete ({_restockTotalBought} maps bought total) — returning to settle & craft");
+                    _restockRemainingMaps = 0;
                     _phase = HideoutPhase.Settle;
                     _phaseStartTime = DateTime.Now;
                     break;
                 case MapTradeResult.Failed:
                     _lastRestockFailedAt = DateTime.Now;
-                    ctx.Log($"[Hideout] Map restock failed ({ctx.MapTrade.Status}) — checking Faustus / falling back to OpenMap (retry in {RestockRetryCooldownSeconds:F0}s)");
+                    ctx.Log($"[Hideout] Map restock failed ({ctx.MapTrade.Status}, ranOutOfChaos={ctx.MapTrade.RanOutOfChaos}, boughtSoFar={_restockTotalBought}) — checking Faustus / falling back");
+                    if (ctx.MapTrade.RanOutOfChaos && TryStartFaustusLiquidation(ctx, countMap: false, needChaos: true))
+                        break;
+                    _restockRemainingMaps = 0;
+                    if (_restockTotalBought > 0)
+                    {
+                        _phase = HideoutPhase.Settle;
+                        _phaseStartTime = DateTime.Now;
+                        break;
+                    }
                     if (TryStartFaustusLiquidation(ctx, countMap: false, needChaos: ctx.MapTrade.RanOutOfChaos))
                         break;
                     _phase = HideoutPhase.OpenMap;
@@ -691,7 +961,22 @@ namespace AutoExile.Modes.Shared
                 bool hasReadyMap = !needMapCheck || StashSystem.GetUsableInventoryMaps(ctx.Game)
                     .Any(m => m.Tier >= effMinTier && m.Tier <= 16 && !ctx.Stash.IsBrickedMap(m.Entity.Address));
                 int portalScrolls = StashSystem.CountInventoryItems(ctx.Game, "CurrencyPortal");
-                if (!hasReadyMap || (portalScrolls == 0 && ctx.Settings.Faustus.AutoRestockCraftingCurrency.Value))
+                string? missingPreMapOrb = null;
+                if (portalScrolls == 0)
+                    missingPreMapOrb = "Portal Scroll";
+                else if (ctx.Settings.Mechanics.Harvest.CraftSacredFlora.Value &&
+                         ctx.Settings.Mechanics.Harvest.AutoWithdrawCurrency.Value &&
+                         !string.Equals(ctx.Settings.Mechanics.Harvest.Mode.Value, "Skip", StringComparison.OrdinalIgnoreCase))
+                {
+                    var hCfg = ctx.Settings.Mechanics.Harvest;
+                    if (hCfg.AlchemyStock.Value > 0 && StashSystem.CountInventoryItems(ctx.Game, "CurrencyUpgradeToRare") < Math.Min(6, hCfg.AlchemyStock.Value))
+                        missingPreMapOrb = "Orb of Alchemy";
+                    else if (hCfg.ScouringStock.Value > 0 && StashSystem.CountInventoryItems(ctx.Game, "CurrencyConvertToNormal") < Math.Min(6, hCfg.ScouringStock.Value))
+                        missingPreMapOrb = "Orb of Scouring";
+                    else if (hCfg.WisdomStock.Value > 0 && StashSystem.CountInventoryItems(ctx.Game, "CurrencyIdentification") < Math.Min(10, hCfg.WisdomStock.Value))
+                        missingPreMapOrb = "Scroll of Wisdom";
+                }
+                if (!hasReadyMap || (missingPreMapOrb != null && ctx.Settings.Faustus.AutoRestockCraftingCurrency.Value))
                 {
                     _preMapInvRetries++;
                     if (!hasReadyMap)
@@ -702,7 +987,7 @@ namespace AutoExile.Modes.Shared
                         Status = $"Pre-map check: fetching T{effMinTier}+ map ({_preMapInvRetries}/2)";
                         return;
                     }
-                    ctx.Stash.MarkExternalCraftingOrbNeeded("Portal Scroll");
+                    ctx.Stash.MarkExternalCraftingOrbNeeded(missingPreMapOrb!);
                     if (TryStartFaustusLiquidation(ctx, countMap: false))
                         return;
                 }
@@ -806,6 +1091,7 @@ namespace AutoExile.Modes.Shared
                 case MapDeviceResult.Succeeded:
                     _mapDeviceFailed = false;
                     _missingMapRetries = 0;
+                    _consecutiveNavTimeouts = 0;
                     Status = "Map opened — entering";
                     // Area change will fire when player enters the portal
                     break;
@@ -814,6 +1100,24 @@ namespace AutoExile.Modes.Shared
                         ? ctx.MapDevice.LastFailureReason
                         : ctx.MapDevice.Status;
                     ctx.Log($"[Hideout] MapDevice failed: {LastMapDeviceFailure}");
+                    if (LastMapDeviceFailure.Contains("TIMEOUT after", StringComparison.OrdinalIgnoreCase)
+                        && (LastMapDeviceFailure.Contains("NavigateToDevice", StringComparison.OrdinalIgnoreCase)
+                            || LastMapDeviceFailure.Contains("OpenDevice", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        _consecutiveNavTimeouts++;
+                        if (_consecutiveNavTimeouts >= 2)
+                        {
+                            var pPos = ctx.Game.Player?.GridPosNum ?? Vector2.Zero;
+                            var nudge = pPos + new Vector2((_consecutiveNavTimeouts % 2 == 0) ? -14f : 14f, -10f);
+                            ctx.Navigation.MoveToward(ctx.Game, nudge);
+                            ctx.Log($"[Hideout] MapDevice timeout streak ({_consecutiveNavTimeouts}) — issuing unstuck move");
+                            if (_consecutiveNavTimeouts >= 3 && BotInput.SendChatCommand("/hideout"))
+                            {
+                                ctx.Log("[Hideout] MapDevice timeout streak >= 3 — resetting instance via /hideout");
+                                _consecutiveNavTimeouts = 0;
+                            }
+                        }
+                    }
                     if (_atlasCraft != null)
                     {
                         _phase = HideoutPhase.Idle;
@@ -862,13 +1166,8 @@ namespace AutoExile.Modes.Shared
                             {
                                 _missingMapRetries = 0;
                                 int batch = ctx.Settings.MapRolling.AutoBuyBatchCount.Value;
-                                int maxChaos = ctx.Settings.MapRolling.AutoBuyMaxChaosPerMap.Value;
                                 int buyMinTier = Math.Max(16, effMinTier);
-                                ctx.Log($"[Hideout] Stash & MapDevice confirmed 0 T{effMinTier}+ maps — starting Market auto-buy T{buyMinTier} (batch={batch}, max={maxChaos}c, gold={curGold})");
-                                ctx.MapTrade.Start(ctx.Game, buyMinTier, 16, batch, maxChaos, minGold, ctx.Log);
-                                _phase = HideoutPhase.RestockMaps;
-                                _phaseStartTime = DateTime.Now;
-                                Status = ctx.MapTrade.Status;
+                                BeginMapRestockCampaign(ctx, buyMinTier, batch);
                                 break;
                             }
                             if (_missingMapRetries >= 2 && !ctx.Stash.UsedMapTierFallback)
@@ -980,6 +1279,7 @@ namespace AutoExile.Modes.Shared
             Settle,
             Stash,
             FaustusLiquidate,
+            PrepareTradeChaos,
             RestockMaps,
             OpenMap,
             EnterPortal,

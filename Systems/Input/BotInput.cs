@@ -49,6 +49,61 @@ namespace AutoExile.Systems
         /// <summary>True when Path of Exile is ready to receive input (either foreground or BackgroundMode with valid HWND).</summary>
         public static volatile bool GameIsForeground = true;
 
+        /// <summary>When true, visibly glide the cursor along curved human-like paths for tabs, stash, loot, map crafting, mechanics, and steering.</summary>
+        public static volatile bool SmoothMouseMovement = true;
+
+        /// <summary>Cursor glide speed multiplier (1.0 = natural smooth 65-240ms).</summary>
+        public static volatile float MouseMoveSpeed = 1.0f;
+
+        /// <summary>When true, SetVirtualCursor sends WM_MOUSEMOVE via PostMessage without moving the physical OS mouse cursor.</summary>
+        public static volatile bool NoPhysicalMouseNavigation = true;
+
+        /// <summary>Fast ground loot click strategy: Auto (No Mouse Steal), PostMessage Only, Instant Restore, or Smooth Cursor.</summary>
+        public static volatile string LootClickMode = "Auto (No Mouse Steal)";
+        private static volatile bool _fastLootPostMsgFailed;
+        private static int _fastLootPostMsgConsecutiveMisses;
+        private static int _fastLootPostMsgClicks;
+        private static int _fastLootRestoreClicks;
+
+        public static int FastLootPostMsgClicks => Volatile.Read(ref _fastLootPostMsgClicks);
+        public static int FastLootRestoreClicks => Volatile.Read(ref _fastLootRestoreClicks);
+        public static bool FastLootPostMsgAutoFallback => _fastLootPostMsgFailed;
+        public static bool IsFastLootEnabled => !string.Equals(LootClickMode, "Smooth Cursor", StringComparison.OrdinalIgnoreCase);
+        public static bool IsFastLootUsingPostMessage =>
+            string.Equals(LootClickMode, "PostMessage Only", StringComparison.OrdinalIgnoreCase) ||
+            (string.Equals(LootClickMode, "Auto (No Mouse Steal)", StringComparison.OrdinalIgnoreCase) && !_fastLootPostMsgFailed);
+        public static string ActiveFastLootEngine =>
+            !IsFastLootEnabled ? "Smooth" : (IsFastLootUsingPostMessage ? "PostMessage" : "InstantRestore");
+
+        public static void ReportPostMessageLootOutcome(bool succeeded, Action<string>? log = null)
+        {
+            if (succeeded)
+            {
+                Interlocked.Exchange(ref _fastLootPostMsgConsecutiveMisses, 0);
+                return;
+            }
+            if (!string.Equals(LootClickMode, "Auto (No Mouse Steal)", StringComparison.OrdinalIgnoreCase))
+                return;
+            int misses = Interlocked.Increment(ref _fastLootPostMsgConsecutiveMisses);
+            if (misses >= 6 && !_fastLootPostMsgFailed)
+            {
+                _fastLootPostMsgFailed = true;
+                log?.Invoke("[BotInput] PostMessage-only ground click ignored by PoE client (6x) — auto-switched FastLoot to InstantRestore (no mouse steal)");
+            }
+        }
+
+        public static void ResetFastLootAutoProbe()
+        {
+            _fastLootPostMsgFailed = false;
+            Interlocked.Exchange(ref _fastLootPostMsgConsecutiveMisses, 0);
+        }
+
+        public static void ResetFastLootTelemetry()
+        {
+            Interlocked.Exchange(ref _fastLootPostMsgClicks, 0);
+            Interlocked.Exchange(ref _fastLootRestoreClicks, 0);
+        }
+
         // ── Win32 PostMessage Background Input Engine ──
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -517,7 +572,7 @@ namespace AutoExile.Systems
             _virtualCursorAbs = absPos;
             _virtualCursorInitialized = true;
 
-            if (!BackgroundMode)
+            if (!BackgroundMode && !NoPhysicalMouseNavigation)
             {
                 if (!GameIsForeground || !IsRealForeground)
                 {
@@ -608,6 +663,9 @@ namespace AutoExile.Systems
                 return;
             }
 
+            if (!BackgroundMode && (!GameIsForeground || !IsRealForeground))
+                return;
+
             var hwnd = ResolveHwnd();
             if (hwnd == IntPtr.Zero) return;
 
@@ -615,7 +673,8 @@ namespace AutoExile.Systems
             _virtualClientX = cx;
             _virtualClientY = cy;
 
-            EnsureBackgroundWindowActive(hwnd);
+            if (BackgroundMode)
+                EnsureBackgroundWindowActive(hwnd);
             PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: true), MakeLParam(cx, cy));
         }
 
@@ -950,6 +1009,32 @@ namespace AutoExile.Systems
             Interlocked.Increment(ref _cursorLockDepth);
             try
             {
+            // Foreground no-mouse-steal path: PoE 3.30 ignores bare PostMessage WM_LBUTTONDOWN on
+            // world entities (Portals, Stash, Shrines, Doors). Snap OS cursor for ~32ms, send real
+            // OS LeftDown/LeftUp, and immediately restore cursor without triggering YieldMouseToUser.
+            if (NoPhysicalMouseNavigation && !BackgroundMode && IsRealForeground)
+            {
+                try
+                {
+                    if (GetEntityScreenBounds(gc, entity, out var freshCenter, out var freshHW, out var freshHH))
+                    {
+                        screenCenter = freshCenter;
+                        halfW = freshHW;
+                        halfH = freshHH;
+                        windowRect = gc.Window.GetWindowRectangle();
+                    }
+                }
+                catch { }
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+                if (!InteractionSystem.IsBlacklistedTrialEntity(entity) && IsHoveringBlacklistedTrial(gc))
+                    return;
+                var clickPt = GetEntityAttemptPoint(screenCenter, halfW, halfH, 0);
+                var absTarget = new Vector2(windowRect.X + clickPt.X, windowRect.Y + clickPt.Y);
+                await ExecuteInstantRestoreOsClickAsync(absTarget, rightClick: false, holdMs, ct, "entity-instant",
+                    preClickGuard: () => !InteractionSystem.IsBlacklistedTrialEntity(entity) && IsHoveringBlacklistedTrial(gc));
+                return;
+            }
+
             for (int attempt = 0; attempt < MaxHoverAttempts; attempt++)
             {
                 if (!GameIsForeground || ct.IsCancellationRequested) return;
@@ -1003,7 +1088,6 @@ namespace AutoExile.Systems
                         SendLeftDown("entity-verified");
                         leftDown = true;
                         await Task.Delay(holdMs, ct);
-                        await SendDelay(ct);
                         SendLeftUp("entity-verified");
                         leftDown = false;
                         return;
@@ -1038,7 +1122,6 @@ namespace AutoExile.Systems
             SendLeftDown("entity-fallback");
             leftDown = true;
             await Task.Delay(holdMs, ct);
-            await SendDelay(ct);
             SendLeftUp("entity-fallback");
             leftDown = false;
             }
@@ -1158,6 +1241,23 @@ namespace AutoExile.Systems
             {
             LastClickWasVerified = false;
 
+            // Foreground no-mouse-steal path: PoE 3.30 ignores bare PostMessage clicks on world labels
+            // (Shrines, Strongboxes, Portals, AreaTransitions). Use InstantRestore OS click so the
+            // click registers on the very first attempt without stealing the user's physical mouse.
+            if (NoPhysicalMouseNavigation && !BackgroundMode && IsRealForeground)
+            {
+                var useRect = rectProvider?.Invoke() ?? rect;
+                var clickPos = FindUnblockedLabelPoint(gc, useRect, entity.Id);
+                var wr = gc.Window.GetWindowRectangle();
+                var absTarget = new Vector2(wr.X + clickPos.X, wr.Y + clickPos.Y);
+                bool ok = await ExecuteInstantRestoreOsClickAsync(absTarget, rightClick: false, holdMs, ct, "label-instant",
+                    preClickGuard: () => !InteractionSystem.IsBlacklistedTrialEntity(entity) && IsHoveringBlacklistedTrial(gc));
+                LastClickWasVerified = ok;
+                if (ok)
+                    NextActionAt = DateTime.Now.AddMilliseconds(ActionCooldownMs);
+                return;
+            }
+
             for (int attempt = 0; attempt < maxHoverAttempts; attempt++)
             {
                 if (!GameIsForeground || ct.IsCancellationRequested) return;
@@ -1221,7 +1321,6 @@ namespace AutoExile.Systems
                         SendLeftDown("label-verified");
                         leftDown = true;
                         await Task.Delay(holdMs, ct);
-                        await SendDelay(ct);
                         SendLeftUp("label-verified");
                         leftDown = false;
                         NextActionAt = DateTime.Now.AddMilliseconds(ActionCooldownMs);
@@ -1254,7 +1353,6 @@ namespace AutoExile.Systems
                 SendLeftDown("label-fallback");
                 leftDown = true;
                 await Task.Delay(holdMs, ct);
-                await SendDelay(ct);
                 SendLeftUp("label-fallback");
                 leftDown = false;
                 LastClickWasVerified = true;
@@ -1275,6 +1373,299 @@ namespace AutoExile.Systems
                 if (leftDown)
                     try { SendLeftUp("label-cancel"); } catch { }
                 var earlyRelease = DateTime.Now.AddMilliseconds(ActionCooldownMs);
+                if (NextActionAt > earlyRelease)
+                    NextActionAt = earlyRelease;
+                Interlocked.Decrement(ref _cursorLockDepth);
+            }
+        }
+
+        /// <summary>
+        /// Ultra-fast ground item pickup without stealing the user's mouse.
+        /// In PostMessage mode, dispatches WM_MOUSEMOVE + LBUTTONDOWN + LBUTTONUP directly to PoE's HWND
+        /// with zero OS cursor movement. In InstantRestore mode, saves cursor pos, snaps for ~32ms,
+        /// clicks, and immediately restores cursor pos without triggering YieldMouseToUser.
+        /// </summary>
+        public static bool ClickGroundLootFast(
+            GameController gc,
+            SharpDX.RectangleF rect,
+            Entity entity,
+            Func<SharpDX.RectangleF?> rectProvider,
+            Func<Vector2, bool>? isPointBlockedByUi = null)
+        {
+            if (!CanAct || !GameIsForeground) return false;
+            if (!IsRectOnScreen(rect)) return false;
+            if (!IsFastLootEnabled)
+                return ClickLabelVerified(gc, rect, entity, rectProvider, fallbackClickIfUnverified: true);
+
+            var windowRect = gc.Window.GetWindowRectangle();
+            var clickPt = FindUnblockedLabelPoint(gc, rect, entity.Id, isPointBlockedByUi);
+            if (isPointBlockedByUi != null && isPointBlockedByUi(clickPt))
+                return false;
+
+            var absPos = new Vector2(windowRect.X + clickPt.X, windowRect.Y + clickPt.Y);
+            if (!ClampToWindow(ref absPos)) return false;
+            if (BlockIfProtectedEquipment(absPos, "ClickGroundLootFast")) return false;
+
+            // Release move-only key WITHOUT snapping the physical cursor to window center
+            if (IsMovementActive && !IsMovementSuspended)
+            {
+                SendKeyUp(_movementKey, "loot-suspend");
+                IsMovementSuspended = true;
+            }
+
+            bool postMsgOnly = IsFastLootUsingPostMessage || BackgroundMode;
+            int fastCooldown = Math.Clamp(ActionCooldownMs, 6, 12);
+            NextActionAt = DateTime.Now.AddMilliseconds((postMsgOnly ? 6 : 12) + fastCooldown);
+            _ = DoClickGroundLootFast(gc, entity, rect, rectProvider, isPointBlockedByUi, postMsgOnly, fastCooldown);
+            LogAction(postMsgOnly ? "FastLootPostMsg" : "FastLootRestore", clickPt, null, true);
+            return true;
+        }
+
+        private static async Task DoClickGroundLootFast(
+            GameController gc,
+            Entity entity,
+            SharpDX.RectangleF initialRect,
+            Func<SharpDX.RectangleF?> rectProvider,
+            Func<Vector2, bool>? isPointBlockedByUi,
+            bool postMsgOnly,
+            int fastCooldown)
+        {
+            var ct = InputToken;
+            bool leftDown = false;
+            bool usedPostMsg = false;
+            bool movedPhysicalCursor = false;
+            bool hasSaved = false;
+            POINT savedPt = default;
+            Vector2 movedToAbs = default;
+            Interlocked.Increment(ref _cursorLockDepth);
+            try
+            {
+                var liveRect = rectProvider?.Invoke() ?? initialRect;
+                if (!IsRectOnScreen(liveRect)) return;
+                var wr = gc.Window.GetWindowRectangle();
+                var clickPt = FindUnblockedLabelPoint(gc, liveRect, entity.Id, isPointBlockedByUi);
+                if (isPointBlockedByUi != null && isPointBlockedByUi(clickPt)) return;
+
+                var absPos = new Vector2(wr.X + clickPt.X, wr.Y + clickPt.Y);
+                if (!ClampToWindow(ref absPos)) return;
+                if (BlockIfProtectedEquipment(absPos, "DoClickGroundLootFast")) return;
+
+                await SendDelayFastLoot(ct);
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                var hwnd = ResolveHwnd();
+                if (hwnd == IntPtr.Zero) return;
+
+                if (postMsgOnly)
+                {
+                    var (cx, cy) = AbsToClient(hwnd, absPos);
+                    _virtualClientX = cx;
+                    _virtualClientY = cy;
+                    var lp = MakeLParam(cx, cy);
+                    if (BackgroundMode) EnsureBackgroundWindowActive(hwnd);
+                    PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: false), lp);
+                    await Task.Delay(2, ct);
+                    if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                    var snapRect = rectProvider?.Invoke();
+                    if (snapRect.HasValue && IsRectOnScreen(snapRect.Value))
+                    {
+                        var snapPt = FindUnblockedLabelPoint(gc, snapRect.Value, entity.Id, isPointBlockedByUi);
+                        if (isPointBlockedByUi != null && isPointBlockedByUi(snapPt)) return;
+                        var snapWr = gc.Window.GetWindowRectangle();
+                        var snapAbs = new Vector2(snapWr.X + snapPt.X, snapWr.Y + snapPt.Y);
+                        if (ClampToWindow(ref snapAbs) && Vector2.Distance(snapAbs, absPos) > 3f)
+                        {
+                            if (BlockIfProtectedEquipment(snapAbs, "DoClickGroundLootFast-snap")) return;
+                            (cx, cy) = AbsToClient(hwnd, snapAbs);
+                            _virtualClientX = cx;
+                            _virtualClientY = cy;
+                            lp = MakeLParam(cx, cy);
+                            PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: false), lp);
+                        }
+                    }
+
+                    if (!InteractionSystem.IsBlacklistedTrialEntity(entity) && IsHoveringBlacklistedTrial(gc))
+                        return;
+
+                    usedPostMsg = true;
+                    MarkInputEvent("LeftDown", "loot-postmsg");
+                    _virtualLeftDown = true;
+                    PostMessage(hwnd, WM_LBUTTONDOWN, GetMouseWParam(includeButtons: true), lp);
+                    leftDown = true;
+                    await Task.Delay(4, ct);
+                    _virtualLeftDown = false;
+                    PostMessage(hwnd, WM_LBUTTONUP, GetMouseWParam(includeButtons: true), lp);
+                    leftDown = false;
+                    LogRawInput("LeftUp", "loot-postmsg");
+                    Interlocked.Increment(ref _fastLootPostMsgClicks);
+                    return;
+                }
+
+                // InstantRestore branch: save OS cursor, snap for ~32ms, click, and restore immediately
+                if (!IsRealForeground) return;
+                hasSaved = GetCursorPos(out savedPt);
+
+                bool blockedByYield = false;
+                bool newlyYielded = false;
+                lock (_userMouseLock)
+                {
+                    var now = DateTime.Now;
+                    FinalizeExpiredYieldLocked(now);
+                    if (YieldMouseToUser && !ReplayMode && hasSaved)
+                    {
+                        var livePos = new Vector2(savedPt.X, savedPt.Y);
+                        if (now < _userMouseYieldUntil)
+                        {
+                            if (Vector2.Distance(livePos, _lastUserSamplePos) > UserMouseExtendThresholdPx)
+                            {
+                                _lastUserSamplePos = livePos;
+                                _userMouseYieldUntil = now.AddSeconds(Math.Max(1.2f, UserMouseYieldSeconds));
+                            }
+                            blockedByYield = true;
+                        }
+                        else if (_hasBotSetCursorPos && (now - _lastBotSetCursorAt).TotalMilliseconds < 1500 &&
+                                 !IsNearRecentBotCursorLocked(livePos, now))
+                        {
+                            _userMouseYieldUntil = now.AddSeconds(Math.Max(0.5f, UserMouseYieldSeconds));
+                            _userMouseYieldActiveStart = now;
+                            _userMouseYieldCount++;
+                            _lastUserSamplePos = livePos;
+                            _hasBotSetCursorPos = false;
+                            _hasPrevBotSetCursorPos = false;
+                            newlyYielded = true;
+                            blockedByYield = true;
+                        }
+                    }
+
+                    if (!blockedByYield)
+                    {
+                        if (_hasBotSetCursorPos)
+                        {
+                            _prevBotSetCursorPos = _lastBotSetCursorPos;
+                            _hasPrevBotSetCursorPos = true;
+                            _prevBotSetCursorAt = now;
+                        }
+                        _lastBotSetCursorPos = absPos;
+                        _hasBotSetCursorPos = true;
+                        _lastBotSetCursorAt = now;
+                        Input.SetCursorPos(absPos);
+                        if (GetCursorPos(out var actualPt1))
+                        {
+                            _lastBotSetCursorPos = new Vector2(actualPt1.X, actualPt1.Y);
+                            _lastBotSetCursorAt = DateTime.Now;
+                        }
+                        movedPhysicalCursor = true;
+                        movedToAbs = absPos;
+                    }
+                }
+                if (newlyYielded)
+                {
+                    StopMovement();
+                    ReleaseAllKeys();
+                }
+                if (blockedByYield) return;
+
+                var (icx, icy) = AbsToClient(hwnd, absPos);
+                _virtualClientX = icx;
+                _virtualClientY = icy;
+                PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: true), MakeLParam(icx, icy));
+
+                await Task.Delay(5, ct);
+                if (!GameIsForeground || !IsRealForeground || ct.IsCancellationRequested) return;
+
+                var snapRect2 = rectProvider?.Invoke();
+                if (snapRect2.HasValue && IsRectOnScreen(snapRect2.Value))
+                {
+                    var snapPt2 = FindUnblockedLabelPoint(gc, snapRect2.Value, entity.Id, isPointBlockedByUi);
+                    if (isPointBlockedByUi != null && isPointBlockedByUi(snapPt2)) return;
+                    var snapWr2 = gc.Window.GetWindowRectangle();
+                    var snapAbs2 = new Vector2(snapWr2.X + snapPt2.X, snapWr2.Y + snapPt2.Y);
+                    if (ClampToWindow(ref snapAbs2) && Vector2.Distance(snapAbs2, absPos) > 2.5f)
+                    {
+                        if (BlockIfProtectedEquipment(snapAbs2, "DoClickGroundLootFast-isnap")) return;
+                        lock (_userMouseLock)
+                        {
+                            _lastBotSetCursorPos = snapAbs2;
+                            _hasBotSetCursorPos = true;
+                            _lastBotSetCursorAt = DateTime.Now;
+                            Input.SetCursorPos(snapAbs2);
+                            if (GetCursorPos(out var actualPt2))
+                            {
+                                _lastBotSetCursorPos = new Vector2(actualPt2.X, actualPt2.Y);
+                                _lastBotSetCursorAt = DateTime.Now;
+                            }
+                            movedToAbs = snapAbs2;
+                        }
+                        (icx, icy) = AbsToClient(hwnd, snapAbs2);
+                        _virtualClientX = icx;
+                        _virtualClientY = icy;
+                        PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: true), MakeLParam(icx, icy));
+                    }
+                }
+
+                if (!InteractionSystem.IsBlacklistedTrialEntity(entity) && IsHoveringBlacklistedTrial(gc))
+                    return;
+
+                await SendDelayFastLoot(ct);
+                if (!GameIsForeground || !IsRealForeground || IsUserMouseYielding || ct.IsCancellationRequested) return;
+
+                // Use real OS Input.LeftDown/Up (~16ms = 1 full 60fps PoE frame) before restoring cursor
+                // so ground loot clicks register on the very first click instead of being dropped by PoE!
+                MarkInputEvent("LeftDown", "loot-instant");
+                Input.LeftDown();
+                leftDown = true;
+                await Task.Delay(16, ct);
+                Input.LeftUp();
+                leftDown = false;
+                LogRawInput("LeftUp", "loot-instant");
+                Interlocked.Increment(ref _fastLootRestoreClicks);
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                if (leftDown)
+                {
+                    if (usedPostMsg)
+                    {
+                        _virtualLeftDown = false;
+                        var h = ResolveHwnd();
+                        if (h != IntPtr.Zero)
+                            PostMessage(h, WM_LBUTTONUP, GetMouseWParam(includeButtons: true),
+                                MakeLParam(_virtualClientX, _virtualClientY));
+                    }
+                    else
+                    {
+                        try { Input.LeftUp(); } catch { }
+                    }
+                }
+                if (movedPhysicalCursor && hasSaved && GameIsForeground && IsRealForeground)
+                {
+                    lock (_userMouseLock)
+                    {
+                        if (DateTime.Now >= _userMouseYieldUntil && GetCursorPos(out var curPt))
+                        {
+                            var curPos = new Vector2(curPt.X, curPt.Y);
+                            if (Vector2.Distance(curPos, movedToAbs) <= UserMouseMoveThresholdPx)
+                            {
+                                var restorePos = new Vector2(savedPt.X, savedPt.Y);
+                                _prevBotSetCursorPos = movedToAbs;
+                                _hasPrevBotSetCursorPos = true;
+                                _prevBotSetCursorAt = DateTime.Now;
+                                _lastBotSetCursorPos = restorePos;
+                                _hasBotSetCursorPos = true;
+                                _lastBotSetCursorAt = DateTime.Now;
+                                Input.SetCursorPos(restorePos);
+                                if (GetCursorPos(out var actualRestored))
+                                {
+                                    _lastBotSetCursorPos = new Vector2(actualRestored.X, actualRestored.Y);
+                                    _lastBotSetCursorAt = DateTime.Now;
+                                }
+                            }
+                        }
+                    }
+                }
+                var earlyRelease = DateTime.Now.AddMilliseconds(fastCooldown);
                 if (NextActionAt > earlyRelease)
                     NextActionAt = earlyRelease;
                 Interlocked.Decrement(ref _cursorLockDepth);
@@ -1337,7 +1728,11 @@ namespace AutoExile.Systems
         /// (adapted from ClickIt's LabelClickPointResolver). Prefers center; probes horizontal/vertical
         /// offsets when overlapped so Shrines, Strongboxes, and loot hit on attempt #1.
         /// </summary>
-        private static Vector2 FindUnblockedLabelPoint(GameController gc, SharpDX.RectangleF rect, uint targetEntityId)
+        public static Vector2 FindUnblockedLabelPoint(
+            GameController gc,
+            SharpDX.RectangleF rect,
+            uint targetEntityId,
+            Func<Vector2, bool>? isPointBlockedByUi = null)
         {
             float cx = rect.X + rect.Width * 0.5f;
             float cy = rect.Y + rect.Height * 0.5f;
@@ -1346,35 +1741,36 @@ namespace AutoExile.Systems
 
             try
             {
-                var labels = gc?.IngameState?.IngameUi?.ItemsOnGroundLabelsVisible;
-                if (labels == null || labels.Count <= 1)
-                    return new Vector2(cx, cy);
-
-                // Collect only labels that actually intersect targetRect
                 List<SharpDX.RectangleF>? blockers = null;
-                for (int i = 0; i < labels.Count; i++)
+                var labels = gc?.IngameState?.IngameUi?.ItemsOnGroundLabelsVisible;
+                if (labels != null && labels.Count > 1)
                 {
-                    var lbl = labels[i];
-                    if (lbl?.ItemOnGround == null || lbl.ItemOnGround.Id == targetEntityId) continue;
-                    if (lbl.Label?.IsVisible != true) continue;
-                    var r = lbl.Label.GetClientRectCache;
-                    if (r.Width <= 4f || r.Height <= 4f) continue;
-                    if (r.Right < rect.Left || r.Left > rect.Right || r.Bottom < rect.Top || r.Top > rect.Bottom)
-                        continue;
-                    blockers ??= new List<SharpDX.RectangleF>(4);
-                    blockers.Add(r);
+                    for (int i = 0; i < labels.Count; i++)
+                    {
+                        var lbl = labels[i];
+                        if (lbl?.ItemOnGround == null || lbl.ItemOnGround.Id == targetEntityId) continue;
+                        if (lbl.Label?.IsVisible != true) continue;
+                        var r = lbl.Label.GetClientRectCache;
+                        if (r.Width <= 4f || r.Height <= 4f) continue;
+                        if (r.Right < rect.Left || r.Left > rect.Right || r.Bottom < rect.Top || r.Top > rect.Bottom)
+                            continue;
+                        blockers ??= new List<SharpDX.RectangleF>(4);
+                        blockers.Add(r);
+                    }
                 }
-
-                if (blockers == null)
-                    return new Vector2(cx, cy);
 
                 bool IsBlocked(float px, float py)
                 {
-                    for (int b = 0; b < blockers.Count; b++)
+                    if (isPointBlockedByUi != null && isPointBlockedByUi(new Vector2(px, py)))
+                        return true;
+                    if (blockers != null)
                     {
-                        var br = blockers[b];
-                        if (px >= br.Left && px <= br.Right && py >= br.Top && py <= br.Bottom)
-                            return true;
+                        for (int b = 0; b < blockers.Count; b++)
+                        {
+                            var br = blockers[b];
+                            if (px >= br.Left && px <= br.Right && py >= br.Top && py <= br.Bottom)
+                                return true;
+                        }
                     }
                     return false;
                 }
@@ -1382,7 +1778,7 @@ namespace AutoExile.Systems
                 if (!IsBlocked(cx, cy))
                     return new Vector2(cx, cy);
 
-                // Probe 8 clean interior offsets (left/right thirds, upper/lower bands)
+                // Probe clean interior offsets (left/right edges & thirds, upper/lower bands)
                 float padX = Math.Min(8f, rect.Width * 0.2f);
                 float padY = Math.Min(4f, rect.Height * 0.25f);
                 float[] xs = { rect.X + padX, rect.Right - padX, rect.X + rect.Width * 0.25f, rect.X + rect.Width * 0.75f, cx };
@@ -1584,6 +1980,515 @@ namespace AutoExile.Systems
             }
         }
 
+        private static async Task SendDelayFastLoot(CancellationToken ct = default)
+        {
+            int fastGap = Math.Clamp(ActionCooldownMs, 6, 11);
+            for (int i = 0; i < 2; i++)
+            {
+                var elapsed = (DateTime.Now - _lastInputEvent).TotalMilliseconds;
+                if (elapsed >= fastGap)
+                    break;
+                int waitMs = (int)Math.Ceiling(fastGap - elapsed) + 1;
+                await Task.Delay(waitMs, ct);
+            }
+        }
+
+        // ══════════════════════════════════════════════════════════════
+        // Fast Zero-Mouse-Movement UI Input (Win32 PostMessage)
+        // Used by Faustus Currency Exchange, Harvest quick-use craft,
+        // and Map Device selection so the user's physical OS mouse is
+        // never stolen or dragged across the screen.
+        // ══════════════════════════════════════════════════════════════
+
+        /// <summary>
+        /// Instant left or right UI click via Win32 PostMessage without moving the physical OS mouse.
+        /// Supports an optional live positionCorrection callback (used by Harvest quick-use icons).
+        /// </summary>
+        public static bool ClickUiFast(
+            Vector2 absPos,
+            bool rightClick = false,
+            Func<Vector2?>? positionCorrection = null,
+            bool strictCorrection = false,
+            bool instantRestoreCursor = false)
+        {
+            if (TryCaptureReplay(rightClick ? "RightClickUiFast" : "ClickUiFast", absPos)) return true;
+            if (!CanAct || !GameIsForeground || IsBatchRunning) return false;
+            if (!ClampToWindow(ref absPos)) return false;
+            if (BlockIfProtectedEquipment(absPos, rightClick ? "RightClickUiFast" : "ClickUiFast")) return false;
+
+            if (IsMovementActive && !IsMovementSuspended)
+            {
+                SendKeyUp(_movementKey, "ui-fast-suspend");
+                IsMovementSuspended = true;
+            }
+
+            int gap = Math.Clamp(ActionCooldownMs, 22, 36);
+            NextActionAt = DateTime.Now.AddMilliseconds((instantRestoreCursor ? 45 : 22) + gap);
+            _ = DoClickUiFast(absPos, rightClick, positionCorrection, strictCorrection, instantRestoreCursor);
+            LogAction(rightClick ? "RightClickUiFast" : "ClickUiFast", absPos, null, true);
+            return true;
+        }
+
+        private static async Task DoClickUiFast(
+            Vector2 absPos,
+            bool rightClick,
+            Func<Vector2?>? positionCorrection,
+            bool strictCorrection,
+            bool instantRestoreCursor)
+        {
+            var ct = InputToken;
+            bool btnDown = false;
+            bool hasSavedCursor = false;
+            bool movedPhysicalCursor = false;
+            POINT savedPt = default;
+            Vector2 movedToAbs = Vector2.Zero;
+            Interlocked.Increment(ref _cursorLockDepth);
+            try
+            {
+                await SendDelayFastLoot(ct);
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                var hwnd = ResolveHwnd();
+                if (hwnd == IntPtr.Zero) return;
+
+                var finalPos = absPos;
+                if (positionCorrection != null)
+                {
+                    var corrected = positionCorrection();
+                    if (strictCorrection && (!corrected.HasValue || Vector2.Distance(corrected.Value, absPos) > 16f))
+                        return;
+                    if (corrected.HasValue)
+                        finalPos = corrected.Value;
+                }
+                if (!ClampToWindow(ref finalPos)) return;
+                if (BlockIfProtectedEquipment(finalPos, rightClick ? "DoRightClickUiFast" : "DoClickUiFast")) return;
+
+                if (instantRestoreCursor && !BackgroundMode && IsRealForeground)
+                {
+                    hasSavedCursor = GetCursorPos(out savedPt);
+                    lock (_userMouseLock)
+                    {
+                        _lastBotSetCursorPos = finalPos;
+                        _hasBotSetCursorPos = true;
+                        _lastBotSetCursorAt = DateTime.Now;
+                        Input.SetCursorPos(finalPos);
+                        if (GetCursorPos(out var actualPt))
+                        {
+                            _lastBotSetCursorPos = new Vector2(actualPt.X, actualPt.Y);
+                            _lastBotSetCursorAt = DateTime.Now;
+                        }
+                        movedPhysicalCursor = true;
+                        movedToAbs = finalPos;
+                    }
+                }
+
+                var (cx, cy) = AbsToClient(hwnd, finalPos);
+                _virtualClientX = cx;
+                _virtualClientY = cy;
+                var lp = MakeLParam(cx, cy);
+                if (BackgroundMode) EnsureBackgroundWindowActive(hwnd);
+
+                PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: false), lp);
+                await Task.Delay(instantRestoreCursor ? 16 : 8, ct);
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                if (positionCorrection != null)
+                {
+                    var snap = positionCorrection();
+                    if (strictCorrection && (!snap.HasValue || Vector2.Distance(snap.Value, finalPos) > 12f))
+                        return;
+                    if (snap.HasValue)
+                    {
+                        var snapPos = snap.Value;
+                        if (ClampToWindow(ref snapPos) && Vector2.Distance(snapPos, finalPos) > 2f)
+                        {
+                            if (BlockIfProtectedEquipment(snapPos, "DoClickUiFast-snap")) return;
+                            (cx, cy) = AbsToClient(hwnd, snapPos);
+                            _virtualClientX = cx;
+                            _virtualClientY = cy;
+                            lp = MakeLParam(cx, cy);
+                            PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: false), lp);
+                        }
+                    }
+                }
+
+                if (instantRestoreCursor && !BackgroundMode && IsRealForeground)
+                {
+                    if (rightClick)
+                    {
+                        MarkInputEvent("RightDown", "ui-instant");
+                        Input.RightDown();
+                        btnDown = true;
+                        await Task.Delay(18, ct);
+                        Input.RightUp();
+                        btnDown = false;
+                        LogRawInput("RightUp", "ui-instant");
+                    }
+                    else
+                    {
+                        MarkInputEvent("LeftDown", "ui-instant");
+                        Input.LeftDown();
+                        btnDown = true;
+                        await Task.Delay(18, ct);
+                        Input.LeftUp();
+                        btnDown = false;
+                        LogRawInput("LeftUp", "ui-instant");
+                    }
+                }
+                else if (rightClick)
+                {
+                    MarkInputEvent("RightDown", "ui-postmsg");
+                    _virtualRightDown = true;
+                    PostMessage(hwnd, WM_RBUTTONDOWN, GetMouseWParam(includeButtons: true), lp);
+                    btnDown = true;
+                    await Task.Delay(12, ct);
+                    _virtualRightDown = false;
+                    PostMessage(hwnd, WM_RBUTTONUP, GetMouseWParam(includeButtons: true), lp);
+                    btnDown = false;
+                    LogRawInput("RightUp", "ui-postmsg");
+                }
+                else
+                {
+                    MarkInputEvent("LeftDown", "ui-postmsg");
+                    _virtualLeftDown = true;
+                    PostMessage(hwnd, WM_LBUTTONDOWN, GetMouseWParam(includeButtons: true), lp);
+                    btnDown = true;
+                    await Task.Delay(12, ct);
+                    _virtualLeftDown = false;
+                    PostMessage(hwnd, WM_LBUTTONUP, GetMouseWParam(includeButtons: true), lp);
+                    btnDown = false;
+                    LogRawInput("LeftUp", "ui-postmsg");
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                if (btnDown)
+                {
+                    if (instantRestoreCursor && !BackgroundMode && IsRealForeground)
+                    {
+                        try { if (rightClick) Input.RightUp(); else Input.LeftUp(); } catch { }
+                    }
+                    else
+                    {
+                        var h = ResolveHwnd();
+                        if (rightClick)
+                        {
+                            _virtualRightDown = false;
+                            if (h != IntPtr.Zero)
+                                PostMessage(h, WM_RBUTTONUP, GetMouseWParam(includeButtons: true), MakeLParam(_virtualClientX, _virtualClientY));
+                        }
+                        else
+                        {
+                            _virtualLeftDown = false;
+                            if (h != IntPtr.Zero)
+                                PostMessage(h, WM_LBUTTONUP, GetMouseWParam(includeButtons: true), MakeLParam(_virtualClientX, _virtualClientY));
+                        }
+                    }
+                }
+                if (movedPhysicalCursor && hasSavedCursor)
+                {
+                    try
+                    {
+                        var restorePos = new Vector2(savedPt.X, savedPt.Y);
+                        lock (_userMouseLock)
+                        {
+                            _prevBotSetCursorPos = movedToAbs;
+                            _hasPrevBotSetCursorPos = true;
+                            _lastBotSetCursorPos = restorePos;
+                            _hasBotSetCursorPos = true;
+                            _lastBotSetCursorAt = DateTime.Now;
+                            Input.SetCursorPos(restorePos);
+                            if (GetCursorPos(out var actualRestored))
+                            {
+                                _lastBotSetCursorPos = new Vector2(actualRestored.X, actualRestored.Y);
+                                _lastBotSetCursorAt = DateTime.Now;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                Interlocked.Decrement(ref _cursorLockDepth);
+            }
+        }
+
+        /// <summary>
+        /// Instant Ctrl+LeftClick or Ctrl+RightClick via Win32 PostMessage without moving the physical OS mouse.
+        /// Ctrl+RightClick on Faustus completed orders claims ALL stacks that fit in inventory at once;
+        /// Ctrl+LeftClick inserts maps/scarabs into Map Device slots instantaneously.
+        /// </summary>
+        public static bool CtrlClickUiFast(Vector2 absPos, bool rightClick = false)
+        {
+            if (TryCaptureReplay(rightClick ? "CtrlRightClickUiFast" : "CtrlClickUiFast", absPos)) return true;
+            if (!CanAct || !GameIsForeground || IsBatchRunning) return false;
+            if (!ClampToWindow(ref absPos)) return false;
+            if (BlockIfProtectedEquipment(absPos, rightClick ? "CtrlRightClickUiFast" : "CtrlClickUiFast")) return false;
+
+            if (IsMovementActive && !IsMovementSuspended)
+            {
+                SendKeyUp(_movementKey, "ui-ctrl-suspend");
+                IsMovementSuspended = true;
+            }
+
+            int gap = Math.Clamp(ActionCooldownMs, 25, 40);
+            NextActionAt = DateTime.Now.AddMilliseconds(52 + gap);
+            _ = DoCtrlClickUiFast(absPos, rightClick);
+            LogAction(rightClick ? "CtrlRightClickUiFast" : "CtrlClickUiFast", absPos, Keys.ControlKey, true);
+            return true;
+        }
+
+        private static async Task DoCtrlClickUiFast(Vector2 absPos, bool rightClick)
+        {
+            var ct = InputToken;
+            bool ctrlDown = false;
+            bool btnDown = false;
+            Interlocked.Increment(ref _cursorLockDepth);
+            try
+            {
+                await SendDelayFastLoot(ct);
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                var hwnd = ResolveHwnd();
+                if (hwnd == IntPtr.Zero) return;
+
+                var (cx, cy) = AbsToClient(hwnd, absPos);
+                _virtualClientX = cx;
+                _virtualClientY = cy;
+                var lp = MakeLParam(cx, cy);
+                if (BackgroundMode) EnsureBackgroundWindowActive(hwnd);
+
+                // Assert Ctrl both via OS key state (when foreground) and virtual/PostMessage flags
+                // so PoE recognizes Ctrl+Click / Ctrl+RightClick 100% reliably without moving the mouse.
+                _virtualCtrlDown = true;
+                if (IsRealForeground)
+                    Input.KeyDown(Keys.ControlKey);
+                PostMessage(hwnd, WM_KEYDOWN, (IntPtr)(int)Keys.ControlKey, MakeKeyLParam(Keys.ControlKey, isUp: false));
+                ctrlDown = true;
+                await Task.Delay(14, ct);
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: false), lp);
+                await Task.Delay(10, ct);
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                if (rightClick)
+                {
+                    MarkInputEvent("CtrlRightDown", "ui-postmsg");
+                    _virtualRightDown = true;
+                    PostMessage(hwnd, WM_RBUTTONDOWN, GetMouseWParam(includeButtons: true), lp);
+                    btnDown = true;
+                    await Task.Delay(14, ct);
+                    _virtualRightDown = false;
+                    PostMessage(hwnd, WM_RBUTTONUP, GetMouseWParam(includeButtons: true), lp);
+                    btnDown = false;
+                }
+                else
+                {
+                    MarkInputEvent("CtrlLeftDown", "ui-postmsg");
+                    _virtualLeftDown = true;
+                    PostMessage(hwnd, WM_LBUTTONDOWN, GetMouseWParam(includeButtons: true), lp);
+                    btnDown = true;
+                    await Task.Delay(14, ct);
+                    _virtualLeftDown = false;
+                    PostMessage(hwnd, WM_LBUTTONUP, GetMouseWParam(includeButtons: true), lp);
+                    btnDown = false;
+                }
+
+                await Task.Delay(12, ct);
+                PostMessage(hwnd, WM_KEYUP, (IntPtr)(int)Keys.ControlKey, MakeKeyLParam(Keys.ControlKey, isUp: true));
+                if (IsRealForeground)
+                    Input.KeyUp(Keys.ControlKey);
+                _virtualCtrlDown = false;
+                ctrlDown = false;
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                var h = ResolveHwnd();
+                if (btnDown)
+                {
+                    if (rightClick)
+                    {
+                        _virtualRightDown = false;
+                        if (h != IntPtr.Zero)
+                            PostMessage(h, WM_RBUTTONUP, GetMouseWParam(includeButtons: true), MakeLParam(_virtualClientX, _virtualClientY));
+                    }
+                    else
+                    {
+                        _virtualLeftDown = false;
+                        if (h != IntPtr.Zero)
+                            PostMessage(h, WM_LBUTTONUP, GetMouseWParam(includeButtons: true), MakeLParam(_virtualClientX, _virtualClientY));
+                    }
+                }
+                if (ctrlDown)
+                {
+                    _virtualCtrlDown = false;
+                    try
+                    {
+                        if (h != IntPtr.Zero)
+                            PostMessage(h, WM_KEYUP, (IntPtr)(int)Keys.ControlKey, MakeKeyLParam(Keys.ControlKey, isUp: true));
+                        if (IsRealForeground)
+                            Input.KeyUp(Keys.ControlKey);
+                    }
+                    catch { }
+                }
+                Interlocked.Decrement(ref _cursorLockDepth);
+            }
+        }
+
+        /// <summary>
+        /// Hover a UI element via PostMessage WM_MOUSEMOVE without moving the physical OS mouse.
+        /// </summary>
+        public static void HoverUiFast(Vector2 absPos)
+        {
+            if (!GameIsForeground || !ClampToWindow(ref absPos)) return;
+            var hwnd = ResolveHwnd();
+            if (hwnd == IntPtr.Zero) return;
+            var (cx, cy) = AbsToClient(hwnd, absPos);
+            _virtualClientX = cx;
+            _virtualClientY = cy;
+            if (BackgroundMode) EnsureBackgroundWindowActive(hwnd);
+            PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: false), MakeLParam(cx, cy));
+        }
+
+        /// <summary>
+        /// Focus a text box via PostMessage (zero physical OS mouse movement), select all &amp; clear,
+        /// and type text via WM_CHAR directly into PoE's window message queue.
+        /// </summary>
+        public static bool ClickAndTypeTextFast(Vector2 absPos, string text)
+        {
+            if (text == null) return false;
+            if (TryCaptureReplay("ClickAndTypeTextFast", absPos)) return true;
+            if (!GameIsForeground || IsBatchRunning || !CanAct) return false;
+            if (!ClampToWindow(ref absPos)) return false;
+
+            if (IsMovementActive && !IsMovementSuspended)
+            {
+                SendKeyUp(_movementKey, "ui-type-suspend");
+                IsMovementSuspended = true;
+            }
+
+            IsBatchRunning = true;
+            NextActionAt = DateTime.Now.AddMilliseconds(160 + text.Length * 14 + Math.Clamp(ActionCooldownMs, 20, 40));
+            _ = DoClickAndTypeTextFast(absPos, text);
+            LogAction("ClickAndTypeTextFast", absPos, null, true);
+            return true;
+        }
+
+        private static async Task DoClickAndTypeTextFast(Vector2 absPos, string text)
+        {
+            var ct = InputToken;
+            bool leftDown = false;
+            bool ctrlDown = false;
+            Keys? activeKey = null;
+            try
+            {
+                await SendDelayFastLoot(ct);
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                var hwnd = ResolveHwnd();
+                if (hwnd == IntPtr.Zero) return;
+
+                var (cx, cy) = AbsToClient(hwnd, absPos);
+                _virtualClientX = cx;
+                _virtualClientY = cy;
+                var lp = MakeLParam(cx, cy);
+                if (BackgroundMode) EnsureBackgroundWindowActive(hwnd);
+
+                // Click box via PostMessage to focus it without moving physical mouse
+                PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: false), lp);
+                await Task.Delay(8, ct);
+                _virtualLeftDown = true;
+                PostMessage(hwnd, WM_LBUTTONDOWN, GetMouseWParam(includeButtons: true), lp);
+                leftDown = true;
+                await Task.Delay(14, ct);
+                _virtualLeftDown = false;
+                PostMessage(hwnd, WM_LBUTTONUP, GetMouseWParam(includeButtons: true), lp);
+                leftDown = false;
+                await Task.Delay(35, ct);
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                // Select all (Ctrl+A) and clear
+                _virtualCtrlDown = true;
+                if (IsRealForeground) Input.KeyDown(Keys.ControlKey);
+                else PostMessage(hwnd, WM_KEYDOWN, (IntPtr)(int)Keys.ControlKey, MakeKeyLParam(Keys.ControlKey, isUp: false));
+                ctrlDown = true;
+                await Task.Delay(14, ct);
+
+                if (IsRealForeground) Input.KeyDown(Keys.A);
+                else PostMessage(hwnd, WM_KEYDOWN, (IntPtr)(int)Keys.A, MakeKeyLParam(Keys.A, isUp: false));
+                activeKey = Keys.A;
+                await Task.Delay(14, ct);
+
+                if (IsRealForeground) Input.KeyUp(Keys.A);
+                else PostMessage(hwnd, WM_KEYUP, (IntPtr)(int)Keys.A, MakeKeyLParam(Keys.A, isUp: true));
+                activeKey = null;
+                await Task.Delay(12, ct);
+
+                if (IsRealForeground) Input.KeyUp(Keys.ControlKey);
+                else PostMessage(hwnd, WM_KEYUP, (IntPtr)(int)Keys.ControlKey, MakeKeyLParam(Keys.ControlKey, isUp: true));
+                _virtualCtrlDown = false;
+                ctrlDown = false;
+                await Task.Delay(18, ct);
+
+                for (int b = 0; b < 2; b++)
+                {
+                    if (IsRealForeground) Input.KeyDown(Keys.Back);
+                    else PostMessage(hwnd, WM_KEYDOWN, (IntPtr)(int)Keys.Back, MakeKeyLParam(Keys.Back, isUp: false));
+                    activeKey = Keys.Back;
+                    await Task.Delay(12, ct);
+                    if (IsRealForeground) Input.KeyUp(Keys.Back);
+                    else PostMessage(hwnd, WM_KEYUP, (IntPtr)(int)Keys.Back, MakeKeyLParam(Keys.Back, isUp: true));
+                    activeKey = null;
+                    await Task.Delay(14, ct);
+                }
+
+                // Type characters directly via WM_CHAR (zero physical mouse or clipboard interference)
+                foreach (char ch in text)
+                {
+                    if (!GameIsForeground || ct.IsCancellationRequested) return;
+                    PostMessage(hwnd, WM_CHAR, (IntPtr)ch, IntPtr.Zero);
+                    await Task.Delay(10, ct);
+                }
+                MarkInputEvent("TypeTextFast", text);
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+            finally
+            {
+                var h = ResolveHwnd();
+                if (leftDown)
+                {
+                    _virtualLeftDown = false;
+                    if (h != IntPtr.Zero)
+                        PostMessage(h, WM_LBUTTONUP, GetMouseWParam(includeButtons: true), MakeLParam(_virtualClientX, _virtualClientY));
+                }
+                if (activeKey.HasValue)
+                {
+                    try
+                    {
+                        if (h != IntPtr.Zero)
+                            PostMessage(h, WM_KEYUP, (IntPtr)(int)activeKey.Value, MakeKeyLParam(activeKey.Value, isUp: true));
+                        if (IsRealForeground) Input.KeyUp(activeKey.Value);
+                    }
+                    catch { }
+                }
+                if (ctrlDown)
+                {
+                    _virtualCtrlDown = false;
+                    try
+                    {
+                        if (h != IntPtr.Zero)
+                            PostMessage(h, WM_KEYUP, (IntPtr)(int)Keys.ControlKey, MakeKeyLParam(Keys.ControlKey, isUp: true));
+                        if (IsRealForeground) Input.KeyUp(Keys.ControlKey);
+                    }
+                    catch { }
+                }
+                IsBatchRunning = false;
+                NextActionAt = DateTime.Now.AddMilliseconds(Math.Clamp(ActionCooldownMs, 20, 40) + 25);
+            }
+        }
+
         private static Random _rng => Random.Shared;
 
         /// <summary>True if we can start a new action right now.</summary>
@@ -1734,7 +2639,7 @@ namespace AutoExile.Systems
             // No key release/press needed — the key is already held.
             if (IsMovementActive && _movementKey == moveKey && !IsMovementSuspended)
             {
-                SetVirtualCursor(absScreenPos);
+                MoveCursorForSteering(absScreenPos);
                 _movementCursorPos = absScreenPos;
                 return true;
             }
@@ -1758,7 +2663,7 @@ namespace AutoExile.Systems
             // Ctrl+move (attack-in-place) / Shift+move / Alt+move.
             ReleaseAllModifiersBeforeMove();
 
-            SetVirtualCursor(absScreenPos);
+            MoveCursorForSteering(absScreenPos);
             _movementCursorPos = absScreenPos;
             _movementKey = moveKey;
 
@@ -1806,10 +2711,42 @@ namespace AutoExile.Systems
                 return true; // Skip this update — position hasn't changed meaningfully
             }
 
-            SetVirtualCursor(absScreenPos);
+            MoveCursorForSteering(absScreenPos);
             _movementCursorPos = absScreenPos;
             _lastCursorUpdate = DateTime.Now;
             return true;
+        }
+
+        /// <summary>
+        /// Non-blocking smooth cursor steering for movement: glides visibly toward target each tick
+        /// without stalling the main thread or slowing down sharp dodge/kite reversals.
+        /// </summary>
+        private static void MoveCursorForSteering(Vector2 targetAbsPos)
+        {
+            if (!SmoothMouseMovement || BackgroundMode)
+            {
+                SetVirtualCursor(targetAbsPos);
+                return;
+            }
+            var cur = GetCurrentCursorAbsPos();
+            var delta = targetAbsPos - cur;
+            float dist = delta.Length();
+            if (dist < 10f)
+            {
+                SetVirtualCursor(targetAbsPos);
+                return;
+            }
+            float speed = Math.Clamp(MouseMoveSpeed, 0.4f, 2.5f);
+            float maxStepPx = 180f * speed;
+            // Allow slightly faster snap on very large reversals so kiting/turns stay crisp
+            if (dist > 600f) maxStepPx *= 1.35f;
+            if (dist <= maxStepPx)
+            {
+                SetVirtualCursor(targetAbsPos);
+                return;
+            }
+            var step = cur + (delta / dist) * maxStepPx;
+            SetVirtualCursor(step);
         }
 
         /// <summary>
@@ -2064,7 +3001,30 @@ namespace AutoExile.Systems
         {
             var old = Interlocked.Exchange(ref _inputCts, new CancellationTokenSource());
             try { old.Cancel(); } catch { }
+            ReleaseStuckOsModifiers();
             // Do NOT Dispose old: other threads may still read Token from it concurrently.
+        }
+
+        /// <summary>
+        /// Explicitly release OS Ctrl/Shift keys if Windows still reports them stuck down
+        /// (e.g. after a canceled CtrlClickBatch or timeout), preventing Ctrl+Arrow tab jumps.
+        /// </summary>
+        public static void ReleaseStuckOsModifiers()
+        {
+            _virtualCtrlDown = false;
+            _virtualShiftDown = false;
+            try
+            {
+                if ((GetAsyncKeyState((int)Keys.ControlKey) & 0x8000) != 0)
+                    Input.KeyUp(Keys.ControlKey);
+                if ((GetAsyncKeyState((int)Keys.LControlKey) & 0x8000) != 0)
+                    Input.KeyUp(Keys.LControlKey);
+                if ((GetAsyncKeyState((int)Keys.RControlKey) & 0x8000) != 0)
+                    Input.KeyUp(Keys.RControlKey);
+                if ((GetAsyncKeyState((int)Keys.ShiftKey) & 0x8000) != 0)
+                    Input.KeyUp(Keys.ShiftKey);
+            }
+            catch { }
         }
 
         /// <summary>Currently held keys and when they were pressed.</summary>
@@ -2212,6 +3172,7 @@ namespace AutoExile.Systems
                     _heldKeys.Clear();
                 }
             }
+            ReleaseStuckOsModifiers();
         }
 
         /// <summary>
@@ -2311,22 +3272,42 @@ namespace AutoExile.Systems
         // a slightly randomized path. Duration scales with distance.
         // ══════════════════════════════════════════════════════════════
 
-        /// <summary>Min ms for cursor travel (very short moves).</summary>
-        private const int MoveMinMs = 10;
-        /// <summary>Max ms for cursor travel (full screen moves).</summary>
-        private const int MoveMaxMs = 45;
+        /// <summary>Min ms for smooth cursor travel (very short moves, e.g. adjacent stash slots).</summary>
+        private const int MoveMinMs = 65;
+        /// <summary>Max ms for smooth cursor travel (full screen moves).</summary>
+        private const int MoveMaxMs = 240;
+        /// <summary>Fast fallback min/max ms when SmoothMouseMovement is turned OFF.</summary>
+        private const int FastMoveMinMs = 10;
+        private const int FastMoveMaxMs = 45;
         /// <summary>Distance in pixels that maps to MoveMaxMs.</summary>
-        private const float MoveMaxDistance = 2000f;
-        /// <summary>Number of intermediate points for interpolation.</summary>
-        private const int MoveSteps = 5;
-        /// <summary>Max perpendicular pixel offset for path randomization.</summary>
-        private const float MoveJitterPx = 1.2f;
+        private const float MoveMaxDistance = 1600f;
+        /// <summary>Max perpendicular Bezier arc offset in pixels.</summary>
+        private const float MaxBezierArcPx = 26f;
         /// <summary>Max random pixel offset applied to final cursor landing position.</summary>
-        private const float LandingJitterPx = 0.8f;
+        private const float LandingJitterPx = 1.2f;
+
+        private static int GetEffectiveMoveMaxMs()
+        {
+            if (!SmoothMouseMovement) return FastMoveMaxMs;
+            float speed = Math.Clamp(MouseMoveSpeed, 0.4f, 2.5f);
+            return Math.Max(30, (int)(MoveMaxMs / speed));
+        }
+
+        private static int ComputeMoveDurationMs(float dist)
+        {
+            if (dist < 5f) return 0;
+            float t = Math.Clamp(dist / MoveMaxDistance, 0f, 1f);
+            if (!SmoothMouseMovement)
+                return FastMoveMinMs + (int)((FastMoveMaxMs - FastMoveMinMs) * t);
+
+            float speed = Math.Clamp(MouseMoveSpeed, 0.4f, 2.5f);
+            int baseMs = MoveMinMs + (int)((MoveMaxMs - MoveMinMs) * MathF.Pow(t, 0.85f));
+            return Math.Max(25, (int)(baseMs / speed));
+        }
 
         /// <summary>
-        /// Interpolate cursor from current position to target over a distance-proportional duration.
-        /// Path has slight random perpendicular jitter for organic movement.
+        /// Smoothly glide the cursor from current position to target along a gently curved
+        /// quadratic Bezier arc with ease-in-out timing (visible, human-like motion).
         /// </summary>
         private static async Task MoveCursorTo(Vector2 target, CancellationToken ct = default)
         {
@@ -2338,35 +3319,33 @@ namespace AutoExile.Systems
 
             if (dist < 5f)
             {
-                // Too close to bother interpolating
                 if (GameIsForeground && !IsUserMouseYielding && !ct.IsCancellationRequested)
                     SetVirtualCursor(target);
                 return;
             }
 
-            // Duration scales linearly with distance, clamped
-            float t = Math.Clamp(dist / MoveMaxDistance, 0f, 1f);
-            int totalMs = MoveMinMs + (int)((MoveMaxMs - MoveMinMs) * t);
-            int stepDelayMs = Math.Max(1, totalMs / MoveSteps);
+            int totalMs = ComputeMoveDurationMs(dist);
+            int steps = SmoothMouseMovement
+                ? Math.Clamp((int)Math.Ceiling(dist / 24f), 6, 20)
+                : 5;
+            int stepDelayMs = Math.Max(4, totalMs / steps);
 
-            // Perpendicular direction for jitter
-            var perp = Vector2.Normalize(new Vector2(-delta.Y, delta.X));
+            // Quadratic Bezier control point with subtle perpendicular arc
+            var perp = new Vector2(-delta.Y / dist, delta.X / dist);
+            float maxArc = SmoothMouseMovement ? Math.Min(MaxBezierArcPx, dist * 0.14f) : 1.2f;
+            float arcOffset = (float)(_rng.NextDouble() * 2.0 - 1.0) * maxArc;
+            var control = start + delta * 0.5f + perp * arcOffset;
 
-            for (int i = 1; i <= MoveSteps; i++)
+            for (int i = 1; i <= steps; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 if (!GameIsForeground || CheckUserMouseActivity()) return;
-                float progress = (float)i / MoveSteps;
-                var pos = start + delta * progress;
 
-                // Add slight perpendicular jitter (not on final step)
-                if (i < MoveSteps)
-                {
-                    float jitter = (float)(_rng.NextDouble() * 2 - 1) * MoveJitterPx;
-                    // Taper jitter: strongest in the middle, zero at endpoints
-                    float taper = 1f - Math.Abs(progress - 0.5f) * 2f;
-                    pos += perp * jitter * taper;
-                }
+                float p = (float)i / steps;
+                // Smoothstep ease-in-out for natural wrist acceleration & deceleration
+                float u = SmoothMouseMovement ? (p * p * (3f - 2f * p)) : p;
+                float inv = 1f - u;
+                var pos = (inv * inv) * start + (2f * inv * u) * control + (u * u) * target;
 
                 SetVirtualCursor(pos);
                 await Task.Delay(stepDelayMs, ct);
@@ -3037,6 +4016,86 @@ namespace AutoExile.Systems
             return true;
         }
 
+        /// <summary>
+        /// Real OS click with extended hover and hold (no instant cursor restore) for UI controls
+        /// like PoE 3.30's circular Thread slots that ignore rapid PostMessage/instant-restore clicks
+        /// at low FPS.
+        /// </summary>
+        public static bool ClickRealHold(Vector2 absPos, int hoverMs = 130, int holdMs = 75)
+        {
+            if (!CanAct) return false;
+            if (!ClampToWindow(ref absPos)) return false;
+            if (BlockIfProtectedEquipment(absPos, "ClickRealHold")) return false;
+            SuspendMovement();
+            ReleaseAllKeys();
+            NextActionAt = DateTime.Now.AddMilliseconds(hoverMs + holdMs + 90);
+            _ = DoClickRealHoldAsync(absPos, hoverMs, holdMs);
+            LogAction("ClickRealHold", absPos, null, true);
+            return true;
+        }
+
+        private static async Task DoClickRealHoldAsync(Vector2 absPos, int hoverMs, int holdMs)
+        {
+            var ct = InputToken;
+            bool leftDown = false;
+            Interlocked.Increment(ref _cursorLockDepth);
+            try
+            {
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+                lock (_userMouseLock)
+                {
+                    var now = DateTime.Now;
+                    FinalizeExpiredYieldLocked(now);
+                    if (YieldMouseToUser && !ReplayMode && now < _userMouseYieldUntil) return;
+                    _lastBotSetCursorPos = absPos;
+                    _hasBotSetCursorPos = true;
+                    _lastBotSetCursorAt = now;
+                    Input.SetCursorPos(absPos);
+                }
+                var hwnd = ResolveHwnd();
+                if (hwnd != IntPtr.Zero)
+                {
+                    var (cx, cy) = AbsToClient(hwnd, absPos);
+                    _virtualClientX = cx;
+                    _virtualClientY = cy;
+                    PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: false), MakeLParam(cx, cy));
+                }
+                await Task.Delay(hoverMs, ct);
+                if (!GameIsForeground || ct.IsCancellationRequested) return;
+                MarkInputEvent("LeftDown", "ClickRealHold");
+                if (IsRealForeground)
+                {
+                    Input.LeftDown();
+                    leftDown = true;
+                    await Task.Delay(holdMs, ct);
+                    Input.LeftUp();
+                    leftDown = false;
+                }
+                else if (hwnd != IntPtr.Zero)
+                {
+                    var (cx, cy) = AbsToClient(hwnd, absPos);
+                    var lp = MakeLParam(cx, cy);
+                    _virtualLeftDown = true;
+                    PostMessage(hwnd, WM_LBUTTONDOWN, GetMouseWParam(includeButtons: true), lp);
+                    leftDown = true;
+                    await Task.Delay(holdMs, ct);
+                    _virtualLeftDown = false;
+                    PostMessage(hwnd, WM_LBUTTONUP, GetMouseWParam(includeButtons: true), lp);
+                    leftDown = false;
+                }
+                LogRawInput("LeftUp", "ClickRealHold");
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                if (leftDown)
+                {
+                    try { if (IsRealForeground) Input.LeftUp(); else _virtualLeftDown = false; } catch { }
+                }
+                Interlocked.Decrement(ref _cursorLockDepth);
+            }
+        }
+
         /// <summary>Move cursor to position without clicking. Suspends continuous movement.</summary>
         public static bool MoveMouse(Vector2 absPos)
         {
@@ -3069,6 +4128,137 @@ namespace AutoExile.Systems
             return true;
         }
 
+        /// <summary>
+        /// Save OS cursor, snap to absPos, send real OS Left/Right Down+Up (~18ms), and restore OS cursor
+        /// under _userMouseLock so PoE 3.30 foreground clicks register 100% on the first attempt without
+        /// stealing the user's mouse or triggering false YieldMouseToUser.
+        /// </summary>
+        private static async Task<bool> ExecuteInstantRestoreOsClickAsync(
+            Vector2 absPos, bool rightClick, int holdMs, CancellationToken ct, string context,
+            Func<bool>? preClickGuard = null)
+        {
+            if (!ClampToWindow(ref absPos)) return false;
+            if (BlockIfProtectedEquipment(absPos, context)) return false;
+            if (!GameIsForeground || !IsRealForeground || ct.IsCancellationRequested) return false;
+
+            await SendDelay(ct);
+            if (!GameIsForeground || !IsRealForeground || ct.IsCancellationRequested) return false;
+
+            bool hasSaved = GetCursorPos(out var savedPt);
+            bool movedPhysical = false;
+            bool btnDown = false;
+            Vector2 movedToAbs = absPos;
+            try
+            {
+                bool blockedByYield = false;
+                lock (_userMouseLock)
+                {
+                    var now = DateTime.Now;
+                    FinalizeExpiredYieldLocked(now);
+                    if (YieldMouseToUser && !ReplayMode && now < _userMouseYieldUntil)
+                    {
+                        blockedByYield = true;
+                    }
+                    else
+                    {
+                        if (_hasBotSetCursorPos)
+                        {
+                            _prevBotSetCursorPos = _lastBotSetCursorPos;
+                            _hasPrevBotSetCursorPos = true;
+                            _prevBotSetCursorAt = now;
+                        }
+                        _lastBotSetCursorPos = absPos;
+                        _hasBotSetCursorPos = true;
+                        _lastBotSetCursorAt = now;
+                        Input.SetCursorPos(absPos);
+                        if (GetCursorPos(out var actualPt))
+                        {
+                            _lastBotSetCursorPos = new Vector2(actualPt.X, actualPt.Y);
+                            _lastBotSetCursorAt = DateTime.Now;
+                        }
+                        movedPhysical = true;
+                        movedToAbs = absPos;
+                    }
+                }
+                if (blockedByYield) return false;
+
+                var hwnd = ResolveHwnd();
+                if (hwnd != IntPtr.Zero)
+                {
+                    var (cx, cy) = AbsToClient(hwnd, absPos);
+                    _virtualClientX = cx;
+                    _virtualClientY = cy;
+                    PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: false), MakeLParam(cx, cy));
+                }
+
+                await Task.Delay(14, ct);
+                if (!GameIsForeground || !IsRealForeground || ct.IsCancellationRequested) return false;
+                if (preClickGuard != null && preClickGuard()) return false;
+
+                int clampedHold = Math.Clamp(holdMs, 16, 26);
+                if (rightClick)
+                {
+                    MarkInputEvent("RightDown", context);
+                    Input.RightDown();
+                    btnDown = true;
+                    await Task.Delay(clampedHold, ct);
+                    Input.RightUp();
+                    btnDown = false;
+                    LogRawInput("RightUp", context);
+                }
+                else
+                {
+                    MarkInputEvent("LeftDown", context);
+                    Input.LeftDown();
+                    btnDown = true;
+                    await Task.Delay(clampedHold, ct);
+                    Input.LeftUp();
+                    btnDown = false;
+                    LogRawInput("LeftUp", context);
+                }
+                return true;
+            }
+            catch (OperationCanceledException) { return false; }
+            finally
+            {
+                if (btnDown)
+                {
+                    try
+                    {
+                        if (rightClick) Input.RightUp();
+                        else Input.LeftUp();
+                    }
+                    catch { }
+                }
+                if (movedPhysical && hasSaved && GameIsForeground && IsRealForeground)
+                {
+                    lock (_userMouseLock)
+                    {
+                        if (DateTime.Now >= _userMouseYieldUntil && GetCursorPos(out var curPt))
+                        {
+                            var curPos = new Vector2(curPt.X, curPt.Y);
+                            if (Vector2.Distance(curPos, movedToAbs) <= 28f)
+                            {
+                                var restorePos = new Vector2(savedPt.X, savedPt.Y);
+                                _prevBotSetCursorPos = _lastBotSetCursorPos;
+                                _hasPrevBotSetCursorPos = true;
+                                _prevBotSetCursorAt = DateTime.Now;
+                                _lastBotSetCursorPos = restorePos;
+                                _hasBotSetCursorPos = true;
+                                _lastBotSetCursorAt = DateTime.Now;
+                                Input.SetCursorPos(restorePos);
+                                if (GetCursorPos(out var restoredPt))
+                                {
+                                    _lastBotSetCursorPos = new Vector2(restoredPt.X, restoredPt.Y);
+                                    _lastBotSetCursorAt = DateTime.Now;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         private static async Task DoClick(Vector2 absPos, bool rightClick, int settleMs, int holdMs,
             Func<Vector2?>? positionCorrection = null, bool strictCorrection = false)
         {
@@ -3078,6 +4268,20 @@ namespace AutoExile.Systems
             Interlocked.Increment(ref _cursorLockDepth);
             try
             {
+                if (NoPhysicalMouseNavigation && !BackgroundMode && IsRealForeground)
+                {
+                    var correctedFast = positionCorrection?.Invoke();
+                    if (strictCorrection && positionCorrection != null)
+                    {
+                        if (!correctedFast.HasValue || Vector2.Distance(correctedFast.Value, absPos) > 16f)
+                            return;
+                    }
+                    var finalFastPos = correctedFast ?? absPos;
+                    await ExecuteInstantRestoreOsClickAsync(finalFastPos, rightClick, holdMs, ct,
+                        rightClick ? "DoRightClick-instant" : "DoClick-instant");
+                    return;
+                }
+
                 await MoveCursorTo(absPos, ct);
                 await Task.Delay(settleMs, ct);
                 if (ct.IsCancellationRequested) return;
@@ -3111,7 +4315,6 @@ namespace AutoExile.Systems
                     SendRightDown();
                     rightDown = true;
                     await Task.Delay(holdMs, ct);
-                    await SendDelay(ct);
                     SendRightUp();
                     rightDown = false;
                 }
@@ -3120,7 +4323,6 @@ namespace AutoExile.Systems
                     SendLeftDown();
                     leftDown = true;
                     await Task.Delay(holdMs, ct);
-                    await SendDelay(ct);
                     SendLeftUp();
                     leftDown = false;
                 }
@@ -3167,7 +4369,22 @@ namespace AutoExile.Systems
                 if (ct.IsCancellationRequested) return;
                 SendKeyDown(Keys.ControlKey, "ctrl");
                 ctrlDown = true;
-                await Task.Delay(holdMs, ct);
+                await Task.Delay(NoPhysicalMouseNavigation && !BackgroundMode && IsRealForeground ? 22 : holdMs, ct);
+                if (NoPhysicalMouseNavigation && !BackgroundMode && IsRealForeground)
+                {
+                    if (((GetAsyncKeyState((int)Keys.ControlKey) & 0x8000) == 0) &&
+                        ((GetAsyncKeyState((int)Keys.LControlKey) & 0x8000) == 0))
+                    {
+                        SendKeyDown(Keys.ControlKey, "ctrl-reassert");
+                        await Task.Delay(18, ct);
+                        if (ct.IsCancellationRequested) return;
+                    }
+                    await ExecuteInstantRestoreOsClickAsync(absPos, rightClick: false, holdMs, ct, "ctrl-click-instant");
+                    await Task.Delay(16, ct);
+                    SendKeyUp(Keys.ControlKey, "ctrl");
+                    ctrlDown = false;
+                    return;
+                }
                 await MoveCursorTo(absPos, ct);
                 await Task.Delay(settleMs, ct);
                 await SendDelay(ct);
@@ -3184,7 +4401,6 @@ namespace AutoExile.Systems
                 SendLeftDown("ctrl-click");
                 leftDown = true;
                 await Task.Delay(holdMs, ct);
-                await SendDelay(ct);
                 SendLeftUp("ctrl-click");
                 leftDown = false;
                 await Task.Delay(holdMs, ct);
@@ -3237,7 +4453,6 @@ namespace AutoExile.Systems
                 SendLeftDown("modifier-click");
                 leftDown = true;
                 await Task.Delay(holdMs, ct);
-                await SendDelay(ct);
                 SendLeftUp("modifier-click");
                 leftDown = false;
             }
@@ -3265,7 +4480,7 @@ namespace AutoExile.Systems
         /// </summary>
         /// <param name="positions">Absolute screen positions to Ctrl+click.</param>
         /// <param name="onComplete">Called when the batch finishes (success or empty).</param>
-        public static bool CtrlClickBatch(IReadOnlyList<Vector2> positions, Action<int>? onComplete = null)
+        public static bool CtrlClickBatch(IReadOnlyList<Vector2> positions, Action<int>? onComplete = null, bool instantRestoreCursor = false)
         {
             if (IsBatchRunning) return false;
             if (positions.Count == 0)
@@ -3279,35 +4494,99 @@ namespace AutoExile.Systems
             IsBatchRunning = true;
 
             // Estimate total duration for gate: (move + settle + hold + cooldown) per item + ctrl hold/release
-            var totalMs = positions.Count * (MoveMaxMs + (int)SettleMeanMs + (int)HoldMeanMs + ActionCooldownMs) + 200;
+            var totalMs = instantRestoreCursor
+                ? positions.Count * 75 + 250
+                : positions.Count * (GetEffectiveMoveMaxMs() + (int)SettleMeanMs + (int)HoldMeanMs + ActionCooldownMs) + 200;
             NextActionAt = DateTime.Now.AddMilliseconds(totalMs);
 
-            _ = DoCtrlClickBatch(positions, onComplete);
+            _ = DoCtrlClickBatch(positions, onComplete, instantRestoreCursor);
             LogAction("CtrlClickBatch", null, null, true);
             return true;
         }
 
-        private static async Task DoCtrlClickBatch(IReadOnlyList<Vector2> positions, Action<int>? onComplete)
+        private static async Task DoCtrlClickBatch(IReadOnlyList<Vector2> positions, Action<int>? onComplete, bool instantRestoreCursor)
         {
             var ct = InputToken;
             int clicked = 0;
             bool ctrlDown = false;
             bool leftDown = false;
+            bool hasSavedCursor = false;
+            bool movedPhysicalCursor = false;
+            POINT savedPt = default;
+            Vector2 lastMovedAbs = Vector2.Zero;
             try
             {
-                // Press Ctrl
+                // Press Ctrl (OS + PostMessage so PoE Stash UI always sees Ctrl held)
                 await SendDelay(ct);
                 if (!GameIsForeground || ct.IsCancellationRequested) return;
+
+                if (instantRestoreCursor && !BackgroundMode && IsRealForeground)
+                    hasSavedCursor = GetCursorPos(out savedPt);
+
                 DispatchKeyDown(Keys.ControlKey);
+                var ctrlHwnd = ResolveHwnd();
+                if (ctrlHwnd != IntPtr.Zero)
+                    PostMessage(ctrlHwnd, WM_KEYDOWN, (IntPtr)(int)Keys.ControlKey, MakeKeyLParam(Keys.ControlKey, isUp: false));
                 ctrlDown = true;
                 MarkInputEvent("KeyDown", "Ctrl batch-start");
-                await Task.Delay(RandHold(), ct);
+                await Task.Delay(instantRestoreCursor ? 25 : RandHold(), ct);
 
                 for (int i = 0; i < positions.Count; i++)
                 {
                     if (!GameIsForeground || ct.IsCancellationRequested) break;
                     var pos = positions[i];
+                    if (!ClampToWindow(ref pos)) continue;
                     if (BlockIfProtectedEquipment(pos, "CtrlClickBatch")) continue;
+
+                    // Re-assert OS Ctrl if Windows dropped it mid-batch
+                    if (!BackgroundMode && IsRealForeground &&
+                        (GetAsyncKeyState((int)Keys.ControlKey) & 0x8000) == 0 &&
+                        (GetAsyncKeyState((int)Keys.LControlKey) & 0x8000) == 0)
+                    {
+                        DispatchKeyDown(Keys.ControlKey);
+                        await Task.Delay(15, ct);
+                    }
+
+                    if (instantRestoreCursor && !BackgroundMode && IsRealForeground)
+                    {
+                        lock (_userMouseLock)
+                        {
+                            _lastBotSetCursorPos = pos;
+                            _hasBotSetCursorPos = true;
+                            _lastBotSetCursorAt = DateTime.Now;
+                            Input.SetCursorPos(pos);
+                            if (GetCursorPos(out var actualPt))
+                            {
+                                _lastBotSetCursorPos = new Vector2(actualPt.X, actualPt.Y);
+                                _lastBotSetCursorAt = DateTime.Now;
+                            }
+                            movedPhysicalCursor = true;
+                            lastMovedAbs = pos;
+                        }
+                        var hwnd = ResolveHwnd();
+                        if (hwnd != IntPtr.Zero)
+                        {
+                            var (cx, cy) = AbsToClient(hwnd, pos);
+                            _virtualClientX = cx;
+                            _virtualClientY = cy;
+                            PostMessage(hwnd, WM_MOUSEMOVE, GetMouseWParam(includeButtons: true), MakeLParam(cx, cy));
+                        }
+                        await Task.Delay(14, ct);
+                        if (!GameIsForeground || !IsRealForeground || ct.IsCancellationRequested) break;
+
+                        DispatchLeftDown();
+                        leftDown = true;
+                        MarkInputEvent("LeftDown", $"fast-batch {i + 1}/{positions.Count}");
+                        await Task.Delay(16, ct);
+                        DispatchLeftUp();
+                        leftDown = false;
+                        MarkInputEvent("LeftUp", $"fast-batch {i + 1}/{positions.Count}");
+                        clicked++;
+
+                        if (i < positions.Count - 1)
+                            await Task.Delay(32 + _rng.Next(8, 22), ct);
+                        continue;
+                    }
 
                     // Move cursor
                     await MoveCursorTo(pos, ct);
@@ -3334,8 +4613,10 @@ namespace AutoExile.Systems
                 }
 
                 // Release Ctrl
-                await Task.Delay(RandHold(), ct);
+                await Task.Delay(instantRestoreCursor ? 15 : RandHold(), ct);
                 DispatchKeyUp(Keys.ControlKey);
+                if (ctrlHwnd != IntPtr.Zero)
+                    PostMessage(ctrlHwnd, WM_KEYUP, (IntPtr)(int)Keys.ControlKey, MakeKeyLParam(Keys.ControlKey, isUp: true));
                 ctrlDown = false;
                 MarkInputEvent("KeyUp", "Ctrl batch-end");
             }
@@ -3349,7 +4630,39 @@ namespace AutoExile.Systems
                 if (leftDown)
                     try { DispatchLeftUp(); } catch { }
                 if (ctrlDown)
+                {
                     try { DispatchKeyUp(Keys.ControlKey); } catch { }
+                    try
+                    {
+                        var h = ResolveHwnd();
+                        if (h != IntPtr.Zero)
+                            PostMessage(h, WM_KEYUP, (IntPtr)(int)Keys.ControlKey, MakeKeyLParam(Keys.ControlKey, isUp: true));
+                    }
+                    catch { }
+                }
+                if (movedPhysicalCursor && hasSavedCursor)
+                {
+                    try
+                    {
+                        var restorePos = new Vector2(savedPt.X, savedPt.Y);
+                        lock (_userMouseLock)
+                        {
+                            _prevBotSetCursorPos = lastMovedAbs;
+                            _hasPrevBotSetCursorPos = true;
+                            _lastBotSetCursorPos = restorePos;
+                            _hasBotSetCursorPos = true;
+                            _lastBotSetCursorAt = DateTime.Now;
+                            Input.SetCursorPos(restorePos);
+                            if (GetCursorPos(out var actualRestored))
+                            {
+                                _lastBotSetCursorPos = new Vector2(actualRestored.X, actualRestored.Y);
+                                _lastBotSetCursorAt = DateTime.Now;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                ReleaseStuckOsModifiers();
                 IsBatchRunning = false;
                 NextActionAt = DateTime.Now.AddMilliseconds(ActionCooldownMs);
                 onComplete?.Invoke(clicked);
@@ -3394,7 +4707,6 @@ namespace AutoExile.Systems
                 SendLeftDown("pick-from");
                 leftDown = true;
                 await Task.Delay(holdMs, ct);
-                await SendDelay(ct);
                 SendLeftUp("pick-from");
                 leftDown = false;
 
@@ -3407,7 +4719,6 @@ namespace AutoExile.Systems
                 SendLeftDown("place-to");
                 leftDown = true;
                 await Task.Delay(holdMs, ct);
-                await SendDelay(ct);
                 SendLeftUp("place-to");
                 leftDown = false;
             }
@@ -3489,7 +4800,7 @@ namespace AutoExile.Systems
             ReleaseAllKeys();
             IsBatchRunning = true;
 
-            var totalMs = moves.Count * (2 * (MoveMaxMs + (int)SettleMeanMs + (int)HoldMeanMs) + 250 + ActionCooldownMs) + 300;
+            var totalMs = moves.Count * (2 * (GetEffectiveMoveMaxMs() + (int)SettleMeanMs + (int)HoldMeanMs) + 250 + ActionCooldownMs) + 300;
             NextActionAt = DateTime.Now.AddMilliseconds(totalMs);
 
             _ = DoPickAndPlaceBatch(moves, onComplete);
@@ -3582,9 +4893,7 @@ namespace AutoExile.Systems
         {
             var cur = GetCurrentCursorAbsPos();
             var dist = (target - cur).Length();
-            if (dist < 5f) return 0;
-            float t = Math.Clamp(dist / MoveMaxDistance, 0f, 1f);
-            return MoveMinMs + (int)((MoveMaxMs - MoveMinMs) * t);
+            return ComputeMoveDurationMs(dist);
         }
 
         /// <summary>Cancel any pending action, release held keys, stop movement, and reset gate.</summary>

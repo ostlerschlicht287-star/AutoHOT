@@ -16,7 +16,7 @@ namespace AutoExile.Modes.WaveFarm.Tasks
         public WaveTaskPriority Priority => WaveTaskPriority.LootPickup;
         public string Name => "P5:LootPickup";
 
-        private const int LootScanIntervalMs = 100;
+        private const int LootScanIntervalMs = 12;
         private const double MissedLootMinValue = 0.5;
         private const float MissedLootMaxAge = 120f;
         private const int MissedLootMaxAttempts = 2;
@@ -103,7 +103,7 @@ namespace AutoExile.Modes.WaveFarm.Tasks
             if (ctx.Combat.InCombat || !ctx.Loot.HasLootNearby) return false;
             foreach (var c in ctx.Loot.Candidates)
             {
-                if (!c.IsGold && (c.AlwaysBacktrack || c.ChaosValue >= LootSystem.UniversalMinChaosValue) && c.Distance <= 75f)
+                if (!c.IsGold && c.Distance <= 75f)
                     return true;
             }
             return false;
@@ -123,15 +123,15 @@ namespace AutoExile.Modes.WaveFarm.Tasks
                 {
                     ClearPendingState();
                 }
-                else if (safety.ShouldAbortLootOrGold ||
-                         safety.HasMeleeAmbush ||
-                         (frame.IsRanged && safety.NearestLiveMobDist <= 38f))
+                else if (safety.EffectiveHpPercent < 0.65f ||
+                         (safety.DodgeUrgent &&
+                          (safety.IsGroundUnsafe || safety.EffectiveHpPercent < 0.90f || safety.NearestLiveMobDist <= 60f)))
                 {
                     long abortedId = _pendingGoldEntityId != 0 ? _pendingGoldEntityId : _lootTracker.PendingEntityId;
                     string kind = _pendingGoldEntityId != 0 ? "gold" : (_lootTracker.PendingItemName ?? "item");
                     bool isHighValueOrMap = _pendingGoldEntityId == 0 &&
                         (_lootTracker.PendingAlwaysBacktrack ||
-                         _lootTracker.PendingChaosValue >= 2.0 ||
+                         _lootTracker.PendingChaosValue >= 0.5 ||
                          (!string.IsNullOrEmpty(_lootTracker.PendingItemName) &&
                           (_lootTracker.PendingItemName.Contains("Map (", StringComparison.OrdinalIgnoreCase) ||
                            _lootTracker.PendingItemName.Contains("Waystone", StringComparison.OrdinalIgnoreCase))));
@@ -169,6 +169,9 @@ namespace AutoExile.Modes.WaveFarm.Tasks
                             ? $"Looting: {_lootTracker.PendingItemName}"
                             : "Collecting gold";
                         _setStatus(st, "PickupLoot");
+                        // When fighting at safe HP with FastLoot, let P3:Combat keep attacking concurrently!
+                        if (ctx.Combat.InCombat && BotInput.IsFastLootEnabled && safety.EffectiveHpPercent >= 0.68f && !safety.DodgeUrgent)
+                            return WaveTaskResult.Continue;
                         return WaveTaskResult.Handled;
                     }
                     _forceReEval();
@@ -196,9 +199,24 @@ namespace AutoExile.Modes.WaveFarm.Tasks
             if (!safety.DodgeUrgent)
                 ScanIfDue(ctx);
 
-            // 4. Hard safety gate: NEVER start a new Loot or Gold pickup while hostiles or hazards are active
+            // 4. Opportunistic instant loot during combat: fire fast non-mouse-stealing click
+            //    while letting Combat keep attacking on the very same tick.
             if (!safety.SafeForLoot)
             {
+                if (!safety.DodgeUrgent &&
+                    safety.EffectiveHpPercent >= 0.68f &&
+                    BotInput.IsFastLootEnabled &&
+                    ctx.Loot.HasLootNearby)
+                {
+                    var closeLoot = ctx.Loot.Candidates
+                        .FirstOrDefault(c => c.Entity != null && c.Distance <= 35f && !ctx.Threat.IsPointInHazard(c.Entity.GridPosNum, 2f));
+                    if (closeLoot != null)
+                    {
+                        LootDebug = $"FAST-COMBAT: {closeLoot.ItemName} ({closeLoot.ChaosValue:F0}c, {closeLoot.Distance:F0}g)";
+                        StartPickupCandidate(ctx, closeLoot, "PickupLoot");
+                        return WaveTaskResult.Continue;
+                    }
+                }
                 LootDebug = $"HOLD (unsafe: mobDist={safety.NearestLiveMobDist:F0}g, ground={safety.IsGroundUnsafe}, hp={safety.EffectiveHpPercent:P0})";
                 return WaveTaskResult.Continue;
             }
@@ -219,9 +237,12 @@ namespace AutoExile.Modes.WaveFarm.Tasks
                     return WaveTaskResult.Handled;
             }
 
-            // 5b. High-value backtrack loot (skip items inside active ground hazards)
+            bool inDeliriumFog = ctx.Settings.Mechanics.Delirium.DisableBacktrackingInFog.Value &&
+                (ctx.Mechanics.GetMechanic<Mechanics.DeliriumMechanic>()?.IsFogCurrentlyActive ?? false);
+
+            // 5b. High-value backtrack loot (skip items inside active ground hazards; tightened in Delirium fog)
             var backtrackLoot = _lootFilter.GetBacktrackLoot(ctx.Loot, playerPos,
-                _direction, config.ForwardAngle, config.BacktrackLootThreshold, ctx.Threat);
+                _direction, config.ForwardAngle, config.BacktrackLootThreshold, ctx.Threat, inDeliriumFog);
             if (backtrackLoot != null)
             {
                 LootDebug = $"P3: {backtrackLoot.ItemName} ({backtrackLoot.ChaosValue:F0}c backtrack)";
@@ -242,8 +263,8 @@ namespace AutoExile.Modes.WaveFarm.Tasks
                 LootDebug = $"No candidates (failed={ctx.Loot.FailedCount}, scan={ctx.Loot.LootableCount})";
             }
 
-            // 5c. Missed valuable loot recovery
-            if (TryStartMissedLoot(ctx, playerPos))
+            // 5c. Missed valuable loot recovery (defer far backtracking while Delirium fog is active)
+            if (!inDeliriumFog && TryStartMissedLoot(ctx, playerPos))
                 return WaveTaskResult.Handled;
 
             return WaveTaskResult.Continue;
@@ -286,7 +307,7 @@ namespace AutoExile.Modes.WaveFarm.Tasks
             LootCandidate? routeLoot = null;
             foreach (var c in ctx.Loot.Candidates)
             {
-                if (!c.IsGold && (c.AlwaysBacktrack || c.ChaosValue >= 2.0) && c.Distance <= 65f &&
+                if (!c.IsGold && c.Distance <= 85f &&
                     !ctx.Threat.IsPointInHazard(c.Entity.GridPosNum, 4f))
                 {
                     routeLoot = c;
@@ -434,6 +455,16 @@ namespace AutoExile.Modes.WaveFarm.Tasks
 
                 bool inBubbleLongEnough = best.InBubbleSince != DateTime.MinValue &&
                     (DateTime.Now - best.InBubbleSince).TotalSeconds >= MissedLootBubbleConfirmSeconds;
+                bool inBubbleTimedOut = best.InBubbleSince != DateTime.MinValue &&
+                    (DateTime.Now - best.InBubbleSince).TotalSeconds >= 5.0;
+
+                if (inBubbleTimedOut)
+                {
+                    ctx.Log($"[LootTask] Dropping missed loot {best.ItemName} (id={best.EntityId}) — stuck in bubble >5s without pickup");
+                    ctx.Loot.MarkFailed(best.EntityId, "retry timeout >5s");
+                    _missedLoot.RemoveAt(0);
+                    continue;
+                }
 
                 if (inBubbleLongEnough && !LootCandidateExists(ctx, best.EntityId))
                 {
@@ -491,6 +522,16 @@ namespace AutoExile.Modes.WaveFarm.Tasks
             else if (hadPending && result == InteractionResult.Failed)
             {
                 _lootFilter.RecordFailure();
+                var failReason = ctx.Interaction.LastFailReason ?? "";
+                // On label drift/vanish or UI overlap for valuable drops, immediately queue Z-key label re-anchor
+                if ((pendingAlwaysBacktrack || pendingValue >= 1.0) &&
+                    (failReason.Contains("label vanished", StringComparison.OrdinalIgnoreCase) ||
+                     failReason.Contains("blocked by UI", StringComparison.OrdinalIgnoreCase)) &&
+                    ctx.Loot.ShouldToggleLabels(gc, allowWhenCandidatesExist: true))
+                {
+                    ctx.Loot.StartLabelToggle(gc);
+                    ctx.Log($"[LootTask] Triggering Z-label refresh after '{failReason}' on {pendingName} ({pendingValue:F0}c)");
+                }
                 bool isCheapPenny = pendingValue < 1.0 && !string.IsNullOrEmpty(pendingName) &&
                     (pendingName.Contains("Whetstone", StringComparison.OrdinalIgnoreCase) ||
                      pendingName.Contains("Scrap", StringComparison.OrdinalIgnoreCase) ||
@@ -504,7 +545,17 @@ namespace AutoExile.Modes.WaveFarm.Tasks
                      pendingName.Contains("Chance", StringComparison.OrdinalIgnoreCase) ||
                      pendingName.Contains("Scroll", StringComparison.OrdinalIgnoreCase) ||
                      pendingName.Contains("Lesser Eldritch", StringComparison.OrdinalIgnoreCase));
-                if (!isCheapPenny && (pendingAlwaysBacktrack || pendingValue >= MissedLootMinValue))
+                bool invFull = StashSystem.CountFreeInventoryCells(gc) < 1
+                    || failReason.Contains("full", StringComparison.OrdinalIgnoreCase)
+                    || failReason.Contains("no space", StringComparison.OrdinalIgnoreCase)
+                    || failReason.Contains("inventory", StringComparison.OrdinalIgnoreCase);
+                if (invFull)
+                {
+                    ctx.Loot.MarkFailed(pendingId, "inventory full");
+                    _missedLoot.RemoveAll(e => e.EntityId == pendingId);
+                    ctx.Log($"[LootTask] Skipping {pendingName} — inventory full ({failReason})");
+                }
+                else if (!isCheapPenny && (pendingAlwaysBacktrack || pendingValue >= MissedLootMinValue))
                 {
                     var entity = ctx.Entities.Get(pendingId);
                     if (entity != null && !_missedLoot.Any(e => e.EntityId == pendingId))
